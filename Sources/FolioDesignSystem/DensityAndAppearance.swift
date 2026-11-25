@@ -29,6 +29,9 @@ public struct DensityMetrics: Sendable, Equatable {
     public let itemFontSize: CGFloat
     public let metaFontSize: CGFloat
     public let sidebarRowHeight: CGFloat
+    public let sidebarFontSize: CGFloat
+    public let sidebarIconSize: CGFloat
+    public let sidebarSectionFontSize: CGFloat
     public let gridSpacing: CGFloat
     public let toolbarHeight: CGFloat
     public let treeIndentPerLevel: CGFloat
@@ -41,6 +44,9 @@ public struct DensityMetrics: Sendable, Equatable {
         itemFontSize: CGFloat,
         metaFontSize: CGFloat,
         sidebarRowHeight: CGFloat,
+        sidebarFontSize: CGFloat = 13.5,
+        sidebarIconSize: CGFloat = 16.0,
+        sidebarSectionFontSize: CGFloat = 12.0,
         gridSpacing: CGFloat,
         toolbarHeight: CGFloat,
         treeIndentPerLevel: CGFloat
@@ -52,6 +58,9 @@ public struct DensityMetrics: Sendable, Equatable {
         self.itemFontSize = itemFontSize
         self.metaFontSize = metaFontSize
         self.sidebarRowHeight = sidebarRowHeight
+        self.sidebarFontSize = sidebarFontSize
+        self.sidebarIconSize = sidebarIconSize
+        self.sidebarSectionFontSize = sidebarSectionFontSize
         self.gridSpacing = gridSpacing
         self.toolbarHeight = toolbarHeight
         self.treeIndentPerLevel = treeIndentPerLevel
@@ -64,7 +73,10 @@ public struct DensityMetrics: Sendable, Equatable {
         listIconSize: 18,
         itemFontSize: 13,
         metaFontSize: 12,
-        sidebarRowHeight: 28,
+        sidebarRowHeight: 34,
+        sidebarFontSize: 13.5,
+        sidebarIconSize: 16.0,
+        sidebarSectionFontSize: 12.0,
         gridSpacing: 14,
         toolbarHeight: 44,
         treeIndentPerLevel: 20
@@ -77,7 +89,10 @@ public struct DensityMetrics: Sendable, Equatable {
         listIconSize: 15,
         itemFontSize: 12,
         metaFontSize: 11.5,
-        sidebarRowHeight: 24,
+        sidebarRowHeight: 28,
+        sidebarFontSize: 12.5,
+        sidebarIconSize: 14.5,
+        sidebarSectionFontSize: 11.0,
         gridSpacing: 8,
         toolbarHeight: 38,
         treeIndentPerLevel: 18

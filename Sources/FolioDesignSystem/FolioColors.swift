@@ -75,18 +75,18 @@ public enum FolioColors {
     )
 
     public static let nsHover = dynamic(
-        light: rgba(15, 23, 42, 0.05),
-        dark: rgba(255, 255, 255, 0.07)
+        light: rgba(15, 23, 42, 0.06),
+        dark: rgba(255, 255, 255, 0.08)
     )
 
     public static let nsSelectedActive = dynamic(
-        light: NSColor.controlAccentColor.withAlphaComponent(0.14),
-        dark: NSColor.controlAccentColor.withAlphaComponent(0.24)
+        light: NSColor.controlAccentColor.withAlphaComponent(0.24),
+        dark: NSColor.controlAccentColor.withAlphaComponent(0.36)
     )
 
     public static let nsSelectedActiveBorder = dynamic(
-        light: NSColor.controlAccentColor.withAlphaComponent(0.26),
-        dark: NSColor.controlAccentColor.withAlphaComponent(0.40)
+        light: NSColor.controlAccentColor.withAlphaComponent(0.55),
+        dark: NSColor.controlAccentColor.withAlphaComponent(0.68)
     )
 
     public static let nsSelectedTopHighlight = dynamic(
@@ -95,8 +95,38 @@ public enum FolioColors {
     )
 
     public static let nsSelectedInactive = dynamic(
-        light: rgba(15, 23, 42, 0.075),
-        dark: rgba(255, 255, 255, 0.10)
+        light: rgba(15, 23, 42, 0.135),
+        dark: rgba(255, 255, 255, 0.17)
+    )
+
+    /// High-contrast solid accent selection capsule (for prominent sidebar/primary selections).
+    public static let nsSelectedSolid = dynamic(
+        light: NSColor.controlAccentColor,
+        dark: NSColor.controlAccentColor
+    )
+
+    /// Subtle top sheen inside solid accent capsules for dimensional polish.
+    public static let nsSelectedSolidTopHighlight = dynamic(
+        light: rgba(255, 255, 255, 0.24),
+        dark: rgba(255, 255, 255, 0.20)
+    )
+
+    /// Crisp subtle rim on solid accent capsules.
+    public static let nsSelectedSolidBorder = dynamic(
+        light: rgba(255, 255, 255, 0.22),
+        dark: rgba(255, 255, 255, 0.20)
+    )
+
+    /// Sharp foreground text color over tinted `nsSelectedActive` selection capsules.
+    public static let nsSelectedText = dynamic(
+        light: rgba(0, 64, 168, 1.0),
+        dark: rgba(255, 255, 255, 1.0)
+    )
+
+    /// Secondary metadata text color over tinted `nsSelectedActive` selection capsules.
+    public static let nsSelectedMetaText = dynamic(
+        light: rgba(24, 62, 128, 0.82),
+        dark: rgba(232, 240, 255, 0.84)
     )
 
     public static let nsBorderSubtle = dynamic(
@@ -142,8 +172,8 @@ public enum FolioColors {
     public static let nsAccent = NSColor.controlAccentColor
 
     public static let nsAccentSoft = dynamic(
-        light: NSColor.controlAccentColor.withAlphaComponent(0.13),
-        dark: NSColor.controlAccentColor.withAlphaComponent(0.22)
+        light: NSColor.controlAccentColor.withAlphaComponent(0.19),
+        dark: NSColor.controlAccentColor.withAlphaComponent(0.29)
     )
 
     public static let nsArchiveBadge = dynamic(
@@ -199,6 +229,11 @@ public enum FolioColors {
     public static var selectedActiveBorder: Color { Color(nsColor: nsSelectedActiveBorder) }
     public static var selectedTopHighlight: Color { Color(nsColor: nsSelectedTopHighlight) }
     public static var selectedInactive: Color { Color(nsColor: nsSelectedInactive) }
+    public static var selectedSolid: Color { Color(nsColor: nsSelectedSolid) }
+    public static var selectedSolidTopHighlight: Color { Color(nsColor: nsSelectedSolidTopHighlight) }
+    public static var selectedSolidBorder: Color { Color(nsColor: nsSelectedSolidBorder) }
+    public static var selectedText: Color { Color(nsColor: nsSelectedText) }
+    public static var selectedMetaText: Color { Color(nsColor: nsSelectedMetaText) }
 
     public static var borderSubtle: Color { Color(nsColor: nsBorderSubtle) }
     public static var borderStrong: Color { Color(nsColor: nsBorderStrong) }

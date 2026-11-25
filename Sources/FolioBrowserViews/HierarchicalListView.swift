@@ -491,6 +491,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             } else if let savedOrigin {
                 restoreScrollOrigin(savedOrigin)
             }
+            refreshVisibleRows()
         } else if metadataOnlyChanged {
             // In-place metadata patch (e.g. async folder sizes, Git status, Finder tags):
             // NEVER call reloadData(), NEVER rebuild TreeNodes, NEVER alter scroll or expansion state!
@@ -905,6 +906,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         isSyncingSelection = true
         applySelectionToOutlineView(desired)
         isSyncingSelection = false
+        refreshVisibleRows()
     }
 
     private func applySelectionToOutlineView(_ desired: Set<FileURI>) {
@@ -930,6 +932,8 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         for row in start..<end {
             if let targetRows, !targetRows.contains(row) { continue }
             guard let node = outlineView.item(atRow: row) as? TreeNode else { continue }
+            let isRowSelected = outlineView.isRowSelected(row)
+            let isActiveSelected = isRowSelected && isPaneActive
             if let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) as? TreeGuideRowView {
                 configure(rowView: rowView, for: node, row: row)
             }
@@ -941,6 +945,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                         isExpandable: node.isExpandableFolder,
                         isExpanded: outlineView.isItemExpanded(node),
                         isLoading: node.isLoadingChildren,
+                        isActiveSelected: isActiveSelected,
                         options: options
                     )
                 }
@@ -950,7 +955,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                     modCell.configure(
                         text: BrowserFormatters.formatModifiedDate(item.modifiedAt),
                         font: FolioTypography.nsMetaTabularFont(options.density),
-                        color: FolioColors.nsTextTertiary,
+                        color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextTertiary,
                         alignment: .left
                     )
                 }
@@ -960,7 +965,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                     kindCell.configure(
                         text: item.typeDescription,
                         font: FolioTypography.nsItemFont(options.density, medium: false),
-                        color: FolioColors.nsTextSecondary,
+                        color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextSecondary,
                         alignment: .left
                     )
                 }
@@ -970,7 +975,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                     sizeCell.configure(
                         text: item.formattedSize,
                         font: FolioTypography.nsMetaTabularFont(options.density),
-                        color: FolioColors.nsTextSecondary,
+                        color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextSecondary,
                         alignment: .right
                     )
                 }
@@ -1216,6 +1221,8 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         }
 
         guard let fileItem = node.fileItem, let colID = tableColumn?.identifier else { return nil }
+        let row = outlineView.row(forItem: node)
+        let isActiveSelected = (row >= 0 && outlineView.isRowSelected(row)) && isPaneActive
 
         switch colID {
         case HierarchicalColumnID.name:
@@ -1227,6 +1234,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 isExpandable: node.isExpandableFolder,
                 isExpanded: outlineView.isItemExpanded(node),
                 isLoading: node.isLoadingChildren,
+                isActiveSelected: isActiveSelected,
                 options: options
             )
             cell.onToggleExpand = { [weak self, weak node] in
@@ -1243,7 +1251,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             cell.configure(
                 text: BrowserFormatters.formatModifiedDate(fileItem.modifiedAt),
                 font: FolioTypography.nsMetaTabularFont(options.density),
-                color: FolioColors.nsTextTertiary,
+                color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextTertiary,
                 alignment: .left
             )
             return cell
@@ -1253,7 +1261,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             cell.configure(
                 text: fileItem.typeDescription,
                 font: FolioTypography.nsItemFont(options.density, medium: false),
-                color: FolioColors.nsTextSecondary,
+                color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextSecondary,
                 alignment: .left
             )
             return cell
@@ -1263,7 +1271,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             cell.configure(
                 text: fileItem.formattedSize,
                 font: FolioTypography.nsMetaTabularFont(options.density),
-                color: FolioColors.nsTextSecondary,
+                color: isActiveSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextSecondary,
                 alignment: .right
             )
             return cell
@@ -1818,6 +1826,7 @@ private final class FolioDisclosureButton: NSView {
     private var isPressed = false
     private var isExpandedState = false
     private var isEnabledState = false
+    private var isActiveSelectedState = false
 
     var onClick: (() -> Void)?
 
@@ -1868,11 +1877,13 @@ private final class FolioDisclosureButton: NSView {
         updateHoverVisual(animated: false)
     }
 
-    func configure(isExpandable: Bool, isExpanded: Bool, animated: Bool) {
+    func configure(isExpandable: Bool, isExpanded: Bool, animated: Bool, isActiveSelected: Bool = false) {
         let prevExpandable = isEnabledState
         let prevExpanded = isExpandedState
+        let prevSelected = isActiveSelectedState
         isEnabledState = isExpandable
         isExpandedState = isExpanded
+        isActiveSelectedState = isActiveSelected
 
         chevronLayer.isHidden = !isExpandable
         if !isExpandable {
@@ -1881,7 +1892,7 @@ private final class FolioDisclosureButton: NSView {
             return
         }
 
-        if !prevExpandable || chevronLayer.contents == nil {
+        if !prevExpandable || chevronLayer.contents == nil || prevSelected != isActiveSelected {
             refreshChevronImage()
         }
 
@@ -1909,7 +1920,13 @@ private final class FolioDisclosureButton: NSView {
     private func refreshChevronImage() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let cfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
-            let tint = isHovering ? FolioColors.nsTextPrimary : FolioColors.nsTextTertiary
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let tint: NSColor
+            if isActiveSelectedState {
+                tint = isDark ? NSColor.white : FolioColors.nsAccent
+            } else {
+                tint = isHovering ? FolioColors.nsTextPrimary : FolioColors.nsTextTertiary
+            }
             if let img = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
                 .withSymbolConfiguration(cfg)?
                 .tinted(with: tint) {
@@ -2001,6 +2018,7 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
 
     private var currentItem: FileItem?
     private var currentOptions: BrowserDisplayOptions = BrowserDisplayOptions()
+    private var isActiveSelectedState = false
     private var isInlineEditing = false
 
     var onToggleExpand: (() -> Void)?
@@ -2097,14 +2115,16 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         isExpandable: Bool,
         isExpanded: Bool,
         isLoading: Bool,
+        isActiveSelected: Bool = false,
         options: BrowserDisplayOptions
     ) {
         let sameItem = (currentItem?.uri == item.uri)
         self.currentItem = item
         self.currentOptions = options
+        self.isActiveSelectedState = isActiveSelected
         let metrics = options.density.metrics
 
-        leadingConstraint.constant = metrics.rowHorizontalInset + 5
+        leadingConstraint.constant = metrics.rowHorizontalInset + 7
         indentWidthConstraint.constant = CGFloat(depth) * metrics.treeIndentPerLevel
         iconWidthConstraint.constant = metrics.listIconSize
         iconHeightConstraint.constant = metrics.listIconSize
@@ -2117,7 +2137,12 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
             loadingSpinner.stopAnimation(nil)
             loadingSpinner.isHidden = true
             disclosureButton.isHidden = false
-            disclosureButton.configure(isExpandable: isExpandable, isExpanded: isExpanded, animated: sameItem)
+            disclosureButton.configure(
+                isExpandable: isExpandable,
+                isExpanded: isExpanded,
+                animated: sameItem,
+                isActiveSelected: isActiveSelected
+            )
         }
 
         iconImageView.image = FolioIcons.nsIcon(for: item, size: metrics.listIconSize)
@@ -2126,7 +2151,8 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
             nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
                 for: item,
                 density: options.density,
-                dimExtension: options.dimFileExtension
+                dimExtension: options.dimFileExtension,
+                isActiveSelected: isActiveSelected
             )
         }
 
@@ -2205,7 +2231,8 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
             nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
                 for: item,
                 density: currentOptions.density,
-                dimExtension: currentOptions.dimFileExtension
+                dimExtension: currentOptions.dimFileExtension,
+                isActiveSelected: isActiveSelectedState
             )
         }
     }

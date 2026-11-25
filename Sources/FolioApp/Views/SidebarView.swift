@@ -95,6 +95,7 @@ public struct FavoriteItem: Identifiable, Hashable, Codable, Sendable {
 // MARK: - Sidebar View (Translucent Floating Directly Over Behind-Window Vibrancy)
 
 public struct SidebarView: View {
+    @Environment(\.folioDensity) private var density
     @Environment(\.folioMetrics) private var metrics
 
     public let currentURI: FileURI
@@ -162,19 +163,19 @@ public struct SidebarView: View {
 
     public var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 18) {
                 directoryTreeSection
                 favoritesSection
                 volumesSection
                 remotesSection
                 tagsSection
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
-            .padding(.bottom, 14)
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
         }
         .folioScrollEdgeSafe()
-        .frame(minWidth: 185, idealWidth: 214, maxWidth: 280)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(FolioColors.sidebarBackground)
         .overlay(alignment: .trailing) {
             Rectangle()
@@ -186,7 +187,7 @@ public struct SidebarView: View {
     // MARK: - Section 1: Windows-Style Expandable Directory Tree
 
     private var directoryTreeSection: some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+        VStack(alignment: .leading, spacing: 3) {
             SidebarSectionHeader(title: "目录树", isExpanded: $isTreeSectionExpanded)
             if isTreeSectionExpanded {
                 ForEach(treeRoots) { root in
@@ -208,7 +209,7 @@ public struct SidebarView: View {
     // MARK: - Section 2: Favorites
 
     private var favoritesSection: some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+        VStack(alignment: .leading, spacing: 3) {
             SidebarSectionHeader(title: "收藏夹", isExpanded: $isFavoritesExpanded)
             if isFavoritesExpanded {
                 ForEach(favorites) { fav in
@@ -216,7 +217,7 @@ public struct SidebarView: View {
                     SidebarRowButton(
                         title: fav.title,
                         symbolName: fav.symbolName,
-                        symbolColor: isActive ? FolioColors.accent : Color(nsColor: .systemBlue),
+                        symbolColor: Color(nsColor: .systemBlue),
                         isActive: isActive,
                         onTap: { handleSidebarNavigation(fav.uri) },
                         trailing: { EmptyView() }
@@ -237,7 +238,7 @@ public struct SidebarView: View {
     // MARK: - Section 3: Volumes & Cloud
 
     private var volumesSection: some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+        VStack(alignment: .leading, spacing: 3) {
             SidebarSectionHeader(title: "位置与云盘", isExpanded: $isVolumesExpanded)
             if isVolumesExpanded {
                 ForEach(volumes) { vol in
@@ -254,18 +255,19 @@ public struct SidebarView: View {
                             HStack(spacing: 4) {
                                 if let free = vol.formattedAvailableSpace, !vol.isEjectable {
                                     Text(free)
-                                        .font(.system(size: 10, weight: .regular).monospacedDigit())
-                                        .foregroundStyle(FolioColors.textTertiary)
+                                        .font(.system(size: 11.5, weight: .regular).monospacedDigit())
+                                        .foregroundStyle(isActive ? Color.white.opacity(0.85) : FolioColors.textTertiary)
                                 }
                                 if vol.isEjectable || vol.isRemovable {
                                     Button {
                                         onEjectVolume(vol)
                                     } label: {
                                         Image(systemName: "eject.fill")
-                                            .font(.system(size: 9.5))
-                                            .frame(width: 18, height: 18)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(isActive ? Color.white.opacity(0.92) : FolioColors.textSecondary)
+                                            .frame(width: 20, height: 20)
                                     }
-                                    .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 2, verticalPadding: 2))
+                                    .buttonStyle(.plain)
                                     .help("安全推出 \(vol.name)")
                                 }
                             }
@@ -303,7 +305,7 @@ public struct SidebarView: View {
     // MARK: - Section 4: Remote Connections (VFS)
 
     private var remotesSection: some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 SidebarSectionHeader(title: "远程连接", isExpanded: $isRemotesExpanded)
 
@@ -311,8 +313,8 @@ public struct SidebarView: View {
                     onAddRemote()
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 16, height: 16)
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 18, height: 18)
                 }
                 .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 3, verticalPadding: 2))
                 .help("添加远程连接 (SFTP / WebDAV / S3 / SMB)")
@@ -324,21 +326,21 @@ public struct SidebarView: View {
                     Button {
                         onAddRemote()
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 7) {
                             Image(systemName: "plus.circle")
-                                .font(.system(size: 12))
+                                .font(.system(size: 14.5))
                                 .foregroundStyle(FolioColors.remoteBadge)
                             Text("添加 SFTP / WebDAV / S3…")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(FolioColors.textTertiary)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(FolioColors.textSecondary)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 10)
                         .frame(height: metrics.sidebarRowHeight)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(FolioColors.borderSubtle, style: StrokeStyle(lineWidth: 0.75, dash: [3, 3]))
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(FolioColors.borderStrong, style: StrokeStyle(lineWidth: 0.75, dash: [3.5, 3.5]))
                         )
                     }
                     .buttonStyle(.plain)
@@ -353,11 +355,17 @@ public struct SidebarView: View {
                             onTap: { handleSidebarNavigation(bookmark.rootURI) },
                             trailing: {
                                 Text(bookmark.protocolType.rawValue.uppercased())
-                                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(FolioColors.remoteBadge)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(FolioColors.remoteBadge.opacity(0.13)))
+                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(isActive ? Color.white : FolioColors.remoteBadge)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill(
+                                            isActive
+                                                ? Color.white.opacity(0.22)
+                                                : FolioColors.remoteBadge.opacity(0.14)
+                                        )
+                                    )
                             }
                         )
                         .contextMenu {
@@ -377,7 +385,7 @@ public struct SidebarView: View {
     // MARK: - Section 5: Native macOS Color Tags
 
     private var tagsSection: some View {
-        VStack(alignment: .leading, spacing: 1.5) {
+        VStack(alignment: .leading, spacing: 3) {
             SidebarSectionHeader(
                 title: activeTagFilter != nil ? "原生标签 · 已筛选" : "原生标签",
                 isExpanded: $isTagsExpanded
@@ -415,9 +423,42 @@ public struct SidebarView: View {
     }
 }
 
+// MARK: - Shared High-Contrast Saturated Selection Capsule (Pure GPU SwiftUI, Zero Backdrop Layers)
+
+private struct SidebarSelectedRowBackground: View {
+    let isActive: Bool
+    let isHovering: Bool
+
+    var body: some View {
+        if isActive {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(FolioColors.selectedSolid)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [FolioColors.selectedSolidTopHighlight, .clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(FolioColors.selectedSolidTopHighlight, lineWidth: 0.75)
+                )
+                .shadow(color: FolioColors.accent.opacity(0.24), radius: 5, y: 1.5)
+        } else {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isHovering ? FolioColors.hover : Color.clear)
+        }
+    }
+}
+
 // MARK: - Refined Collapsible Section Header
 
 private struct SidebarSectionHeader: View {
+    @Environment(\.folioDensity) private var density
     let title: String
     @Binding var isExpanded: Bool
     @State private var isHovering = false
@@ -430,17 +471,17 @@ private struct SidebarSectionHeader: View {
         } label: {
             HStack(spacing: 4) {
                 Text(title)
-                    .font(FolioTypography.sectionHeader)
-                    .foregroundStyle(isHovering ? FolioColors.textSecondary : FolioColors.textTertiary)
+                    .font(FolioTypography.sectionHeader(density))
+                    .foregroundStyle(isHovering ? FolioColors.textPrimary : FolioColors.textSecondary)
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(FolioColors.textTertiary.opacity(isHovering ? 0.9 : 0.6))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(FolioColors.textSecondary.opacity(isHovering ? 1.0 : 0.7))
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .animation(FolioMotion.microSpring, value: isExpanded)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -451,6 +492,7 @@ private struct SidebarSectionHeader: View {
 // MARK: - Recursive Tree Row with Smooth Rotating Disclosure Chevron
 
 private struct SidebarTreeNodeRow: View {
+    @Environment(\.folioDensity) private var density
     @Environment(\.folioMetrics) private var metrics
     @Bindable var node: SidebarTreeNode
 
@@ -470,17 +512,21 @@ private struct SidebarTreeNodeRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 3) {
+        VStack(alignment: .leading, spacing: 2.5) {
+            HStack(spacing: 4) {
                 // Indentation & subtle vertical tree guide hairlines
                 if depth > 0 {
                     HStack(spacing: 0) {
                         ForEach(0..<depth, id: \.self) { _ in
                             Rectangle()
-                                .fill(isHovering ? FolioColors.treeGuideHighlighted.opacity(0.6) : FolioColors.treeGuide.opacity(0.75))
+                                .fill(
+                                    isActive
+                                        ? Color.white.opacity(0.35)
+                                        : (isHovering ? FolioColors.treeGuideHighlighted.opacity(0.65) : FolioColors.treeGuide.opacity(0.8))
+                                )
                                 .frame(width: 0.75)
-                                .padding(.leading, 7)
-                                .padding(.trailing, 6)
+                                .padding(.leading, 8)
+                                .padding(.trailing, 7)
                         }
                     }
                 }
@@ -495,19 +541,27 @@ private struct SidebarTreeNodeRow: View {
                         if node.isLoading {
                             ProgressView()
                                 .controlSize(.mini)
-                                .scaleEffect(0.6)
+                                .scaleEffect(0.65)
                         } else {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(isChevronHovering ? FolioColors.textPrimary : FolioColors.textTertiary)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(
+                                    isActive
+                                        ? (isChevronHovering ? Color.white : Color.white.opacity(0.88))
+                                        : (isChevronHovering ? FolioColors.textPrimary : FolioColors.textTertiary)
+                                )
                                 .rotationEffect(.degrees(node.isExpanded ? 90 : 0))
                                 .animation(FolioMotion.microSpring, value: node.isExpanded)
                         }
                     }
-                    .frame(width: 17, height: 17)
+                    .frame(width: 18, height: 18)
                     .background(
                         Circle()
-                            .fill(isChevronHovering ? FolioColors.hover : Color.clear)
+                            .fill(
+                                isChevronHovering
+                                    ? (isActive ? Color.white.opacity(0.22) : FolioColors.hover)
+                                    : Color.clear
+                            )
                     )
                     .contentShape(Rectangle())
                 }
@@ -526,18 +580,18 @@ private struct SidebarTreeNodeRow: View {
                         onNavigate(node.uri)
                     }
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 9) {
                         Image(systemName: node.symbolName)
-                            .font(.system(size: 13))
+                            .font(.system(size: metrics.sidebarIconSize))
                             .foregroundStyle(
                                 isActive
-                                    ? FolioColors.accent
+                                    ? Color.white
                                     : (node.isVolumeRoot ? Color(nsColor: .systemOrange) : Color(nsColor: .systemBlue))
                             )
-                            .frame(width: 15)
+                            .frame(width: 20)
                         Text(node.name)
-                            .font(isActive ? FolioTypography.sidebarItemActive : FolioTypography.sidebarItem)
-                            .foregroundStyle(isActive ? FolioColors.accent : FolioColors.textPrimary)
+                            .font(isActive ? FolioTypography.sidebarItemActive(density) : FolioTypography.sidebarItem(density))
+                            .foregroundStyle(isActive ? Color.white : FolioColors.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 0)
@@ -546,18 +600,11 @@ private struct SidebarTreeNodeRow: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.leading, 4)
-            .padding(.trailing, 8)
+            .padding(.leading, 6)
+            .padding(.trailing, 10)
             .frame(height: metrics.sidebarRowHeight)
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isActive ? FolioColors.selectedActive : (isHovering ? FolioColors.hover : Color.clear))
-                    .overlay {
-                        if isActive {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.6)
-                        }
-                    }
+                SidebarSelectedRowBackground(isActive: isActive, isHovering: isHovering)
             }
             .animation(FolioMotion.microSpring, value: isHovering)
             .animation(FolioMotion.snappySpring, value: isActive)
@@ -579,12 +626,12 @@ private struct SidebarTreeNodeRow: View {
             }
 
             if node.isExpanded {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2.5) {
                     if node.children.isEmpty && node.hasLoadedChildren {
                         Text("空文件夹")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(FolioColors.textTertiary)
-                            .padding(.leading, CGFloat((depth + 1) * 14 + 24))
+                            .padding(.leading, CGFloat((depth + 1) * 16 + 26))
                             .padding(.vertical, 2)
                     } else {
                         ForEach(node.children) { child in
@@ -610,6 +657,7 @@ private struct SidebarTreeNodeRow: View {
 // MARK: - Reusable Sidebar Rows
 
 private struct SidebarRowButton<Trailing: View>: View {
+    @Environment(\.folioDensity) private var density
     @Environment(\.folioMetrics) private var metrics
     let title: String
     let symbolName: String
@@ -622,30 +670,23 @@ private struct SidebarRowButton<Trailing: View>: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 7) {
+            HStack(spacing: 9) {
                 Image(systemName: symbolName)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(symbolColor)
-                    .frame(width: 17)
+                    .font(.system(size: metrics.sidebarIconSize))
+                    .foregroundStyle(isActive ? Color.white : symbolColor)
+                    .frame(width: 20)
                 Text(title)
-                    .font(isActive ? FolioTypography.sidebarItemActive : FolioTypography.sidebarItem)
-                    .foregroundStyle(isActive ? FolioColors.accent : FolioColors.textPrimary)
+                    .font(isActive ? FolioTypography.sidebarItemActive(density) : FolioTypography.sidebarItem(density))
+                    .foregroundStyle(isActive ? Color.white : FolioColors.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 4)
                 trailing()
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
             .frame(height: metrics.sidebarRowHeight)
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isActive ? FolioColors.selectedActive : (isHovering ? FolioColors.hover : Color.clear))
-                    .overlay {
-                        if isActive {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.6)
-                        }
-                    }
+                SidebarSelectedRowBackground(isActive: isActive, isHovering: isHovering)
             }
             .animation(FolioMotion.microSpring, value: isHovering)
             .animation(FolioMotion.snappySpring, value: isActive)
@@ -657,6 +698,7 @@ private struct SidebarRowButton<Trailing: View>: View {
 }
 
 private struct SidebarTagRow: View {
+    @Environment(\.folioDensity) private var density
     let tag: TagColor
     let isSelected: Bool
     let height: CGFloat
@@ -666,30 +708,33 @@ private struct SidebarTagRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Circle()
                     .fill(FolioColors.tagColor(tag))
-                    .frame(width: 10, height: 10)
+                    .frame(width: 12, height: 12)
                     .overlay(
                         Circle()
-                            .strokeBorder(Color.white.opacity(isSelected ? 0.9 : 0.25), lineWidth: 1)
+                            .strokeBorder(
+                                Color.white.opacity(isSelected ? 0.96 : 0.25),
+                                lineWidth: isSelected ? 1.5 : 1.0
+                            )
                     )
+                    .frame(width: 20)
                     .scaleEffect(isHovering ? 1.12 : 1.0)
                 Text(tag.localizedName)
-                    .font(isSelected ? FolioTypography.sidebarItemActive : FolioTypography.sidebarItem)
-                    .foregroundStyle(isSelected ? FolioColors.accent : FolioColors.textPrimary)
+                    .font(isSelected ? FolioTypography.sidebarItemActive(density) : FolioTypography.sidebarItem(density))
+                    .foregroundStyle(isSelected ? Color.white : FolioColors.textPrimary)
                 Spacer()
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(FolioColors.accent)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Color.white)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
             .frame(height: height)
             .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? FolioColors.selectedActive : (isHovering ? FolioColors.hover : Color.clear))
+                SidebarSelectedRowBackground(isActive: isSelected, isHovering: isHovering)
             }
             .animation(FolioMotion.microSpring, value: isHovering)
             .animation(FolioMotion.snappySpring, value: isSelected)

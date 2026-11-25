@@ -9,18 +9,19 @@
 *Pure Swift 6 · SwiftUI + AppKit Hybrid · Zero Third-Party Dependencies · Dual-Pane · Tree Guides · True `⌘X` Cut · Unified VFS · Synced PTY Terminal*
 
 <p>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.0.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.0" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
-  <img src="https://img.shields.io/badge/Dependencies-Zero-0A84FF?style=for-the-badge" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Status-Active%20Development-F59E0B?style=for-the-badge" alt="Active Development" />
 </p>
 
 <p>
-  <a href="README.md">简体中文</a> · <strong>English</strong>
+  <a href="README.md">简体中文</a> · <strong>English</strong> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p>
+  <a href="#-download--install">Download &amp; Install</a> ·
   <a href="#-preview">Preview</a> ·
   <a href="#-folio-vs-apple-finder">vs Finder</a> ·
   <a href="#-key-features">Features</a> ·
@@ -38,8 +39,8 @@
 
 <br />
 
-> [!NOTE]
-> **Early Preview Status**: Folio is currently under active refinement and polish. **Pre-built DMG installers and Homebrew Cask releases are not published yet** — you can build and run the full app directly from source in one command below.
+> [!TIP]
+> **🎉 Folio `v1.0.0` is officially released!** Download `Folio-v1.0.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) or read the full [Changelog](CHANGELOG.md). Includes a zero-dependency **built-in GitHub auto-updater** with SHA-256 verification and in-place relaunch.
 
 ---
 
@@ -164,6 +165,24 @@ flowchart TB
 
 ---
 
+## 📥 Download & Install
+
+### 1. Download Official Release (Recommended)
+1. Grab `Folio-v1.0.0-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
+2. Open the DMG and drag `Folio.app` into **`/Applications`**.
+3. **First-launch note (non-notarized open-source build)**: Because this release is ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may warn on first launch. Clear the quarantine attribute once and open Folio normally:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Folio.app
+   ```
+
+### 2. Built-In GitHub Auto-Updater
+Folio ships with a pure-native, zero-dependency update engine under **Settings → About & Updates** (or **Check for Updates…** in the menu bar):
+- Checks GitHub Releases automatically or on demand, displays full release notes, and lets you skip specific versions.
+- Verifies downloaded archives strictly against `SHA256SUMS.txt` using streaming `CryptoKit` SHA-256.
+- Safely backs up the current bundle, atomically replaces it in place (with automatic rollback on error), and relaunches into the new version.
+
+---
+
 ## 🛠️ Build from Source
 
 ### Requirements
@@ -203,8 +222,9 @@ swift test
 - [x] **Developer Integration**: `⌘K` Command Palette, bidirectional synced `zsh` PTY drawer, Git badges, external terminals & editors
 - [x] **Unified VFS**: Virtual archive browsing (ZIP/TAR/7z) + SFTP / WebDAV / S3 / OSS / R2 / SMB with macOS Keychain
 - [x] **macOS System Integration**: `NSFileViewer` takeover & restore, Full Disk Access detector, global hotkey, MenuBarExtra launcher
+- [x] **v1.0.0 Release & Built-In Updater**: Automated DMG / ZIP / `SHA256SUMS.txt` release packaging + zero-dependency GitHub Releases auto-updater with SHA-256 verification and in-place relaunch
 - [ ] **Ongoing Polish**: Performance tuning on 100k+ item directories, micro-interaction refinement, full English UI localization
-- [ ] **Public Release Packaging**: Developer ID signing, Apple Notarization, signed DMG, Homebrew Cask & Sparkle auto-updates
+- [ ] **Distribution Expansion**: Developer ID signing, Apple Notarization, Universal Binary & Homebrew Cask
 
 ---
 

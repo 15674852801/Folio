@@ -23,7 +23,11 @@ public enum FolioTypography {
     }
 
     public static var sectionHeader: Font {
-        .system(size: 11, weight: .semibold)
+        .system(size: 12, weight: .semibold)
+    }
+
+    public static func sectionHeader(_ mode: DensityMode) -> Font {
+        .system(size: mode.metrics.sidebarSectionFontSize, weight: .semibold)
     }
 
     public static var badge: Font {
@@ -35,11 +39,19 @@ public enum FolioTypography {
     }
 
     public static var sidebarItem: Font {
-        .system(size: 12.5, weight: .regular)
+        .system(size: 13.5, weight: .regular)
     }
 
     public static var sidebarItemActive: Font {
-        .system(size: 12.5, weight: .medium)
+        .system(size: 13.5, weight: .semibold)
+    }
+
+    public static func sidebarItem(_ mode: DensityMode) -> Font {
+        .system(size: mode.metrics.sidebarFontSize, weight: .regular)
+    }
+
+    public static func sidebarItemActive(_ mode: DensityMode) -> Font {
+        .system(size: mode.metrics.sidebarFontSize, weight: .semibold)
     }
 
     // MARK: - AppKit NSFonts (for NSOutlineView / NSCollectionView)

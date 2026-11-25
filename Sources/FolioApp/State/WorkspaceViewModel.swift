@@ -248,6 +248,7 @@ public final class WorkspaceViewModel {
     public let systemIntegration: SystemIntegrationManager
     public let shortcutManager: ShortcutManager
     public let globalHotkey: GlobalHotkeyManager
+    public let updateManager: GitHubUpdateManager
 
     // Multi-Tab State
     public var tabs: [BrowserTab] = []
@@ -332,6 +333,7 @@ public final class WorkspaceViewModel {
     public var showTransferPopover: Bool = false
     public var batchRenameTargetItems: [FileItem]? = nil
     public var showRemoteSheet: Bool = false
+    public var showUpdateSheet: Bool = false
     public var editingRemoteBookmark: RemoteBookmark? = nil
     public var toastMessage: String? = nil
 
@@ -361,6 +363,7 @@ public final class WorkspaceViewModel {
         self.systemIntegration = .shared
         self.shortcutManager = .shared
         self.globalHotkey = .shared
+        self.updateManager = .shared
 
         let defaults = UserDefaults.standard
         self.appearance = AppearancePreference(rawValue: defaults.string(forKey: PrefKey.appearance) ?? "") ?? .system
@@ -392,6 +395,28 @@ public final class WorkspaceViewModel {
 
         // Kick off initial directory load
         firstTab.leftPane.navigate(to: startURI, recordHistory: false)
+
+        // Silently check GitHub Releases 3s after launch (disabled during headless --snapshot / --dump-tree diagnostics)
+        let launchArgs = ProcessInfo.processInfo.arguments
+        let isDiagnosticLaunch = launchArgs.contains("--snapshot") || launchArgs.contains("--dump-tree")
+        if !isDiagnosticLaunch {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self else { return }
+                await self.updateManager.checkForUpdates(userInitiated: false)
+            }
+        }
+    }
+
+    public func openUpdateSheet(checkImmediately: Bool = false) {
+        summonOrOpenMainWindow()
+        showUpdateSheet = true
+        if checkImmediately {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.updateManager.checkForUpdates(userInitiated: true)
+            }
+        }
     }
 
     // MARK: - Active Tab / Pane Accessors
@@ -1196,7 +1221,23 @@ public final class WorkspaceViewModel {
                 subtitle: activePane.currentURI.displayPath,
                 category: "收藏",
                 symbolName: "star"
-            ) { [weak self] in self?.addCurrentDirectoryToFavorites() }
+            ) { [weak self] in self?.addCurrentDirectoryToFavorites() },
+
+            PaletteCommand(
+                id: "cmd.checkUpdates",
+                title: "检查软件更新…",
+                subtitle: "当前 v\(updateManager.currentVersionString) · GitHub Releases",
+                category: "应用",
+                symbolName: "arrow.triangle.2.circlepath"
+            ) { [weak self] in self?.openUpdateSheet(checkImmediately: true) },
+
+            PaletteCommand(
+                id: "cmd.changelog",
+                title: "查看版本更新说明 (CHANGELOG)",
+                subtitle: "Folio v\(updateManager.currentVersionString) 更新日志与历史版本",
+                category: "应用",
+                symbolName: "doc.text.magnifyingglass"
+            ) { [weak self] in self?.openUpdateSheet(checkImmediately: false) }
         ]
 
         // Quick-jump to Favorites
@@ -1445,9 +1486,11 @@ public final class WorkspaceViewModel {
     }
 
     private static func resolveInitialDirectoryURI() -> FileURI {
-        // Honor optional directory path argument passed on launch (skipping diagnostic flags and their values)
+        // Honor optional directory path argument passed on launch
+        // (skipping diagnostic flags such as --snapshot, --dump-tree, --view, --select-first, --show-update-sheet)
         let args = Array(ProcessInfo.processInfo.arguments.dropFirst())
-        let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree"]
+        let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree", "--view"]
+        let standaloneFlags: Set<String> = ["--light", "--dark", "--dual", "--select-first", "--show-update-sheet"]
         var idx = 0
         while idx < args.count {
             let arg = args[idx]
@@ -1455,7 +1498,7 @@ public final class WorkspaceViewModel {
                 idx += 2
                 continue
             }
-            if arg.hasPrefix("-") {
+            if standaloneFlags.contains(arg) || arg.hasPrefix("-") {
                 idx += 1
                 continue
             }

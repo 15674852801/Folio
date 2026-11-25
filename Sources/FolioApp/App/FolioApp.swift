@@ -107,6 +107,18 @@ private struct FolioMenuBarQuickLauncher: View {
 
         Divider()
 
+        if let update = workspace.updateManager.availableUpdate, workspace.updateManager.hasUnreadAvailableUpdate {
+            Button("发现新版本 \(update.tagName)…") {
+                ensureMainWindow()
+                workspace.openUpdateSheet(checkImmediately: false)
+            }
+        } else {
+            Button("检查更新…") {
+                ensureMainWindow()
+                workspace.openUpdateSheet(checkImmediately: true)
+            }
+        }
+
         Button("退出 Folio") {
             NSApp.terminate(nil)
         }
@@ -120,6 +132,19 @@ private struct FolioMenuCommands: Commands {
     @Bindable var workspace: WorkspaceViewModel
 
     var body: some Commands {
+        // App Menu Additions (Check for Updates & Release Notes)
+        CommandGroup(after: .appInfo) {
+            Divider()
+
+            Button("检查更新…") {
+                workspace.openUpdateSheet(checkImmediately: true)
+            }
+
+            Button("版本更新说明…") {
+                workspace.openUpdateSheet(checkImmediately: false)
+            }
+        }
+
         // File Menu Additions (Tabs, New Folder/File, Open, Batch Rename, Trash)
         CommandGroup(after: .newItem) {
             Button("新建标签页") {

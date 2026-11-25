@@ -675,6 +675,7 @@ private struct MillerRowView: View {
 
     private var metrics: DensityMetrics { options.density.metrics }
     private var rowCornerRadius: CGFloat { min(max(metrics.rowCornerRadius + 1, 7), 8) }
+    private var isSolidActiveSelected: Bool { isSelected && isPaneActive && !isTrailHighlight }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -701,6 +702,7 @@ private struct MillerRowView: View {
 
             if item.iCloudStatus != .notApplicable && item.iCloudStatus != .current {
                 FolioICloudBadge(status: item.iCloudStatus)
+                    .foregroundStyle(isSolidActiveSelected ? Color.white : FolioColors.textSecondary)
             }
 
             if options.showColorTags && !item.tags.isEmpty {
@@ -714,7 +716,11 @@ private struct MillerRowView: View {
             if item.isDirectory || item.isArchive {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(isHovered || isSelected ? FolioColors.textSecondary : FolioColors.textTertiary)
+                    .foregroundStyle(
+                        isSolidActiveSelected
+                            ? Color.white
+                            : (isHovered || isSelected ? FolioColors.textSecondary : FolioColors.textTertiary)
+                    )
                     .offset(x: isHovered ? 1 : 0)
             }
         }
@@ -740,7 +746,22 @@ private struct MillerRowView: View {
     @ViewBuilder
     private var filenameText: some View {
         let ext = item.fileExtension
-        if options.dimFileExtension && !ext.isEmpty && !item.isDirectory {
+        if isSolidActiveSelected {
+            if options.dimFileExtension && !ext.isEmpty && !item.isDirectory {
+                (
+                    Text(item.baseName)
+                        .foregroundColor(.white)
+                    +
+                    Text(".\(ext)")
+                        .foregroundColor(.white.opacity(0.82))
+                )
+                .font(.system(size: metrics.itemFontSize, weight: .semibold))
+            } else {
+                Text(item.name)
+                    .font(.system(size: metrics.itemFontSize, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        } else if options.dimFileExtension && !ext.isEmpty && !item.isDirectory {
             (
                 Text(item.baseName)
                     .foregroundColor(item.isHidden ? FolioColors.textTertiary : FolioColors.textPrimary)
@@ -761,12 +782,21 @@ private struct MillerRowView: View {
         let shape = RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
         if isDropTarget {
             shape.fill(FolioColors.accentSoft)
+        } else if isSolidActiveSelected {
+            shape
+                .fill(FolioColors.selectedSolid)
+                .overlay(
+                    shape.fill(
+                        LinearGradient(
+                            colors: [FolioColors.selectedSolidTopHighlight, Color.clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                )
+                .shadow(color: FolioColors.selectedSolid.opacity(0.28), radius: 4, y: 1.5)
         } else if isSelected {
-            shape.fill(
-                (isPaneActive && !isTrailHighlight)
-                    ? FolioColors.selectedActive
-                    : FolioColors.selectedInactive
-            )
+            shape.fill(FolioColors.selectedInactive)
         } else if isHovered {
             shape.fill(FolioColors.hover)
         } else {
@@ -784,16 +814,18 @@ private struct MillerRowView: View {
                 FolioColors.accent.opacity(0.72),
                 style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])
             )
-        } else if isSelected && isPaneActive && !isTrailHighlight {
+        } else if isSolidActiveSelected {
             shape
-                .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.75)
+                .strokeBorder(FolioColors.selectedSolidBorder, lineWidth: 0.75)
                 .overlay(alignment: .top) {
                     Rectangle()
-                        .fill(FolioColors.selectedTopHighlight)
+                        .fill(FolioColors.selectedSolidTopHighlight)
                         .frame(height: 0.5)
                         .padding(.horizontal, 6)
                         .padding(.top, 0.5)
                 }
+        } else if isSelected {
+            shape.strokeBorder(FolioColors.borderStrong, lineWidth: 0.75)
         } else {
             EmptyView()
         }

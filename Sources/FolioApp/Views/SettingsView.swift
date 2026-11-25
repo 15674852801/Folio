@@ -41,8 +41,16 @@ public struct SettingsView: View {
             .tabItem {
                 Label("系统接管", systemImage: "gearshape.2")
             }
+
+            AboutAndUpdatesSettingsTab(
+                workspace: workspace,
+                updateManager: workspace.updateManager
+            )
+            .tabItem {
+                Label("关于与更新", systemImage: "arrow.triangle.2.circlepath")
+            }
         }
-        .frame(width: 620, height: 470)
+        .frame(width: 660, height: 500)
         .onAppear {
             workspace.systemIntegration.refreshAllStatus()
         }
@@ -412,5 +420,196 @@ private struct SystemIntegrationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+// MARK: - Tab 5: About & GitHub Auto-Updates
+
+private struct AboutAndUpdatesSettingsTab: View {
+    @Bindable var workspace: WorkspaceViewModel
+    @Bindable var updateManager: GitHubUpdateManager
+    @State private var showLocalUpdateSheet = false
+
+    private var repositoryURL: URL {
+        URL(string: "https://github.com/\(updateManager.repositorySlug)") ?? updateManager.releasesPageURL
+    }
+
+    var body: some View {
+        Form {
+            Section("关于 Folio") {
+                HStack(spacing: 14) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 52, height: 52)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.14), radius: 4, y: 1.5)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("Folio")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(FolioColors.textPrimary)
+
+                            Text("v\(updateManager.currentVersionString)")
+                                .font(FolioTypography.monoPath(11))
+                                .foregroundStyle(FolioColors.accent)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(FolioColors.accentSoft))
+
+                            Text(GitHubReleaseInfo.currentArchitecture)
+                                .font(FolioTypography.monoPath(10.5))
+                                .foregroundStyle(FolioColors.textSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(FolioColors.hover))
+                        }
+
+                        Text("Build \(updateManager.currentBuildNumber) · 原生 macOS 现代化全能文件管理器")
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(FolioColors.textSecondary)
+
+                        HStack(spacing: 4) {
+                            Image(systemName: "link")
+                                .font(.system(size: 10.5))
+                            Button("github.com/\(updateManager.repositorySlug)") {
+                                NSWorkspace.shared.open(repositoryURL)
+                            }
+                            .buttonStyle(.plain)
+                            .underline()
+                        }
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(FolioColors.accent)
+                    }
+
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            }
+
+            if let available = updateManager.availableUpdate {
+                Section("发现新版本") {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(FolioColors.selectedSolid)
+                            )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("新版本 \(available.tagName) 已发布")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(FolioColors.textPrimary)
+                            Text("支持内置 SHA-256 校验与一键安全原地热替换重启。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(FolioColors.textSecondary)
+                        }
+
+                        Spacer()
+
+                        Button("查看详情并更新") {
+                            showLocalUpdateSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Section("软件更新") {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(updateStatusSummary)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(FolioColors.textPrimary)
+                        Text(lastCheckedSummary)
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(FolioColors.textTertiary)
+                    }
+                    Spacer()
+
+                    Button("查看版本说明 / 更新弹窗") {
+                        showLocalUpdateSheet = true
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        Task {
+                            await updateManager.checkForUpdates(userInitiated: true)
+                        }
+                    } label: {
+                        if updateManager.state == .checking {
+                            HStack(spacing: 5) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.65)
+                                Text("检查中…")
+                            }
+                        } else {
+                            Text("立即检查更新")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(updateManager.state.isBusy)
+                }
+
+                Toggle("启动时自动检查 GitHub 新版本（每 24 小时一次）", isOn: $updateManager.autoCheckEnabled)
+                Toggle("包含预发布测试版 (Pre-release)", isOn: $updateManager.includePrereleases)
+
+                if let skipped = updateManager.skippedVersionTag {
+                    LabeledContent("已跳过的版本") {
+                        HStack(spacing: 8) {
+                            Text(skipped)
+                                .font(FolioTypography.monoPath(11.5))
+                                .foregroundStyle(FolioColors.textSecondary)
+                            Button("清除跳过记录") {
+                                updateManager.clearSkippedVersion()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $showLocalUpdateSheet) {
+            UpdateSheet(updateManager: updateManager)
+        }
+    }
+
+    private var updateStatusSummary: String {
+        switch updateManager.state {
+        case .idle:
+            return "当前版本 v\(updateManager.currentVersionString)，可随时通过 GitHub Releases 检查更新"
+        case .checking:
+            return "正在连接 GitHub Releases 检查新版本…"
+        case .upToDate(let current, _, _):
+            return "已是最新版本（v\(current.description)）"
+        case .updateAvailable(let release):
+            return "发现可用更新：\(release.tagName)"
+        case .downloading(let release, let progress, _, _, _):
+            return "正在下载 \(release.tagName)（\(Int((progress * 100).rounded()))%）…"
+        case .verifying(let release):
+            return "正在校验 \(release.tagName) SHA-256 摘要…"
+        case .extracting(let release):
+            return "正在解压 \(release.tagName) 安装包…"
+        case .installing(let release):
+            return "正在替换并重启至 \(release.tagName)…"
+        case .failed(let message, _):
+            return "更新检查失败：\(message)"
+        }
+    }
+
+    private var lastCheckedSummary: String {
+        if let date = updateManager.lastCheckedAt {
+            return "上次检查时间：\(FolioFormatters.formattedDate(date))"
+        }
+        return "尚未检查过 GitHub Releases"
     }
 }

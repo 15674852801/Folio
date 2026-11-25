@@ -9,18 +9,19 @@
 *纯 Swift 6 + SwiftUI & AppKit 混合架构 · 零第三方依赖 · 单/双栏 · 树状引导线 · 真正 `⌘X` 剪切 · 统一 VFS · 内嵌双向同步终端*
 
 <p>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.0.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.0" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
-  <img src="https://img.shields.io/badge/Dependencies-Zero-0A84FF?style=for-the-badge" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Status-Active%20Development-F59E0B?style=for-the-badge" alt="Active Development" />
 </p>
 
 <p>
-  <strong>简体中文</strong> · <a href="README_EN.md">English</a>
+  <strong>简体中文</strong> · <a href="README_EN.md">English</a> · <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 <p>
+  <a href="#-下载与安装">下载与安装</a> ·
   <a href="#-界面预览">界面预览</a> ·
   <a href="#-为什么选择-folio">vs Finder</a> ·
   <a href="#-核心特性">核心特性</a> ·
@@ -38,8 +39,8 @@
 
 <br />
 
-> [!NOTE]
-> **开发预览阶段提示**：Folio 目前正处于高频打磨与细节调优阶段，**暂未发布预编译 DMG 安装包或 Homebrew Cask**。欢迎直接 [从源码本地构建体验](#-从源码构建)，也欢迎通过 Issue / PR 一起完善它。
+> [!TIP]
+> **🎉 Folio `v1.0.0` 现已正式发布！** 前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 直接下载 `Folio-v1.0.0-macos-arm64.dmg` 安装体验，或查阅完整 [更新日志（CHANGELOG）](CHANGELOG.md)。应用内置 **GitHub 一键自动检查更新**（支持 SHA-256 严格校验与原地重启升级）。
 
 ---
 
@@ -200,6 +201,24 @@ flowchart TB
 
 ---
 
+## 📥 下载与安装
+
+### 1. 下载正式版安装包（推荐）
+1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.0.0-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
+2. 双击打开 DMG，将 `Folio.app` 拖入右侧的 **`/Applications`（应用程序）** 文件夹。
+3. **首次打开说明（非公证开源版）**：由于本开源发行版暂未使用 Apple Developer ID 公证，若首次启动遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次以下命令解除隔离属性后重新打开：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Folio.app
+   ```
+
+### 2. 内置 GitHub 一键自动更新
+Folio 内置零依赖原生更新引擎（位于 **「设置 → 关于与更新」** 或菜单栏 **「检查更新…」**）：
+- 自动拉取 GitHub Releases 最新版本与发行说明，支持跳过指定版本与查看历史更新日志；
+- 下载更新包后自动结合 `SHA256SUMS.txt` 执行流式 **SHA-256 严格校验**；
+- 校验通过后一键安全备份旧版、原地原子替换并自动重启至新版本（失败自动回滚）。
+
+---
+
 ## 🛠️ 从源码构建
 
 ### 环境要求
@@ -241,8 +260,9 @@ swift test
 - [x] **开发者与终端深度联动**：`⌘K` 命令面板、内嵌双向同步 `zsh` PTY 终端、Git 状态标注、外部终端/编辑器自动探测
 - [x] **统一 VFS 引擎**：ZIP/TAR/7z 压缩包直读 + SFTP / WebDAV / S3 / OSS / R2 / SMB 远程直连（Keychain 托管）
 - [x] **系统集成能力**：`NSFileViewer` 一键接管与还原、完全磁盘访问检测、全局热键与菜单栏快捷启动器
+- [x] **正式版 v1.0.0 发布与内置更新**：自动化 DMG / ZIP / `SHA256SUMS.txt` 打包流水线、内置 GitHub Releases 自动检查更新（SHA-256 校验 + 原地无缝重启升级）
 - [ ] **视觉与交互持续精修**：更多大目录极限压测、动效细节微调、更多右键模板与多语言本地化（English / 简体中文）
-- [ ] **正式版打包与分发**：Developer ID 签名、Apple Notarization 公证、正式版 DMG、Homebrew Cask 与 Sparkle 自动更新
+- [ ] **生态分发拓展**：Developer ID 签名与 Apple Notarization 公证、Universal Binary 及 Homebrew Cask
 
 ---
 

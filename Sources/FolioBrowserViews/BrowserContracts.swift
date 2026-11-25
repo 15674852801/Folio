@@ -324,18 +324,36 @@ public enum BrowserFormatters {
         dimExtension: Bool,
         isHiddenOverride: Bool? = nil,
         alignment: NSTextAlignment = .left,
-        lineBreakMode: NSLineBreakMode = .byTruncatingMiddle
+        lineBreakMode: NSLineBreakMode = .byTruncatingMiddle,
+        isActiveSelected: Bool = false,
+        onSolidAccent: Bool = false
     ) -> NSAttributedString {
         let isHidden = isHiddenOverride ?? item.isHidden
-        let baseFont = FolioTypography.nsItemFont(density, medium: item.isDirectory)
-        let extFont = FolioTypography.nsItemFont(density, medium: false)
+        let baseFont: NSFont
+        let extFont: NSFont
+        let primaryColor: NSColor
+        let extColor: NSColor
 
-        let primaryColor = isHidden
-            ? FolioColors.nsTextTertiary
-            : FolioColors.nsTextPrimary
-        let extColor = isHidden
-            ? FolioColors.nsTextTertiary.withAlphaComponent(0.75)
-            : FolioColors.nsTextTertiary
+        if onSolidAccent {
+            baseFont = NSFont.systemFont(ofSize: density.metrics.itemFontSize, weight: .semibold)
+            extFont = NSFont.systemFont(ofSize: density.metrics.itemFontSize, weight: .medium)
+            primaryColor = NSColor.white
+            extColor = NSColor.white.withAlphaComponent(0.84)
+        } else if isActiveSelected {
+            baseFont = NSFont.systemFont(ofSize: density.metrics.itemFontSize, weight: .semibold)
+            extFont = NSFont.systemFont(ofSize: density.metrics.itemFontSize, weight: .medium)
+            primaryColor = FolioColors.nsSelectedText
+            extColor = FolioColors.nsSelectedText.withAlphaComponent(0.78)
+        } else {
+            baseFont = FolioTypography.nsItemFont(density, medium: item.isDirectory)
+            extFont = FolioTypography.nsItemFont(density, medium: false)
+            primaryColor = isHidden
+                ? FolioColors.nsTextTertiary
+                : FolioColors.nsTextPrimary
+            extColor = isHidden
+                ? FolioColors.nsTextTertiary.withAlphaComponent(0.75)
+                : FolioColors.nsTextTertiary
+        }
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = alignment

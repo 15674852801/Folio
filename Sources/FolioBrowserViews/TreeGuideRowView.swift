@@ -81,7 +81,7 @@ public final class TreeGuideRowView: NSTableRowView {
 
     /// Horizontal origin matching the Name column's leading content inset.
     public var guideOriginX: CGFloat {
-        densityMetrics.rowHorizontalInset + 6
+        densityMetrics.rowHorizontalInset + 8
     }
 
     private var effectiveCornerRadius: CGFloat {
@@ -233,17 +233,38 @@ public final class TreeGuideRowView: NSTableRowView {
                 ctx.restoreGState()
             }
 
+            // Crisp 1.0pt accent capsule border
             let borderPath = NSBezierPath(
                 roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
                 xRadius: max(1, radius - 0.5),
                 yRadius: max(1, radius - 0.5)
             )
             FolioColors.nsSelectedActiveBorder.setStroke()
-            borderPath.lineWidth = 0.75
+            borderPath.lineWidth = 1.0
             borderPath.stroke()
+
+            // Bold 3pt solid Accent focus bar inset on the leading edge of the selected capsule
+            let barRect = NSRect(
+                x: rect.minX + 3,
+                y: rect.minY + 5,
+                width: 3,
+                height: max(8, rect.height - 10)
+            )
+            let barPath = NSBezierPath(roundedRect: barRect, xRadius: 1.5, yRadius: 1.5)
+            FolioColors.nsAccent.setFill()
+            barPath.fill()
         } else {
             FolioColors.nsSelectedInactive.setFill()
             path.fill()
+
+            let borderPath = NSBezierPath(
+                roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                xRadius: max(1, radius - 0.5),
+                yRadius: max(1, radius - 0.5)
+            )
+            FolioColors.nsBorderStrong.setStroke()
+            borderPath.lineWidth = 0.75
+            borderPath.stroke()
         }
     }
 

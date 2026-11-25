@@ -278,6 +278,7 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             } else if let savedOrigin {
                 restoreScrollOrigin(savedOrigin)
             }
+            refreshVisibleItems()
         } else if metadataOnlyChanged {
             // In-place visible cell update: never reloadData or reset scroll offset!
             if sizeChanged || densityChanged || visualsChanged {
@@ -749,6 +750,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
     private let thumbImageView = NSImageView()
     private let gitPillView = AppKitGitPillView()
     private let iCloudBadgeView = NSImageView()
+    private let titlePillView = NSView()
     private let titleRow = NSStackView()
     private let tagDotsView = AppKitTagDotsView()
     private let nameField = NSTextField(labelWithString: "")
@@ -761,6 +763,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
     private var currentItem: FileItem?
     private var lastThumbnailKey: String?
     private var currentOptions: BrowserDisplayOptions = BrowserDisplayOptions()
+    private var currentIsPaneActive: Bool = true
     private var isInlineEditing = false
 
     var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
@@ -777,6 +780,9 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         }
         cardView.onHoverChanged = { [weak self] hovering in
             self?.animateThumbHoverLift(hovering)
+        }
+        cardView.onAppearanceChanged = { [weak self] in
+            self?.updateSelectionStyling()
         }
 
         thumbContainer.wantsLayer = true
@@ -812,15 +818,21 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         sizeLabel.lineBreakMode = .byTruncatingTail
         sizeLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        titlePillView.wantsLayer = true
+        titlePillView.layer?.cornerRadius = 5
+        titlePillView.layer?.cornerCurve = .continuous
+        titlePillView.translatesAutoresizingMaskIntoConstraints = false
+
         titleRow.orientation = .horizontal
         titleRow.alignment = .centerY
         titleRow.spacing = 4
         titleRow.translatesAutoresizingMaskIntoConstraints = false
         titleRow.addArrangedSubview(tagDotsView)
         titleRow.addArrangedSubview(nameField)
+        titlePillView.addSubview(titleRow)
 
         cardView.addSubview(thumbContainer)
-        cardView.addSubview(titleRow)
+        cardView.addSubview(titlePillView)
         cardView.addSubview(sizeLabel)
 
         thumbWidthConstraint = thumbContainer.widthAnchor.constraint(equalToConstant: 96)
@@ -845,12 +857,17 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
             iCloudBadgeView.widthAnchor.constraint(equalToConstant: 14),
             iCloudBadgeView.heightAnchor.constraint(equalToConstant: 14),
 
-            titleRow.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 5),
-            titleRow.leadingAnchor.constraint(greaterThanOrEqualTo: cardView.leadingAnchor, constant: 6),
-            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -6),
-            titleRow.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            titleRow.topAnchor.constraint(equalTo: titlePillView.topAnchor, constant: 1.5),
+            titleRow.bottomAnchor.constraint(equalTo: titlePillView.bottomAnchor, constant: -1.5),
+            titleRow.leadingAnchor.constraint(equalTo: titlePillView.leadingAnchor, constant: 5),
+            titleRow.trailingAnchor.constraint(equalTo: titlePillView.trailingAnchor, constant: -5),
 
-            sizeLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 1),
+            titlePillView.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 4),
+            titlePillView.leadingAnchor.constraint(greaterThanOrEqualTo: cardView.leadingAnchor, constant: 4),
+            titlePillView.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -4),
+            titlePillView.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+
+            sizeLabel.topAnchor.constraint(equalTo: titlePillView.bottomAnchor, constant: 1.5),
             sizeLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 6),
             sizeLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -6)
         ])
@@ -859,6 +876,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
     override var isSelected: Bool {
         didSet {
             cardView.isCardSelected = isSelected
+            updateSelectionStyling()
         }
     }
 
@@ -873,6 +891,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         thumbContainer.layer?.transform = CATransform3DIdentity
+        titlePillView.layer?.backgroundColor = nil
         CATransaction.commit()
         cardView.isCardSelected = false
         cardView.isHovered = false
@@ -904,6 +923,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
     ) {
         self.currentItem = item
         self.currentOptions = options
+        self.currentIsPaneActive = isPaneActive
 
         thumbWidthConstraint.constant = iconSize
         thumbHeightConstraint.constant = iconSize
@@ -913,19 +933,9 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         cardView.isCutGhost = isCutGhost
         cardView.isDropHighlighted = isDropHighlighted
 
-        if !isInlineEditing {
-            nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
-                for: item,
-                density: options.density,
-                dimExtension: options.dimFileExtension,
-                alignment: .center,
-                lineBreakMode: .byTruncatingMiddle
-            )
-        }
-
         sizeLabel.font = FolioTypography.nsMetaTabularFont(options.density)
-        sizeLabel.textColor = FolioColors.nsTextTertiary
         sizeLabel.stringValue = item.isDirectory ? (item.size != nil ? item.formattedSize : "文件夹") : item.formattedSize
+        updateSelectionStyling()
 
         if options.showColorTags && !item.tags.isEmpty {
             tagDotsView.isHidden = false
@@ -1009,9 +1019,35 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         }
     }
 
+    private func updateSelectionStyling() {
+        let activeSelected = isSelected && currentIsPaneActive && !isInlineEditing
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            titlePillView.layer?.backgroundColor = activeSelected
+                ? FolioColors.nsSelectedSolid.cgColor
+                : NSColor.clear.cgColor
+        }
+        CATransaction.commit()
+
+        sizeLabel.textColor = activeSelected ? FolioColors.nsSelectedMetaText : FolioColors.nsTextTertiary
+
+        if let item = currentItem, !isInlineEditing {
+            nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
+                for: item,
+                density: currentOptions.density,
+                dimExtension: currentOptions.dimFileExtension,
+                alignment: .center,
+                lineBreakMode: .byTruncatingMiddle,
+                onSolidAccent: activeSelected
+            )
+        }
+    }
+
     func beginInlineRename() {
         guard let item = currentItem, !isInlineEditing else { return }
         isInlineEditing = true
+        titlePillView.layer?.backgroundColor = NSColor.clear.cgColor
         nameField.isEditable = true
         nameField.isSelectable = true
         nameField.isBordered = true
@@ -1041,13 +1077,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
             if commit && !proposed.isEmpty && proposed != item.name {
                 onCommitRename?(proposed)
             }
-            nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
-                for: item,
-                density: currentOptions.density,
-                dimExtension: currentOptions.dimFileExtension,
-                alignment: .center,
-                lineBreakMode: .byTruncatingMiddle
-            )
+            updateSelectionStyling()
         }
     }
 
@@ -1089,7 +1119,14 @@ private final class IconGridCardView: NSView {
 
     var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
+    var onAppearanceChanged: (() -> Void)?
     private var trackingArea: NSTrackingArea?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+        needsDisplay = true
+    }
 
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
@@ -1150,12 +1187,25 @@ private final class IconGridCardView: NSView {
                     ctx.strokePath()
                     ctx.restoreGState()
                 }
+                let borderPath = NSBezierPath(
+                    roundedRect: rect.insetBy(dx: 0.6, dy: 0.6),
+                    xRadius: max(1, radius - 0.6),
+                    yRadius: max(1, radius - 0.6)
+                )
                 FolioColors.nsSelectedActiveBorder.setStroke()
-                path.lineWidth = 0.75
-                path.stroke()
+                borderPath.lineWidth = 1.25
+                borderPath.stroke()
             } else {
                 FolioColors.nsSelectedInactive.setFill()
                 path.fill()
+                let borderPath = NSBezierPath(
+                    roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                    xRadius: max(1, radius - 0.5),
+                    yRadius: max(1, radius - 0.5)
+                )
+                FolioColors.nsBorderStrong.setStroke()
+                borderPath.lineWidth = 0.75
+                borderPath.stroke()
             }
         } else if isHovered {
             FolioColors.nsHover.setFill()

@@ -13,12 +13,15 @@ SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
 
 APP_NAME="Folio"
 BUNDLE_ID="com.folio.filemanager"
+FOLIO_VERSION="${FOLIO_VERSION:-1.0.0}"
+FOLIO_BUILD="${FOLIO_BUILD:-1}"
+FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "==> Building FolioApp ($BUILD_CONFIG) via CommandLineTools Swift..."
+echo "==> Building FolioApp ($BUILD_CONFIG, v${FOLIO_VERSION} build ${FOLIO_BUILD}) via CommandLineTools Swift..."
 cd "$ROOT_DIR"
 "$SWIFT_BIN" build -c "$BUILD_CONFIG" --product FolioApp
 
@@ -35,6 +38,10 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$EXECUTABLE_SRC" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+
+if [[ -f "$ROOT_DIR/CHANGELOG.md" ]]; then
+  cp "$ROOT_DIR/CHANGELOG.md" "$RESOURCES_DIR/CHANGELOG.md"
+fi
 
 # Generate multi-resolution macOS AppIcon.icns using native AppKit/CoreGraphics + iconutil
 ICON_TMP="$(mktemp -d)"
@@ -187,9 +194,11 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${FOLIO_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${FOLIO_BUILD}</string>
+    <key>FolioGitHubRepository</key>
+    <string>${FOLIO_GITHUB_REPO}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSMinimumSystemVersion</key>

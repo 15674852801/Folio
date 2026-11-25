@@ -5,7 +5,9 @@ import FolioDesignSystem
 
 /// Sleek unified pane header bar combining:
 /// - Scheme badge (`ZIP`, `SFTP`, `WebDAV`, `S3`, `SMB`)
-/// - Interactive breadcrumbs with sibling folder dropdowns on `>` chevrons
+/// - Compact, semantic macOS breadcrumbs (external drive / Home / Macintosh HD start icons,
+///   tight natural-width segments via `CappedWidthLayout` with zero empty voids,
+///   and lightweight `chevron.right` buttons with lazy native `NSMenu` sibling dropdowns)
 /// - `Cmd+L` / click-to-edit `SF Mono` path input supporting `~/` expansion & Tab autocomplete
 /// - Compact icon-only Windows hierarchy controls (Expand All, Collapse All, Tree Guides, Group by Kind) in List mode
 /// - Async Git branch + dirty count pill
@@ -38,6 +40,11 @@ public struct BreadcrumbBarView: View {
     @State private var pathDraft: String = ""
     @FocusState private var isPathInputFocused: Bool
     @FocusState private var isFilterFocused: Bool
+
+    private static let rootVolumeDisplayName: String = {
+        let name = FileManager.default.displayName(atPath: "/")
+        return name.isEmpty ? "Macintosh HD" : name
+    }()
 
     public init(
         currentURI: FileURI,
@@ -196,54 +203,21 @@ public struct BreadcrumbBarView: View {
         }
     }
 
-    // MARK: - Breadcrumbs with Sibling Dropdowns
+    // MARK: - Semantic Breadcrumbs with Lazy Native Sibling Menus
 
     private var breadcrumbStrip: some View {
-        HStack(spacing: 2) {
+        let items = displayBreadcrumbItems
+        return HStack(spacing: 1) {
             FolioVFSBadge(scheme: currentURI.scheme)
 
-            let allCrumbs = currentURI.breadcrumbs
-            if isDualPane && allCrumbs.count > 1, let parentCrumb = allCrumbs.dropLast().last, let currentCrumb = allCrumbs.last {
-                BreadcrumbSegmentButton(
-                    crumb: BreadcrumbComponent(title: "…", uri: parentCrumb.uri, isArchiveBoundary: false),
-                    isLast: false,
-                    isCompact: true,
-                    onTap: {
-                        onActivatePane()
-                        onNavigate(parentCrumb.uri)
-                    }
-                )
-                .help("返回上级目录「\(parentCrumb.title)」")
-
-                BreadcrumbSiblingMenuButton(
-                    parentURI: parentCrumb.uri,
-                    currentChildURI: currentCrumb.uri,
-                    showHiddenFiles: showHiddenFiles,
-                    onSelect: { target in
-                        onActivatePane()
-                        onNavigate(target)
-                    }
-                )
-
-                BreadcrumbSegmentButton(
-                    crumb: currentCrumb,
-                    isLast: true,
-                    isCompact: true,
-                    onTap: {
-                        onActivatePane()
-                        if NSEvent.modifierFlags.contains(.command) {
-                            onOpenInNewTab(currentCrumb.uri)
-                        } else {
-                            onNavigate(currentCrumb.uri)
-                        }
-                    }
-                )
-            } else {
-                let crumbs = visibleBreadcrumbs
-                ForEach(Array(crumbs.enumerated()), id: \.element.id) { idx, crumb in
-                    let isLast = idx == crumbs.count - 1
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let isLast = idx == items.count - 1
+                switch item.kind {
+                case .segment(let crumb, let iconName, let iconColor):
                     BreadcrumbSegmentButton(
                         crumb: crumb,
+                        iconName: iconName,
+                        iconColor: iconColor,
                         isLast: isLast,
                         isCompact: isDualPane,
                         onTap: {
@@ -256,23 +230,36 @@ public struct BreadcrumbBarView: View {
                         }
                     )
 
-                    if !isLast {
-                        BreadcrumbSiblingMenuButton(
-                            parentURI: crumb.uri,
-                            currentChildURI: crumbs[idx + 1].uri,
-                            showHiddenFiles: showHiddenFiles,
-                            onSelect: { target in
-                                onActivatePane()
-                                onNavigate(target)
-                            }
-                        )
-                    }
+                case .collapsedEllipsis(let hiddenAncestors, let directParent):
+                    BreadcrumbCollapsedButton(
+                        hiddenAncestors: hiddenAncestors,
+                        directParent: directParent,
+                        isDualPane: isDualPane,
+                        onNavigate: { target in
+                            onActivatePane()
+                            onNavigate(target)
+                        }
+                    )
+                }
+
+                if !isLast,
+                   let parentURI = item.chevronParentURI,
+                   let nextChildURI = items[idx + 1].targetURI {
+                    BreadcrumbSiblingChevronButton(
+                        parentURI: parentURI,
+                        currentChildURI: nextChildURI,
+                        showHiddenFiles: showHiddenFiles,
+                        onSelect: { target in
+                            onActivatePane()
+                            onNavigate(target)
+                        }
+                    )
                 }
             }
 
             // Clicking trailing empty space enters editable SF Mono path mode
             Color.clear
-                .frame(minWidth: 4, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 6, maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     onActivatePane()
@@ -283,15 +270,126 @@ public struct BreadcrumbBarView: View {
         .frame(minWidth: 64, maxWidth: .infinity, alignment: .leading)
     }
 
-    private var visibleBreadcrumbs: [BreadcrumbComponent] {
-        let all = currentURI.breadcrumbs
+    /// Transforms raw path components into semantic macOS breadcrumbs (external drive / Home / Macintosh HD)
+    /// and collapses excessive depth cleanly for single-pane (>4 levels) and dual-pane (`… › current`) layouts.
+    private var displayBreadcrumbItems: [DisplayBreadcrumbItem] {
+        let semantic = buildSemanticSegments()
+        guard !semantic.isEmpty else { return [] }
+
         if isDualPane {
-            let maxSegments = (isFilterFocused || !filterQuery.isEmpty) ? 1 : 2
-            if all.count <= maxSegments { return all }
-            return Array(all.suffix(maxSegments))
+            if semantic.count <= 1 {
+                return semantic
+            }
+            if let last = semantic.last, semantic.count >= 2 {
+                let ancestors = semantic.dropLast().compactMap(\.component)
+                if let directParent = ancestors.last {
+                    let ellipsis = DisplayBreadcrumbItem(
+                        id: "dual-ellipsis-\(directParent.id)",
+                        kind: .collapsedEllipsis(hiddenAncestors: ancestors, fallbackParent: directParent)
+                    )
+                    return [ellipsis, last]
+                }
+            }
+            return [semantic.last!]
         }
-        if all.count <= 5 { return all }
-        return [all[0]] + Array(all.suffix(4))
+
+        // Single-pane: show up to 4 semantic segments; if >4, collapse middle segments into a clickable `···` menu.
+        if semantic.count <= 4 {
+            return semantic
+        }
+
+        let first = semantic[0]
+        let tail = Array(semantic.suffix(2))
+        let middleComponents = semantic[1..<(semantic.count - 2)].compactMap(\.component)
+        if let lastHidden = middleComponents.last {
+            let ellipsis = DisplayBreadcrumbItem(
+                id: "mid-ellipsis-\(lastHidden.id)",
+                kind: .collapsedEllipsis(hiddenAncestors: middleComponents, fallbackParent: lastHidden)
+            )
+            return [first, ellipsis] + tail
+        }
+        return [first] + tail
+    }
+
+    private func buildSemanticSegments() -> [DisplayBreadcrumbItem] {
+        let raw = currentURI.breadcrumbs
+        guard !raw.isEmpty else { return [] }
+
+        // Local filesystem semantic start icons (visual presentation only; Cmd+L editing always uses full absolute path).
+        if currentURI.isLocal {
+            // 1. External volume: /Volumes/<VolumeName>/... -> orange externaldrive.fill + <VolumeName>
+            if raw.count >= 3 && raw[0].title == "/" && raw[1].title == "Volumes" {
+                let volumeCrumb = raw[2]
+                var result: [DisplayBreadcrumbItem] = [
+                    DisplayBreadcrumbItem(
+                        id: "vol-\(volumeCrumb.id)",
+                        kind: .segment(volumeCrumb, iconName: "externaldrive.fill", iconColor: Color(nsColor: .systemOrange))
+                    )
+                ]
+                for comp in raw.dropFirst(3) {
+                    result.append(DisplayBreadcrumbItem(
+                        id: comp.id,
+                        kind: .segment(comp, iconName: nil, iconColor: nil)
+                    ))
+                }
+                return result
+            }
+
+            // 2. Current user home directory: /Users/<username>/... -> blue house.fill + <username>
+            let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+            if let localPath = currentURI.localFileURL?.standardizedFileURL.path,
+               (localPath == homePath || localPath.hasPrefix(homePath + "/")),
+               let homeIdx = raw.firstIndex(where: { $0.uri.localFileURL?.standardizedFileURL.path == homePath }) {
+                let homeCrumb = raw[homeIdx]
+                var result: [DisplayBreadcrumbItem] = [
+                    DisplayBreadcrumbItem(
+                        id: "home-\(homeCrumb.id)",
+                        kind: .segment(homeCrumb, iconName: "house.fill", iconColor: FolioColors.accent)
+                    )
+                ]
+                for comp in raw.dropFirst(homeIdx + 1) {
+                    result.append(DisplayBreadcrumbItem(
+                        id: comp.id,
+                        kind: .segment(comp, iconName: nil, iconColor: nil)
+                    ))
+                }
+                return result
+            }
+
+            // 3. System root `/` -> internaldrive.fill + Macintosh HD (or localized root volume name)
+            if raw[0].title == "/" {
+                let rootDisplay = BreadcrumbComponent(
+                    title: Self.rootVolumeDisplayName,
+                    uri: raw[0].uri,
+                    isArchiveBoundary: false
+                )
+                var result: [DisplayBreadcrumbItem] = [
+                    DisplayBreadcrumbItem(
+                        id: "root-\(rootDisplay.id)",
+                        kind: .segment(rootDisplay, iconName: "internaldrive.fill", iconColor: FolioColors.textSecondary)
+                    )
+                ]
+                for comp in raw.dropFirst(1) {
+                    result.append(DisplayBreadcrumbItem(
+                        id: comp.id,
+                        kind: .segment(comp, iconName: nil, iconColor: nil)
+                    ))
+                }
+                return result
+            }
+        }
+
+        // Archive / Remote paths: preserve components and highlight archive boundaries with doc.zipper.
+        return raw.map { comp in
+            DisplayBreadcrumbItem(
+                id: comp.id,
+                kind: .segment(
+                    comp,
+                    iconName: comp.isArchiveBoundary ? "doc.zipper" : nil,
+                    iconColor: comp.isArchiveBoundary ? FolioColors.archiveBadge : nil
+                )
+            )
+        }
     }
 
     // MARK: - Editable SF Mono Path Input (Cmd+L)
@@ -423,7 +521,7 @@ public struct BreadcrumbBarView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(FolioColors.textPrimary)
                 .focused($isFilterFocused)
-                .frame(width: isExpanded ? (isDualPane ? 86 : 136) : (isDualPane ? 46 : 74))
+                .frame(width: isExpanded ? (isDualPane ? 72 : 136) : (isDualPane ? 46 : 74))
                 .animation(FolioMotion.snappySpring, value: isExpanded)
                 .onKeyPress(.escape) {
                     filterQuery = ""
@@ -464,126 +562,351 @@ public struct BreadcrumbBarView: View {
     }
 }
 
+// MARK: - Display Breadcrumb Item Model
+
+private struct DisplayBreadcrumbItem: Identifiable {
+    enum Kind {
+        case segment(BreadcrumbComponent, iconName: String?, iconColor: Color?)
+        case collapsedEllipsis(hiddenAncestors: [BreadcrumbComponent], fallbackParent: BreadcrumbComponent)
+    }
+
+    let id: String
+    let kind: Kind
+
+    var component: BreadcrumbComponent? {
+        if case .segment(let comp, _, _) = kind { return comp }
+        return nil
+    }
+
+    var targetURI: FileURI? {
+        switch kind {
+        case .segment(let comp, _, _): return comp.uri
+        case .collapsedEllipsis(_, let fallbackParent): return fallbackParent.uri
+        }
+    }
+
+    var chevronParentURI: FileURI? {
+        switch kind {
+        case .segment(let comp, _, _): return comp.uri
+        case .collapsedEllipsis(_, let fallbackParent): return fallbackParent.uri
+        }
+    }
+}
+
+// MARK: - Tight Non-Greedy Capped-Width Layout
+
+/// Wraps a single label at its exact natural width up to `maxWidth` (and shrinks gracefully if the
+/// parent proposes less), completely eliminating SwiftUI `.frame(maxWidth:)` greedy empty gaps.
+private struct CappedWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let ideal = subview.sizeThatFits(.unspecified)
+        let cap: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            cap = min(maxWidth, max(0, proposedWidth))
+        } else {
+            cap = maxWidth
+        }
+        let targetWidth = min(ideal.width, cap)
+        let fitted = subview.sizeThatFits(ProposedViewSize(width: targetWidth, height: proposal.height))
+        return CGSize(width: min(fitted.width, targetWidth), height: fitted.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+}
+
 // MARK: - Interactive Breadcrumb Segment Chip
 
 private struct BreadcrumbSegmentButton: View {
     let crumb: BreadcrumbComponent
+    let iconName: String?
+    let iconColor: Color?
     let isLast: Bool
     var isCompact: Bool = false
     let onTap: () -> Void
 
     @State private var isHovering = false
 
+    private var maxLabelWidth: CGFloat {
+        if isCompact {
+            return isLast ? 140 : 72
+        }
+        return isLast ? 240 : 180
+    }
+
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 3) {
-                if crumb.isArchiveBoundary {
-                    Image(systemName: "doc.zipper")
-                        .font(.system(size: 10))
-                        .foregroundStyle(FolioColors.archiveBadge)
+            HStack(spacing: 4.5) {
+                if let iconName {
+                    Image(systemName: iconName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(iconColor ?? FolioColors.textSecondary)
                 }
-                Text(crumb.title)
-                    .font(.system(size: 12, weight: isLast ? .semibold : .regular))
-                    .foregroundStyle(isLast || isHovering ? FolioColors.textPrimary : FolioColors.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: isCompact ? (isLast ? 104 : 72) : 136, alignment: .leading)
+
+                CappedWidthLayout(maxWidth: maxLabelWidth) {
+                    Text(crumb.title)
+                        .font(.system(size: 12.5, weight: isLast ? .semibold : .regular))
+                        .foregroundStyle(
+                            isLast
+                                ? FolioColors.textPrimary
+                                : (isHovering ? FolioColors.textPrimary : FolioColors.textSecondary)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
-            .padding(.horizontal, isCompact ? 4 : 5.5)
+            .padding(.horizontal, isLast ? (isCompact ? 6 : 7) : (isCompact ? 5 : 6))
             .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovering ? FolioColors.hover : Color.clear)
-            )
+            .background {
+                if isLast {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovering ? FolioColors.hover : FolioColors.hover.opacity(0.85))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(FolioColors.borderSubtle, lineWidth: 0.5)
+                        )
+                } else {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovering ? FolioColors.hover : Color.clear)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .animation(FolioMotion.microSpring, value: isHovering)
         }
         .buttonStyle(.plain)
         .layoutPriority(isLast ? 1 : 0)
         .onHover { isHovering = $0 }
-        .help("点击进入 · ⌘点击在新标签页打开")
+        .help(isLast ? "\(crumb.title) · ⌘点击在新标签页打开" : "点击进入「\(crumb.title)」 · ⌘点击在新标签页打开")
     }
 }
 
-// MARK: - Breadcrumb Sibling Chevron Menu
+// MARK: - Collapsed Middle / Ancestor Ellipsis Button
 
-private struct BreadcrumbSiblingMenuButton: View {
+private struct BreadcrumbCollapsedButton: View {
+    let hiddenAncestors: [BreadcrumbComponent]
+    let directParent: BreadcrumbComponent
+    let isDualPane: Bool
+    let onNavigate: (FileURI) -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button {
+            if isDualPane || hiddenAncestors.count <= 1 {
+                onNavigate(directParent.uri)
+            } else {
+                let event = NSApp.currentEvent
+                let entries = hiddenAncestors.map { (title: $0.title, uri: $0.uri, isCurrent: false) }
+                BreadcrumbNativeMenuPresenter.shared.present(
+                    entries: entries,
+                    emptyTitle: "无上级目录",
+                    event: event,
+                    onSelect: onNavigate
+                )
+            }
+        } label: {
+            Text(isDualPane ? "…" : "···")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(isHovering ? FolioColors.textPrimary : FolioColors.textSecondary)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, isDualPane ? 4.5 : 5.5)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovering ? FolioColors.hover : Color.clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .animation(FolioMotion.microSpring, value: isHovering)
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .onHover { isHovering = $0 }
+        .help(
+            isDualPane || hiddenAncestors.count <= 1
+                ? "返回上级目录「\(directParent.title)」"
+                : "查看已收拢的 \(hiddenAncestors.count) 级目录"
+        )
+    }
+}
+
+// MARK: - Lightweight Chevron Button with Lazy Native NSMenu Sibling Dropdown
+
+private struct BreadcrumbSiblingChevronButton: View {
     let parentURI: FileURI
     let currentChildURI: FileURI
     let showHiddenFiles: Bool
     let onSelect: (FileURI) -> Void
 
-    @State private var siblings: [FileItem] = []
     @State private var isHovering = false
 
     var body: some View {
-        Menu {
-            if siblings.isEmpty {
-                Text("正在加载同级目录…")
-            } else {
-                ForEach(siblings) { folder in
-                    Button {
-                        onSelect(folder.uri)
-                    } label: {
-                        HStack {
-                            Text(folder.name)
-                            if folder.uri == currentChildURI {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            }
+        Button {
+            openSiblingMenu()
         } label: {
             Image(systemName: "chevron.right")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(isHovering ? FolioColors.textPrimary : FolioColors.textTertiary.opacity(0.8))
-                .frame(width: 14, height: 18)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(
+                    isHovering
+                        ? FolioColors.textSecondary
+                        : FolioColors.textTertiary.opacity(0.65)
+                )
+                .frame(width: 16, height: 20)
                 .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
                         .fill(isHovering ? FolioColors.hover : Color.clear)
                 )
                 .contentShape(Rectangle())
+                .animation(FolioMotion.microSpring, value: isHovering)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .onAppear {
-            loadSiblings()
-        }
-        .onChange(of: parentURI) { _, _ in
-            loadSiblings()
+        .help("展开同级目录列表")
+    }
+
+    private func openSiblingMenu() {
+        let targetParent = parentURI
+        let activeChild = currentChildURI
+        let includeHidden = showHiddenFiles
+        let anchorWindow = NSApp.currentEvent?.window ?? NSApp.keyWindow
+        let anchorLocation = NSApp.currentEvent?.locationInWindow
+
+        Task.detached(priority: .userInitiated) {
+            let entries = Self.loadSiblingFolders(
+                in: targetParent,
+                activeChild: activeChild,
+                includeHidden: includeHidden
+            )
+            await MainActor.run {
+                BreadcrumbNativeMenuPresenter.shared.present(
+                    entries: entries,
+                    emptyTitle: "无同级子文件夹",
+                    window: anchorWindow,
+                    locationInWindow: anchorLocation,
+                    onSelect: onSelect
+                )
+            }
         }
     }
 
-    private func loadSiblings() {
-        let target = parentURI
-        let includeHidden = showHiddenFiles
-        Task.detached(priority: .utility) {
-            guard target.isLocal, let url = target.localFileURL else { return }
-            let options: FileManager.DirectoryEnumerationOptions = includeHidden ? [] : [.skipsHiddenFiles]
-            let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .nameKey]
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: url,
-                includingPropertiesForKeys: keys,
-                options: options
-            ) else { return }
+    private nonisolated static func loadSiblingFolders(
+        in parentURI: FileURI,
+        activeChild: FileURI,
+        includeHidden: Bool
+    ) -> [(title: String, uri: FileURI, isCurrent: Bool)] {
+        guard parentURI.isLocal, let url = parentURI.localFileURL else { return [] }
+        let options: FileManager.DirectoryEnumerationOptions = includeHidden ? [] : [.skipsHiddenFiles]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .nameKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: options
+        ) else {
+            return []
+        }
 
-            let folders = urls.compactMap { childURL -> FileItem? in
-                let vals = try? childURL.resourceValues(forKeys: Set(keys))
-                guard vals?.isDirectory == true && vals?.isPackage != true else { return nil }
-                return FileItem(
-                    uri: FileURI.fileURL(childURL),
-                    name: vals?.name ?? childURL.lastPathComponent,
-                    kind: .folder
+        var folders: [(title: String, uri: FileURI, isCurrent: Bool)] = []
+        folders.reserveCapacity(min(urls.count, 60))
+        for childURL in urls {
+            let vals = try? childURL.resourceValues(forKeys: Set(keys))
+            guard vals?.isDirectory == true && vals?.isPackage != true else { continue }
+            let uri = FileURI.fileURL(childURL)
+            let name = vals?.name ?? childURL.lastPathComponent
+            folders.append((title: name, uri: uri, isCurrent: uri == activeChild))
+        }
+        folders.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if folders.count > 60 {
+            return Array(folders.prefix(60))
+        }
+        return folders
+    }
+}
+
+// MARK: - Native AppKit NSMenu Presenter (Lazy, Zero Black PopUpButton Chrome)
+
+@MainActor
+private final class BreadcrumbNativeMenuPresenter: NSObject {
+    static let shared = BreadcrumbNativeMenuPresenter()
+
+    private var activeCallback: ((FileURI) -> Void)?
+
+    private lazy var folderMenuIcon: NSImage = {
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            .applying(NSImage.SymbolConfiguration(hierarchicalColor: .systemBlue))
+        let img = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+            ?? NSImage(size: NSSize(width: 14, height: 14))
+        img.isTemplate = false
+        img.size = NSSize(width: 14, height: 14)
+        return img
+    }()
+
+    func present(
+        entries: [(title: String, uri: FileURI, isCurrent: Bool)],
+        emptyTitle: String,
+        event: NSEvent?,
+        onSelect: @escaping (FileURI) -> Void
+    ) {
+        present(
+            entries: entries,
+            emptyTitle: emptyTitle,
+            window: event?.window ?? NSApp.keyWindow,
+            locationInWindow: event?.locationInWindow,
+            onSelect: onSelect
+        )
+    }
+
+    func present(
+        entries: [(title: String, uri: FileURI, isCurrent: Bool)],
+        emptyTitle: String,
+        window: NSWindow?,
+        locationInWindow: NSPoint?,
+        onSelect: @escaping (FileURI) -> Void
+    ) {
+        guard let window, let contentView = window.contentView else { return }
+
+        let menu = NSMenu(title: "")
+        menu.autoenablesItems = false
+        activeCallback = onSelect
+
+        if entries.isEmpty {
+            let emptyItem = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        } else {
+            for entry in entries {
+                let item = NSMenuItem(
+                    title: entry.title,
+                    action: #selector(handleMenuSelection(_:)),
+                    keyEquivalent: ""
                 )
-            }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            .prefix(40)
-
-            await MainActor.run {
-                self.siblings = Array(folders)
+                item.target = self
+                item.representedObject = entry.uri
+                item.image = folderMenuIcon
+                item.state = entry.isCurrent ? .on : .off
+                item.isEnabled = true
+                menu.addItem(item)
             }
         }
+
+        let winPt = locationInWindow ?? window.mouseLocationOutsideOfEventStream
+        let viewPt = contentView.convert(winPt, from: nil)
+        let popupPt = contentView.isFlipped
+            ? NSPoint(x: max(4, viewPt.x - 8), y: viewPt.y + 12)
+            : NSPoint(x: max(4, viewPt.x - 8), y: viewPt.y - 12)
+        menu.popUp(positioning: nil, at: popupPt, in: contentView)
+    }
+
+    @objc private func handleMenuSelection(_ sender: NSMenuItem) {
+        guard let uri = sender.representedObject as? FileURI else { return }
+        activeCallback?(uri)
     }
 }

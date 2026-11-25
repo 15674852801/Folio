@@ -62,6 +62,11 @@ let package = Package(
             name: "FolioTransferTests",
             dependencies: ["FolioCore", "FolioTransfer"],
             path: "Tests/FolioTransferTests"
+        ),
+        .testTarget(
+            name: "FolioTerminalAndSystemTests",
+            dependencies: ["FolioCore", "FolioTerminalAndSystem"],
+            path: "Tests/FolioTerminalAndSystemTests"
         )
     ]
 )

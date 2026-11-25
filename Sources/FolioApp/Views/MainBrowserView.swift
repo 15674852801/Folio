@@ -16,6 +16,7 @@ public struct MainBrowserView: View {
     @Namespace private var viewModeNamespace
     @Namespace private var tabNamespace
 
+    @State private var sidebarWidth: CGFloat = 256
     @State private var terminalHeight: CGFloat = 190
     @State private var dualSplitRatio: CGFloat = 0.5
     @State private var keyEventMonitor: Any?
@@ -102,6 +103,9 @@ public struct MainBrowserView: View {
                     workspace.deleteRemoteBookmark(bookmark)
                 }
             )
+        }
+        .sheet(isPresented: $workspace.showUpdateSheet) {
+            UpdateSheet(updateManager: workspace.updateManager)
         }
         .sheet(item: Binding(
             get: { workspace.conflictResolver.activePrompt },
@@ -192,6 +196,12 @@ public struct MainBrowserView: View {
             // Island 3: Fluid Spring-Sliding 3-View Segmented Switcher
             viewModeIsland
 
+            // Subtle Unread Update Badge Pill (0pt footprint when up-to-date)
+            if workspace.updateManager.hasUnreadAvailableUpdate {
+                updateAvailableBadgeButton
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
             // Island 4: Unified Right Efficiency Controls Island
             rightControlsIsland
         }
@@ -273,17 +283,28 @@ public struct MainBrowserView: View {
                         Text(mode.localizedTitle)
                             .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
                     }
-                    .foregroundStyle(isSelected ? FolioColors.accent : FolioColors.textSecondary)
+                    .foregroundStyle(isSelected ? Color.white : FolioColors.textSecondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background {
                         if isSelected {
                             Capsule(style: .continuous)
-                                .fill(FolioColors.selectedActive)
+                                .fill(FolioColors.selectedSolid)
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(FolioColors.accent.opacity(0.24), lineWidth: 0.5)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [FolioColors.selectedSolidTopHighlight, .clear],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                        )
                                 )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(FolioColors.selectedSolidTopHighlight, lineWidth: 0.75)
+                                )
+                                .shadow(color: FolioColors.accent.opacity(0.24), radius: 4, y: 1)
                                 .matchedGeometryEffect(id: "activeViewModePill", in: viewModeNamespace)
                         }
                     }
@@ -293,6 +314,34 @@ public struct MainBrowserView: View {
                 .help("切换\(mode.localizedTitle)视图")
             }
         }
+    }
+
+    private var updateAvailableBadgeButton: some View {
+        let tag = workspace.updateManager.availableUpdate?.tagName ?? ""
+        return Button {
+            workspace.openUpdateSheet(checkImmediately: false)
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(FolioColors.gitAdded)
+                    .frame(width: 6.5, height: 6.5)
+                Text("发现新版本")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(FolioColors.accent)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(FolioColors.accentSoft)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.7)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(tag.isEmpty ? "发现 Folio 新版本，点击查看更新详情" : "发现 Folio \(tag)，点击查看更新说明并一键升级")
     }
 
     private var rightControlsIsland: some View {
@@ -448,8 +497,15 @@ public struct MainBrowserView: View {
                         workspace.removeFavorite(fav)
                     }
                 )
-                .frame(width: 214)
+                .frame(width: sidebarWidth)
                 .transition(.move(edge: .leading).combined(with: .opacity))
+
+                SidebarResizeHandle(
+                    width: $sidebarWidth,
+                    minWidth: 210,
+                    maxWidth: 360,
+                    defaultWidth: 256
+                )
             }
 
             // Center Main Content Workspace: opaque clean canvas (zero clipShape/shadow over NSViewRepresentable
@@ -518,191 +574,25 @@ public struct MainBrowserView: View {
         let tab = workspace.activeTab
         return GeometryReader { geo in
             if tab.isDualPane {
-                let leftWidth = max(260, min(geo.size.width - 260, geo.size.width * dualSplitRatio))
-                HStack(spacing: 0) {
-                    paneColumn(pane: tab.leftPane, isActive: tab.activeSide == .left, isDualPane: true)
-                        .frame(width: leftWidth)
-
-                    // Subtle Draggable Split Divider
-                    Rectangle()
-                        .fill(FolioColors.borderSubtle)
-                        .frame(width: 1)
-                        .padding(.horizontal, 2)
-                        .contentShape(Rectangle())
-                        .onHover { hovering in
-                            if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                        }
-                        .gesture(
-                            DragGesture(minimumDistance: 1)
-                                .onChanged { value in
-                                    let proposed = (leftWidth + value.translation.width) / max(1, geo.size.width)
-                                    dualSplitRatio = min(max(proposed, 0.25), 0.75)
-                                }
-                        )
-
-                    paneColumn(pane: tab.rightPane, isActive: tab.activeSide == .right, isDualPane: true)
-                        .frame(maxWidth: .infinity)
-                }
+                DualPaneSplitView(
+                    workspace: workspace,
+                    leftPane: tab.leftPane,
+                    rightPane: tab.rightPane,
+                    isLeftActive: tab.activeSide == .left,
+                    isRightActive: tab.activeSide == .right,
+                    dualSplitRatio: $dualSplitRatio,
+                    totalWidth: geo.size.width
+                )
             } else {
-                paneColumn(pane: tab.leftPane, isActive: true, isDualPane: false)
+                BrowserPaneColumnView(
+                    workspace: workspace,
+                    pane: tab.leftPane,
+                    isActive: true,
+                    isDualPane: false
+                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private func paneColumn(pane: PaneViewModel, isActive: Bool, isDualPane: Bool) -> some View {
-        @Bindable var bindablePane = pane
-        let bridge = workspace.bridge(for: pane)
-        let cutURIs = workspace.cutboard.cutSet
-
-        VStack(spacing: 0) {
-            // 2pt Accent Top Glow Bar (visible cleanly in Dual-Pane mode for crystal-clear active focus)
-            if isDualPane {
-                FolioPaneFocusBar(isActive: isActive)
-            }
-
-            // Unified Breadcrumb + Integrated Hierarchy Icon Controls + Git Pill + Instant Filter
-            BreadcrumbBarView(
-                currentURI: pane.currentURI,
-                gitSummary: pane.gitSummary,
-                isEditingPath: $bindablePane.isEditingPath,
-                filterQuery: $bindablePane.filterQuery,
-                isSpotlightMode: $bindablePane.isSpotlightMode,
-                filterFieldFocusTrigger: pane.filterFocusTrigger,
-                showHiddenFiles: workspace.showHiddenFiles,
-                isActivePane: isActive,
-                isDualPane: isDualPane,
-                isListMode: workspace.viewMode == .list,
-                showTreeGuides: workspace.showTreeGuides,
-                groupByKind: workspace.groupByKind,
-                onExpandAll: {
-                    pane.sendCommand(.expandAll)
-                },
-                onCollapseAll: {
-                    pane.sendCommand(.collapseAll)
-                },
-                onToggleTreeGuides: {
-                    workspace.showTreeGuides.toggle()
-                },
-                onToggleGroupByKind: {
-                    workspace.groupByKind.toggle()
-                },
-                onNavigate: { uri in
-                    pane.navigate(to: uri, recordHistory: true)
-                },
-                onOpenInNewTab: { uri in
-                    workspace.openInNewTab(uri: uri)
-                },
-                onCopyCurrentPath: {
-                    workspace.copyAbsolutePaths([pane.currentURI], shellEscaped: false)
-                },
-                onActivatePane: {
-                    workspace.focusPane(pane)
-                }
-            )
-
-            // Active Filter / Tag Banner if active
-            if pane.activeTagFilter != nil || pane.isSpotlightMode {
-                HStack(spacing: 8) {
-                    if let tag = pane.activeTagFilter {
-                        HStack(spacing: 5) {
-                            Circle().fill(FolioColors.tagColor(tag)).frame(width: 8, height: 8)
-                            Text("标签筛选：\(tag.localizedName)")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(FolioColors.accent)
-                        Button("清除筛选") {
-                            pane.activeTagFilter = nil
-                        }
-                        .font(.system(size: 11))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(FolioColors.textSecondary)
-                    }
-                    if pane.isSpotlightMode {
-                        Label("Spotlight 全局检索模式", systemImage: "sparkle.magnifyingglass")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(FolioColors.accent)
-                        Button("退出 Spotlight") {
-                            pane.isSpotlightMode = false
-                            pane.filterQuery = ""
-                        }
-                        .font(.system(size: 11))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(FolioColors.textSecondary)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4)
-                .background(FolioColors.accentSoft.opacity(0.55))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(FolioColors.borderSubtle).frame(height: 0.5)
-                }
-            }
-
-            // Main File View Area (stable view identity — zero dynamic .id() to preserve scroll position)
-            ZStack {
-                if let errorMsg = pane.errorMessage {
-                    FolioEmptyStateView(
-                        icon: "exclamationmark.triangle",
-                        title: "无法打开此位置",
-                        subtitle: errorMsg,
-                        actionTitle: "重试",
-                        action: { pane.reload(preserveSelection: false) }
-                    )
-                } else {
-                    switch workspace.viewMode {
-                    case .list:
-                        HierarchicalListView(
-                            directoryURI: pane.currentURI,
-                            items: pane.displayedItems,
-                            selectedURIs: $bindablePane.selectedURIs,
-                            cutURIs: cutURIs,
-                            isPaneActive: isActive,
-                            isDualPane: isDualPane,
-                            options: workspace.displayOptions,
-                            command: pane.pendingCommand,
-                            router: workspace.router,
-                            delegate: bridge
-                        )
-                    case .grid:
-                        IconGridView(
-                            directoryURI: pane.currentURI,
-                            items: pane.displayedItems,
-                            selectedURIs: $bindablePane.selectedURIs,
-                            cutURIs: cutURIs,
-                            iconSize: workspace.gridIconSize,
-                            isPaneActive: isActive,
-                            options: workspace.displayOptions,
-                            command: pane.pendingCommand,
-                            router: workspace.router,
-                            delegate: bridge
-                        )
-                    case .columns:
-                        MillerColumnsView(
-                            directoryURI: pane.currentURI,
-                            items: pane.displayedItems,
-                            selectedURIs: $bindablePane.selectedURIs,
-                            cutURIs: cutURIs,
-                            isPaneActive: isActive,
-                            options: workspace.displayOptions,
-                            command: pane.pendingCommand,
-                            router: workspace.router,
-                            delegate: bridge
-                        )
-                    }
-                }
-
-                if pane.isLoading && pane.displayedItems.isEmpty {
-                    ProgressView("正在加载目录…")
-                        .controlSize(.small)
-                        .padding(14)
-                        .folioSurface(.popoverPanel, cornerRadius: 10)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
     }
 
     private var terminalResizeHandle: some View {
@@ -997,7 +887,7 @@ private struct TopTabChip: View {
                     .fill(FolioColors.glassIslandFill)
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.6)
+                            .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.9)
                     )
                     .shadow(color: .black.opacity(0.05), radius: 3, y: 1)
                     .matchedGeometryEffect(id: "activeTabPill", in: namespace)
@@ -1034,6 +924,308 @@ private struct TransferPulseDot: View {
                 .frame(width: 6.5, height: 6.5)
         }
         .onAppear { pulsing = true }
+    }
+}
+
+// MARK: - Standalone Pane Column & Dual-Pane Split (Avoids Local @Bindable in Release SIL)
+
+private struct DualPaneSplitView: View {
+    @Bindable var workspace: WorkspaceViewModel
+    let leftPane: PaneViewModel
+    let rightPane: PaneViewModel
+    let isLeftActive: Bool
+    let isRightActive: Bool
+    @Binding var dualSplitRatio: CGFloat
+    let totalWidth: CGFloat
+
+    var body: some View {
+        let leftWidth = max(260, min(totalWidth - 260, totalWidth * dualSplitRatio))
+        HStack(spacing: 0) {
+            BrowserPaneColumnView(
+                workspace: workspace,
+                pane: leftPane,
+                isActive: isLeftActive,
+                isDualPane: true
+            )
+            .frame(width: leftWidth)
+
+            DualPaneSplitDivider(
+                dualSplitRatio: $dualSplitRatio,
+                leftWidth: leftWidth,
+                totalWidth: totalWidth
+            )
+
+            BrowserPaneColumnView(
+                workspace: workspace,
+                pane: rightPane,
+                isActive: isRightActive,
+                isDualPane: true
+            )
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private struct BrowserPaneColumnView: View {
+    @Bindable var workspace: WorkspaceViewModel
+    @Bindable var pane: PaneViewModel
+    let isActive: Bool
+    let isDualPane: Bool
+
+    var body: some View {
+        let bridge = workspace.bridge(for: pane)
+        let cutURIs = workspace.cutboard.cutSet
+
+        VStack(spacing: 0) {
+            // 2pt Accent Top Glow Bar (visible cleanly in Dual-Pane mode for crystal-clear active focus)
+            if isDualPane {
+                FolioPaneFocusBar(isActive: isActive)
+            }
+
+            // Unified Breadcrumb + Integrated Hierarchy Icon Controls + Git Pill + Instant Filter
+            BreadcrumbBarView(
+                currentURI: pane.currentURI,
+                gitSummary: pane.gitSummary,
+                isEditingPath: $pane.isEditingPath,
+                filterQuery: $pane.filterQuery,
+                isSpotlightMode: $pane.isSpotlightMode,
+                filterFieldFocusTrigger: pane.filterFocusTrigger,
+                showHiddenFiles: workspace.showHiddenFiles,
+                isActivePane: isActive,
+                isDualPane: isDualPane,
+                isListMode: workspace.viewMode == .list,
+                showTreeGuides: workspace.showTreeGuides,
+                groupByKind: workspace.groupByKind,
+                onExpandAll: {
+                    pane.sendCommand(.expandAll)
+                },
+                onCollapseAll: {
+                    pane.sendCommand(.collapseAll)
+                },
+                onToggleTreeGuides: {
+                    workspace.showTreeGuides.toggle()
+                },
+                onToggleGroupByKind: {
+                    workspace.groupByKind.toggle()
+                },
+                onNavigate: { uri in
+                    pane.navigate(to: uri, recordHistory: true)
+                },
+                onOpenInNewTab: { uri in
+                    workspace.openInNewTab(uri: uri)
+                },
+                onCopyCurrentPath: {
+                    workspace.copyAbsolutePaths([pane.currentURI], shellEscaped: false)
+                },
+                onActivatePane: {
+                    workspace.focusPane(pane)
+                }
+            )
+
+            // Active Filter / Tag Banner if active
+            if pane.activeTagFilter != nil || pane.isSpotlightMode {
+                HStack(spacing: 8) {
+                    if let tag = pane.activeTagFilter {
+                        HStack(spacing: 5) {
+                            Circle().fill(FolioColors.tagColor(tag)).frame(width: 8, height: 8)
+                            Text("标签筛选：\(tag.localizedName)")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(FolioColors.accent)
+                        Button("清除筛选") {
+                            pane.activeTagFilter = nil
+                        }
+                        .font(.system(size: 11))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(FolioColors.textSecondary)
+                    }
+                    if pane.isSpotlightMode {
+                        Label("Spotlight 全局检索模式", systemImage: "sparkle.magnifyingglass")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(FolioColors.accent)
+                        Button("退出 Spotlight") {
+                            pane.isSpotlightMode = false
+                            pane.filterQuery = ""
+                        }
+                        .font(.system(size: 11))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(FolioColors.textSecondary)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(FolioColors.accentSoft.opacity(0.55))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(FolioColors.borderSubtle).frame(height: 0.5)
+                }
+            }
+
+            // Main File View Area (stable view identity — zero dynamic .id() to preserve scroll position)
+            ZStack {
+                if let errorMsg = pane.errorMessage {
+                    FolioEmptyStateView(
+                        icon: "exclamationmark.triangle",
+                        title: "无法打开此位置",
+                        subtitle: errorMsg,
+                        actionTitle: "重试",
+                        action: { pane.reload(preserveSelection: false) }
+                    )
+                } else {
+                    switch workspace.viewMode {
+                    case .list:
+                        HierarchicalListView(
+                            directoryURI: pane.currentURI,
+                            items: pane.displayedItems,
+                            selectedURIs: $pane.selectedURIs,
+                            cutURIs: cutURIs,
+                            isPaneActive: isActive,
+                            isDualPane: isDualPane,
+                            options: workspace.displayOptions,
+                            command: pane.pendingCommand,
+                            router: workspace.router,
+                            delegate: bridge
+                        )
+                    case .grid:
+                        IconGridView(
+                            directoryURI: pane.currentURI,
+                            items: pane.displayedItems,
+                            selectedURIs: $pane.selectedURIs,
+                            cutURIs: cutURIs,
+                            iconSize: workspace.gridIconSize,
+                            isPaneActive: isActive,
+                            options: workspace.displayOptions,
+                            command: pane.pendingCommand,
+                            router: workspace.router,
+                            delegate: bridge
+                        )
+                    case .columns:
+                        MillerColumnsView(
+                            directoryURI: pane.currentURI,
+                            items: pane.displayedItems,
+                            selectedURIs: $pane.selectedURIs,
+                            cutURIs: cutURIs,
+                            isPaneActive: isActive,
+                            options: workspace.displayOptions,
+                            command: pane.pendingCommand,
+                            router: workspace.router,
+                            delegate: bridge
+                        )
+                    }
+                }
+
+                if pane.isLoading && pane.displayedItems.isEmpty {
+                    ProgressView("正在加载目录…")
+                        .controlSize(.small)
+                        .padding(14)
+                        .folioSurface(.popoverPanel, cornerRadius: 10)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+// MARK: - Dual-Pane Split Divider (Standalone View to Keep Release SIL Clean)
+
+private struct DualPaneSplitDivider: View {
+    @Binding var dualSplitRatio: CGFloat
+    let leftWidth: CGFloat
+    let totalWidth: CGFloat
+
+    @State private var isHovering = false
+    @State private var dragStartLeftWidth: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(isHovering ? FolioColors.accent.opacity(0.45) : FolioColors.borderSubtle)
+            .frame(width: isHovering ? 1.5 : 1)
+            .padding(.horizontal, 2)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering && !isHovering {
+                    NSCursor.resizeLeftRight.push()
+                } else if !hovering && isHovering {
+                    NSCursor.pop()
+                }
+                isHovering = hovering
+            }
+            .onTapGesture(count: 2) {
+                withAnimation(FolioMotion.snappySpring) {
+                    dualSplitRatio = 0.5
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartLeftWidth == nil {
+                            dragStartLeftWidth = leftWidth
+                        }
+                        let base = dragStartLeftWidth ?? leftWidth
+                        let proposed = (base + value.translation.width) / max(1, totalWidth)
+                        dualSplitRatio = min(max(proposed, 0.25), 0.75)
+                    }
+                    .onEnded { _ in
+                        dragStartLeftWidth = nil
+                    }
+            )
+            .help("拖拽调整双栏比例 · 双击恢复等宽")
+    }
+}
+
+// MARK: - Resizable Sidebar Edge Handle (5pt hit area, zero layout gap, double-click reset)
+
+private struct SidebarResizeHandle: View {
+    @Binding var width: CGFloat
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
+    let defaultWidth: CGFloat
+
+    @State private var isHovering = false
+    @State private var isDragging = false
+    @State private var dragStartWidth: CGFloat?
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            Rectangle()
+                .fill((isHovering || isDragging) ? FolioColors.accent.opacity(0.35) : Color.clear)
+                .frame(width: 1.5)
+                .animation(FolioMotion.microSpring, value: isHovering || isDragging)
+        }
+        .frame(width: 5)
+        .padding(.horizontal, -2.5)
+        .contentShape(Rectangle())
+        .zIndex(5)
+        .onHover { hovering in
+            if hovering && !isHovering {
+                NSCursor.resizeLeftRight.push()
+            } else if !hovering && isHovering {
+                NSCursor.pop()
+            }
+            isHovering = hovering
+        }
+        .onTapGesture(count: 2) {
+            withAnimation(FolioMotion.snappySpring) {
+                width = defaultWidth
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = width
+                        isDragging = true
+                    }
+                    let proposed = (dragStartWidth ?? width) + value.translation.width
+                    width = min(max(proposed, minWidth), maxWidth)
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    isDragging = false
+                }
+        )
+        .help("拖拽调整侧栏宽度 · 双击恢复默认宽度")
     }
 }
 

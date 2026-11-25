@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import FolioCore
 import FolioDesignSystem
+import FolioBrowserViews
 import FolioTerminalAndSystem
 
 /// Diagnostic CLI flags parsed on launch for headless in-process visual inspection & view-tree dumps.
@@ -9,7 +10,10 @@ private struct LaunchDiagnosticOptions {
     var snapshotPath: String?
     var dumpTreePath: String?
     var forcedAppearance: AppearancePreference?
+    var forcedViewMode: BrowserViewMode?
     var forceDualPane: Bool = false
+    var selectFirst: Bool = false
+    var showUpdateSheet: Bool = false
     var waitSeconds: Double = 1.6
 
     var isDiagnosticRun: Bool {
@@ -36,6 +40,24 @@ private struct LaunchDiagnosticOptions {
                 } else {
                     idx += 1
                 }
+            case "--view":
+                if idx + 1 < args.count {
+                    switch args[idx + 1].lowercased() {
+                    case "list": opts.forcedViewMode = .list
+                    case "grid": opts.forcedViewMode = .grid
+                    case "columns": opts.forcedViewMode = .columns
+                    default: break
+                    }
+                    idx += 2
+                } else {
+                    idx += 1
+                }
+            case "--select-first":
+                opts.selectFirst = true
+                idx += 1
+            case "--show-update-sheet":
+                opts.showUpdateSheet = true
+                idx += 1
             case "--light":
                 opts.forcedAppearance = .light
                 idx += 1
@@ -77,6 +99,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let forced = diagnostics.forcedAppearance {
             WorkspaceViewModel.shared.appearance = forced
+        }
+        if let forcedMode = diagnostics.forcedViewMode {
+            WorkspaceViewModel.shared.viewMode = forcedMode
         }
         if diagnostics.forceDualPane && !WorkspaceViewModel.shared.activeTab.isDualPane {
             WorkspaceViewModel.shared.toggleDualPane()
@@ -169,8 +194,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             self.ensureDiagnosticWindowExists()
-            DispatchQueue.main.asyncAfter(deadline: .now() + self.diagnostics.waitSeconds) {
-                self.performDiagnosticCapture()
+            let preActionWait = max(0.95, self.diagnostics.waitSeconds - 0.55)
+            if self.diagnostics.selectFirst || self.diagnostics.showUpdateSheet {
+                DispatchQueue.main.asyncAfter(deadline: .now() + preActionWait) {
+                    if self.diagnostics.selectFirst {
+                        let pane = WorkspaceViewModel.shared.activePane
+                        if let first = pane.displayedItems.first {
+                            pane.cacheSelectedItems([first])
+                            pane.selectedURIs = [first.uri]
+                        }
+                    }
+                    if self.diagnostics.showUpdateSheet {
+                        // Open UpdateSheet directly without hitting external GitHub network during offline/diagnostic capture
+                        WorkspaceViewModel.shared.showUpdateSheet = true
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                        self.performDiagnosticCapture()
+                    }
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + self.diagnostics.waitSeconds) {
+                    self.performDiagnosticCapture()
+                }
             }
         }
     }
@@ -234,7 +279,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let snapshotPath = diagnostics.snapshotPath {
             if let rootView = window.contentView?.superview ?? window.contentView {
-                Self.exportSnapshot(of: rootView, to: snapshotPath)
+                Self.exportSnapshot(of: rootView, hostWindow: window, attachedSheet: window.attachedSheet, to: snapshotPath)
             }
             if let contentView = window.contentView {
                 let url = URL(fileURLWithPath: snapshotPath)
@@ -245,11 +290,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+            WorkspaceViewModel.shared.showUpdateSheet = false
+            WorkspaceViewModel.shared.terminalSession.stop()
+            GlobalHotkeyManager.shared.unregister()
             NSApp.terminate(nil)
+            // Fallback exit in case AppKit defers termination while a modal sheet is dismissing
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                Foundation.exit(0)
+            }
         }
     }
 
-    private static func exportSnapshot(of view: NSView, to path: String) {
+    private static func exportSnapshot(
+        of view: NSView,
+        hostWindow: NSWindow? = nil,
+        attachedSheet: NSWindow? = nil,
+        to path: String
+    ) {
         let bounds = view.bounds
         guard bounds.width > 0 && bounds.height > 0 else {
             fputs("[FolioDiagnostic] ERROR: view has empty bounds \(bounds)\n", stderr)
@@ -261,6 +321,50 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         rep.size = bounds.size
         view.cacheDisplay(in: bounds, to: rep)
+
+        // When an attached modal sheet (e.g., --show-update-sheet) is visible, composite it at its exact window frame
+        // so the exported PNG accurately depicts the live parent + sheet presentation.
+        if let sheet = attachedSheet,
+           let parent = hostWindow,
+           let sheetRoot = sheet.contentView?.superview ?? sheet.contentView {
+            sheet.displayIfNeeded()
+            sheetRoot.layoutSubtreeIfNeeded()
+            let sheetBounds = sheetRoot.bounds
+            if sheetBounds.width > 0 && sheetBounds.height > 0,
+               let sheetRep = sheetRoot.bitmapImageRepForCachingDisplay(in: sheetBounds) {
+                sheetRep.size = sheetBounds.size
+                sheetRoot.cacheDisplay(in: sheetBounds, to: sheetRep)
+
+                let destX = sheet.frame.minX - parent.frame.minX
+                let destY = sheet.frame.minY - parent.frame.minY
+                let destRect = NSRect(x: destX, y: destY, width: sheetBounds.width, height: sheetBounds.height)
+
+                NSGraphicsContext.saveGraphicsState()
+                if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.current = ctx
+                    // Subtle scrim matching macOS sheet focus
+                    NSColor.black.withAlphaComponent(0.14).setFill()
+                    NSRect(origin: .zero, size: bounds.size).fill(using: .sourceOver)
+
+                    let shadow = NSShadow()
+                    shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
+                    shadow.shadowOffset = NSSize(width: 0, height: -8)
+                    shadow.shadowBlurRadius = 24
+                    shadow.set()
+
+                    let clipPath = NSBezierPath(roundedRect: destRect, xRadius: 12, yRadius: 12)
+                    NSColor.windowBackgroundColor.setFill()
+                    clipPath.fill()
+
+                    ctx.saveGraphicsState()
+                    clipPath.addClip()
+                    sheetRep.draw(in: destRect)
+                    ctx.restoreGraphicsState()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+
         guard let pngData = rep.representation(using: .png, properties: [:]) else {
             fputs("[FolioDiagnostic] ERROR: PNG encoding failed\n", stderr)
             return

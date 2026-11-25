@@ -331,14 +331,14 @@ private struct ToolbarIconButtonBody: View {
 
     private var backgroundColor: Color {
         if isActive {
-            return isHovering ? FolioColors.accent.opacity(0.20) : FolioColors.accentSoft
+            return isHovering ? FolioColors.accent.opacity(0.26) : FolioColors.accentSoft
         }
         return isHovering ? FolioColors.hover : Color.clear
     }
 
     private var borderColor: Color {
-        if isActive { return FolioColors.accent.opacity(0.24) }
-        return Color.clear
+        if isActive { return FolioColors.accent.opacity(0.32) }
+        return isHovering ? FolioColors.borderSubtle : Color.clear
     }
 }
 
