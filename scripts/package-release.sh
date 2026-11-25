@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.1.0}"
-BUILD_NUM="${2:-2}"
+VERSION="${1:-1.1.1}"
+BUILD_NUM="${2:-3}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 ARCH="$(uname -m)"
 

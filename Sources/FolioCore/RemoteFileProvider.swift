@@ -229,16 +229,27 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
 
     // MARK: - SFTP Implementation (/usr/bin/sftp & ssh)
 
-    private func sftpArgs(for bookmark: RemoteBookmark) -> [String] {
+    private func sftpArgs(
+        for bookmark: RemoteBookmark,
+        hasSecret: Bool,
+        forcePasswordOnly: Bool = false
+    ) -> [String] {
+        // IMPORTANT: `-o BatchMode=...` MUST appear BEFORE `-b -`, because OpenSSH `sftp -b`
+        // appends `-obatchmode yes` when spawning `ssh`, and OpenSSH uses first-option-wins.
         var args = [
-            "-o", "BatchMode=yes",
+            "-o", hasSecret ? "BatchMode=no" : "BatchMode=yes",
             "-o", "ConnectTimeout=15",
             "-o", "StrictHostKeyChecking=accept-new",
             "-P", "\(bookmark.effectivePort)"
         ]
-        if let keyPath = bookmark.sshKeyPath, !keyPath.isEmpty {
+        if hasSecret {
+            args += ["-o", "NumberOfPasswordPrompts=1"]
+        }
+        if forcePasswordOnly {
+            args += ["-o", "PubkeyAuthentication=no"]
+        } else if let keyPath = bookmark.sshKeyPath, !keyPath.isEmpty {
             let expanded = (keyPath as NSString).expandingTildeInPath
-            args += ["-i", expanded]
+            args += ["-i", expanded, "-o", "IdentitiesOnly=yes"]
         }
         let target = bookmark.username.isEmpty ? bookmark.host : "\(bookmark.username)@\(bookmark.host)"
         args += ["-b", "-", target]
@@ -250,20 +261,125 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
         return "\"\(escaped)\""
     }
 
+    /// Creates a short-lived private `0700` directory containing a `0600` secret file and a `0700`
+    /// `SSH_ASKPASS` helper script so credentials never appear in process arguments or environment.
+    private func createAskpassContext(secret: String) throws -> (dir: URL, scriptPath: String, secretFilePath: String) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("folio-askpass-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let secretURL = dir.appendingPathComponent("secret")
+        let secretData = Data(secret.utf8)
+        guard fm.createFile(atPath: secretURL.path, contents: secretData, attributes: [.posixPermissions: 0o600]) else {
+            try? fm.removeItem(at: dir)
+            throw VFSError.ioError("无法创建临时 SSH 凭据文件")
+        }
+
+        let scriptURL = dir.appendingPathComponent("askpass.sh")
+        let scriptContent = """
+        #!/bin/sh
+        case "$1" in
+          *"(yes/no"*|*"continue connecting"*)
+            printf 'no\\n'
+            exit 1
+            ;;
+          *)
+            cat -- "$FOLIO_ASKPASS_FILE"
+            printf '\\n'
+            ;;
+        esac
+        """
+        guard fm.createFile(atPath: scriptURL.path, contents: Data(scriptContent.utf8), attributes: [.posixPermissions: 0o700]) else {
+            try? fm.removeItem(at: dir)
+            throw VFSError.ioError("无法创建临时 SSH_ASKPASS 辅助脚本")
+        }
+
+        return (dir, scriptURL.path, secretURL.path)
+    }
+
+    private func cleanupAskpassContext(dir: URL, secretFilePath: String) {
+        // Best-effort overwrite before unlinking
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: secretFilePath),
+           let size = attrs[.size] as? Int, size > 0 {
+            try? Data(repeating: 0, count: size).write(to: URL(fileURLWithPath: secretFilePath), options: [])
+        }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
     @discardableResult
     private func sftpBatchCommand(bookmark: RemoteBookmark, commands: [String]) async throws -> String {
         let script = commands.joined(separator: "\n") + "\n"
-        let res = try await SubprocessRunner.run(
+        let secret = bookmarkStore.secret(for: bookmark)
+        let hasSecret = (secret?.isEmpty == false)
+
+        var askpassContext: (dir: URL, scriptPath: String, secretFilePath: String)?
+        var env: [String: String]?
+        if let secret, !secret.isEmpty {
+            let ctx = try createAskpassContext(secret: secret)
+            askpassContext = ctx
+            env = [
+                "SSH_ASKPASS": ctx.scriptPath,
+                "SSH_ASKPASS_REQUIRE": "force",
+                "DISPLAY": ":0",
+                "FOLIO_ASKPASS_FILE": ctx.secretFilePath
+            ]
+        }
+        defer {
+            if let ctx = askpassContext {
+                cleanupAskpassContext(dir: ctx.dir, secretFilePath: ctx.secretFilePath)
+            }
+        }
+
+        var res = try await SubprocessRunner.run(
             executable: "/usr/bin/sftp",
-            arguments: sftpArgs(for: bookmark),
+            arguments: sftpArgs(for: bookmark, hasSecret: hasSecret),
+            environment: env,
             stdinData: Data(script.utf8),
             timeout: 45
         )
+
+        // If the user has many local SSH keys in ~/.ssh or ssh-agent and did not specify an explicit
+        // sshKeyPath, OpenSSH may exhaust server MaxAuthTries before trying password auth.
+        // Retry once with PubkeyAuthentication=no when a password is provided.
+        let hasExplicitKey = !(bookmark.sshKeyPath?.isEmpty ?? true)
+        if res.terminationStatus != 0,
+           hasSecret,
+           !hasExplicitKey,
+           res.stderrString.localizedCaseInsensitiveContains("Too many authentication failures") {
+            res = try await SubprocessRunner.run(
+                executable: "/usr/bin/sftp",
+                arguments: sftpArgs(for: bookmark, hasSecret: true, forcePasswordOnly: true),
+                environment: env,
+                stdinData: Data(script.utf8),
+                timeout: 45
+            )
+        }
+
         guard res.terminationStatus == 0 else {
             let err = res.stderrString.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw VFSError.remoteError(err.isEmpty ? "SFTP 命令执行失败（请确认 SSH 密钥或免密配置）" : err)
+            throw VFSError.remoteError(Self.formatSFTPError(err, hasSecret: hasSecret, hasKeyPath: hasExplicitKey))
         }
         return res.stdoutString
+    }
+
+    private static func formatSFTPError(_ rawError: String, hasSecret: Bool, hasKeyPath: Bool) -> String {
+        if rawError.isEmpty {
+            return hasSecret
+                ? "SFTP 连接失败，请检查服务器地址、端口及凭据。"
+                : "SFTP 命令执行失败（请填写密码，或确认本机 SSH 密钥免密配置）"
+        }
+        if rawError.localizedCaseInsensitiveContains("UNPROTECTED PRIVATE KEY FILE") {
+            return "SSH 私钥文件权限过于宽松，请在终端执行 chmod 600 <私钥路径> 后重试。\n\n原始信息：\(rawError)"
+        }
+        if rawError.localizedCaseInsensitiveContains("Permission denied") {
+            if !hasSecret && !hasKeyPath {
+                return "SSH 权限被拒绝（Permission denied）：当前未填写密码且本机免密密钥未通过验证。请在连接设置中填写密码或指定有效的 SSH 私钥。\n\n原始信息：\(rawError)"
+            }
+            if hasSecret {
+                return "SSH 权限被拒绝（Permission denied）：请确认用户名、密码/私钥口令是否正确，以及服务器是否开启了密码或密钥登录。\n\n原始信息：\(rawError)"
+            }
+        }
+        return rawError
     }
 
     private func sftpListDirectory(bookmark: RemoteBookmark, uri: FileURI) async throws -> [FileItem] {

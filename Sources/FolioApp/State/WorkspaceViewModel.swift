@@ -233,7 +233,6 @@ public final class WorkspaceViewModel {
         static let showHiddenFiles = "folio.pref.showHiddenFiles"
         static let dimFileExtension = "folio.pref.dimFileExtension"
         static let doubleClickOpensArchive = "folio.pref.doubleClickOpensArchive"
-        static let showMenuBarExtra = "folio.pref.showMenuBarExtra"
         static let gridIconSize = "folio.pref.gridIconSize"
         static let favorites = "folio.pref.favorites"
     }
@@ -315,9 +314,6 @@ public final class WorkspaceViewModel {
     public var doubleClickOpensArchive: Bool {
         didSet { UserDefaults.standard.set(doubleClickOpensArchive, forKey: PrefKey.doubleClickOpensArchive) }
     }
-    public var showMenuBarExtra: Bool {
-        didSet { UserDefaults.standard.set(showMenuBarExtra, forKey: PrefKey.showMenuBarExtra) }
-    }
     public var sortBy: SortField = .name {
         didSet { syncOptionsToAllPanes() }
     }
@@ -351,7 +347,7 @@ public final class WorkspaceViewModel {
     private var toastDismissTask: Task<Void, Never>?
 
     /// Registered by SwiftUI `@Environment(\.openWindow)` so closing the last browser window
-    /// still allows MenuBarExtra, Global Hotkey, Dock reopen, and NSFileViewer reveal to recreate it.
+    /// still allows Global Hotkey, Dock reopen, and NSFileViewer reveal to recreate it.
     @ObservationIgnored
     public var openMainWindowHandler: (@MainActor () -> Void)?
 
@@ -380,7 +376,6 @@ public final class WorkspaceViewModel {
         self.showHiddenFiles = defaults.object(forKey: PrefKey.showHiddenFiles) as? Bool ?? false
         self.dimFileExtension = defaults.object(forKey: PrefKey.dimFileExtension) as? Bool ?? true
         self.doubleClickOpensArchive = defaults.object(forKey: PrefKey.doubleClickOpensArchive) as? Bool ?? true
-        self.showMenuBarExtra = defaults.object(forKey: PrefKey.showMenuBarExtra) as? Bool ?? true
         let savedGrid = defaults.double(forKey: PrefKey.gridIconSize)
         self.gridIconSize = savedGrid >= 48 ? CGFloat(savedGrid) : 104
 
@@ -598,8 +593,9 @@ public final class WorkspaceViewModel {
     // MARK: - Window Summon & External NSFileViewer Reveal Support
 
     /// Brings an existing main browser window to front, or recreates the SwiftUI `main-browser`
-    /// WindowGroup scene when the user previously closed all windows while MenuBarExtra stayed alive.
-    public func summonOrOpenMainWindow() {
+    /// WindowGroup scene when the user previously closed all windows while Folio stayed alive in the Dock.
+    @discardableResult
+    public func summonOrOpenMainWindow() -> Bool {
         NSApp.unhide(nil)
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate()
@@ -626,7 +622,7 @@ public final class WorkspaceViewModel {
             }
             win.makeKeyAndOrderFront(nil)
             win.orderFrontRegardless()
-            return
+            return true
         }
 
         if let openMainWindowHandler {
@@ -640,7 +636,9 @@ public final class WorkspaceViewModel {
                     win.orderFrontRegardless()
                 }
             }
+            return true
         }
+        return false
     }
 
     public func revealExternalURLs(_ urls: [URL]) {

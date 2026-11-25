@@ -9,7 +9,7 @@
 *Pure Swift 6 · SwiftUI + AppKit Hybrid · Zero Third-Party Dependencies · Dual-Pane · Tree Guides · True `⌘X` Cut · Unified VFS · Synced PTY Terminal*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.1.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.0" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.1.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.1" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.1.0` is out!** Highlights include a **Finder-style full bottom path bar (`⌘⌥P`, zero truncation)**, decoupled top pane toolbar, directory overview in Inspector, and enhanced `NSFileViewer` reveal compatibility for sandboxed apps like WeChat. Grab `Folio-v1.1.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
+> **🎉 Folio `v1.1.1` is out!** Adds **SFTP password & passphrase-protected key authentication**, fixes macOS AutoFill focus interference in the remote password field, and adopts clean **native Dock residency** (building on `v1.1.0`'s full bottom path bar and enhanced `NSFileViewer` reveal). Grab `Folio-v1.1.1-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
 
 ---
 
@@ -107,7 +107,7 @@ Folio preserves macOS muscle memory and native smoothness without Electron bloat
 - **Complete File Operations Loop**: True `⌘X` ghost cut (`CutboardState` + `NSPasteboard` interop), concurrent streaming `TransferQueueEngine`, side-by-side `ConflictResolver`, atomic `UndoTransactionManager` (`⌘Z` / `⌘⇧Z`), and pure-functional `BatchRenameEngine`.
 - **Unified Virtual File System (VFS)**: Consistent `FileURI` & `AsyncThrowingStream` interface across local disks (`file://`), virtual read-only archives (`archive://` via `bsdtar` for ZIP/TAR/GZ/BZ2/XZ/7z), and remote servers (`sftp://`, `webdav://`, `s3://` with pure-`CryptoKit` AWS SigV4 for S3/OSS/R2, and `smb://`) with Keychain credential storage.
 - **Developer-First Workflow**: Built-in `forkpty` interactive `zsh` drawer with `tcgetpgrp` idle detection and zero-touch temporary `ZDOTDIR` OSC 7 hooks (never edits your `~/.zshrc`), inline Git status badges, 1st-level Copy Path / Shell-Escaped Path, `⌘K` Command Palette, and auto-detection for **Terminal, iTerm2, Warp, Ghostty, Kitty, Alacritty, Cursor, VS Code, Xcode, Zed, and Sublime Text**.
-- **Safe System Integration**: One-click `NSFileViewer` takeover & Apple Finder restore, non-destructive Full Disk Access status probe, configurable global hotkey, custom New File templates, and optional `MenuBarExtra` quick launcher.
+- **Safe System Integration**: One-click `NSFileViewer` takeover & Apple Finder restore, non-destructive Full Disk Access status probe, configurable global hotkey, and custom New File templates (clean Finder-like Dock presence without cluttering the menu bar).
 
 ---
 
@@ -168,7 +168,7 @@ flowchart TB
 ## 📥 Download & Install
 
 ### 1. Download Official Release (Recommended)
-1. Grab `Folio-v1.1.0-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
+1. Grab `Folio-v1.1.1-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
 2. Open the DMG and drag `Folio.app` into **`/Applications`**.
 3. **First-launch note (non-notarized open-source build)**: Because this release is ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may warn on first launch. Clear the quarantine attribute once and open Folio normally:
    ```bash
@@ -221,7 +221,7 @@ swift test
 - [x] **File Operations Engine**: Ghost `⌘X` cut, streaming transfer queue, conflict diff sheet, atomic Undo/Redo, visual batch rename
 - [x] **Developer Integration**: `⌘K` Command Palette, bidirectional synced `zsh` PTY drawer, Git badges, external terminals & editors
 - [x] **Unified VFS**: Virtual archive browsing (ZIP/TAR/7z) + SFTP / WebDAV / S3 / OSS / R2 / SMB with macOS Keychain
-- [x] **macOS System Integration**: `NSFileViewer` takeover & restore, Full Disk Access detector, global hotkey, MenuBarExtra launcher
+- [x] **macOS System Integration**: `NSFileViewer` takeover & restore, Full Disk Access detector, global hotkey
 - [x] **v1.0.0 Release & Built-In Updater**: Automated DMG / ZIP / `SHA256SUMS.txt` release packaging + zero-dependency GitHub Releases auto-updater with SHA-256 verification and in-place relaunch
 - [ ] **Ongoing Polish**: Performance tuning on 100k+ item directories, micro-interaction refinement, full English UI localization
 - [ ] **Distribution Expansion**: Developer ID signing, Apple Notarization, Universal Binary & Homebrew Cask

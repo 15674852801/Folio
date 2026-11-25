@@ -359,8 +359,12 @@ public final class RemoteBookmarkStore: @unchecked Sendable {
             }
             try Self.saveToDisk(bookmarks, url: storageURL)
         }
-        if let secret, !secret.isEmpty {
-            try keychain.saveSecret(secret, for: bookmark.keychainAccount)
+        if let secret {
+            if secret.isEmpty {
+                keychain.deleteSecret(for: bookmark.keychainAccount)
+            } else {
+                try keychain.saveSecret(secret, for: bookmark.keychainAccount)
+            }
         }
     }
 

@@ -4,6 +4,26 @@
 
 ---
 
+## v1.1.1 (2026-11-25)
+
+**远程连接认证与系统体验精修版本！** 正式打通 SFTP 密码与加密私钥口令直连，彻底修复 macOS 自动填充弹窗干扰密码输入的问题，并切为更贴合原生 Finder 的轻盈 Dock 驻留模式。
+
+### 🔐 SFTP 密码与加密私钥口令直连支持（`RemoteFileProvider`）
+- **安全临时 `SSH_ASKPASS` 认证通道**：通过 `0700` 临时目录与 `0600` 口令文件（使用完毕后立即覆零擦除并销毁）结合 **macOS Keychain**，正式支持密码及带口令保护私钥直连 SFTP；
+- **智能多密钥降级重试**：当本机 SSH 密钥过多触发 `Too many authentication failures` 且书签配置了密码时，自动以 `PubkeyAuthentication=no` 降级重试密码认证；
+- **清晰中文化排错指引**：针对私钥权限过宽（提示 `chmod 600`）与 `Permission denied` 原因细分提供精准中文连接排错提示。
+
+### ⌨️ 远程连接密码输入体验修复（`RemoteConnectionSheet`）
+- **零干扰原生掩码密码输入框**：新增屏蔽 macOS AutoFill 气泡干扰的原生安全密码输入框，完整支持明文/隐藏切换与 `⌘V` / `⌘A` / `⌘Z` 原生编辑操作；
+- **关闭系统 AutoFill 抢焦**：在 `Info.plist` 新增 `NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac`，彻底解决 macOS Sequoia / Tahoe 自动填充浮窗抢夺焦点导致无法键入密码的问题；
+- **编辑凭据逻辑修复**：同步修正编辑已有远程书签时 Keychain 密码的保存、保留与清空逻辑。
+
+### ⚓ 贴合原生 Finder 的 Dock 驻留模式
+- **移除冗余顶部状态栏图标**：移除系统顶部状态栏 `MenuBarExtra` 图标与对应设置开关，释放菜单栏空间；
+- **轻盈 Dock 常驻秒开**：关闭所有窗口后应用在 Dock 轻盈驻留，点击 Dock 图标、按下全局热键或从第三方应用点击「在访达中显示」即可瞬间唤醒主窗口（同时修正了点击 Dock 重开窗口回调返回值）。
+
+---
+
 ## v1.1.0 (2026-11-25)
 
 **原生体验全面升级！** 本次版本重构了路径栏与窗格工具栏的信息架构，补全未选中时的目录概览检查器，并大幅增强了 `NSFileViewer` 系统接管在微信等第三方沙盒应用中的精准定位能力。

@@ -9,7 +9,7 @@
 *纯 Swift 6 + SwiftUI & AppKit 混合架构 · 零第三方依赖 · 单/双栏 · 树状引导线 · 真正 `⌘X` 剪切 · 统一 VFS · 内嵌双向同步终端*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.1.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.0" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.1.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.1" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.1.0` 现已正式发布！** 新增**原生 Finder 风格底部完整路径栏（`⌘⌥P` 显隐，零省略）**、解耦顶部窗格工具栏、Inspector 目录概览，并大幅增强微信等第三方应用「在访达中显示」的 `NSFileViewer` 系统接管定位能力。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.1.0-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
+> **🎉 Folio `v1.1.1` 现已正式发布！** 正式支持 **SFTP 密码与加密私钥口令直连**、修复远程连接密码框 AutoFill 抢焦问题，并切为轻盈的 **Dock 原生驻留模式**（延续 `v1.1.0` 原生底部完整路径栏与增强版 `NSFileViewer` 系统接管）。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.1.1-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
 
 ---
 
@@ -128,7 +128,7 @@ macOS 原生 Finder 足够优雅，但面对日常高频整理、跨盘迁移与
 
 ### 5. 零风险系统级集成
 - **一键接管默认查看器**：通过设置页写入 `NSFileViewer = com.folio.filemanager`，从 Chrome、VS Code、Raycast 等应用点击「在访达中显示」即可拉起 Folio；同时提供一键安全还原 Apple Finder。
-- **权限检测与常驻快捷入口**：非破坏性检测「完全磁盘访问权限（Full Disk Access）」并一键跳转系统设置；支持全局呼出热键与可选顶部菜单栏 `MenuBarExtra` 快捷启动器。
+- **权限检测与全局唤起**：非破坏性检测「完全磁盘访问权限（Full Disk Access）」并一键跳转系统设置；支持全局呼出热键，关闭窗口后保持像原生 Finder 一样在 Dock 驻留，点击 Dock 或按热键即可秒开窗口（不在顶部状态栏占用冗余图标）。
 
 ---
 
@@ -204,7 +204,7 @@ flowchart TB
 ## 📥 下载与安装
 
 ### 1. 下载正式版安装包（推荐）
-1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.1.0-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
+1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.1.1-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
 2. 双击打开 DMG，将 `Folio.app` 拖入右侧的 **`/Applications`（应用程序）** 文件夹。
 3. **首次打开说明（非公证开源版）**：由于本开源发行版暂未使用 Apple Developer ID 公证，若首次启动遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次以下命令解除隔离属性后重新打开：
    ```bash
@@ -259,7 +259,7 @@ swift test
 - [x] **高效文件操作**：幽灵态 `⌘X` 剪切、独立传输队列、冲突对比弹窗、原子 Undo/Redo 与可视化批量重命名
 - [x] **开发者与终端深度联动**：`⌘K` 命令面板、内嵌双向同步 `zsh` PTY 终端、Git 状态标注、外部终端/编辑器自动探测
 - [x] **统一 VFS 引擎**：ZIP/TAR/7z 压缩包直读 + SFTP / WebDAV / S3 / OSS / R2 / SMB 远程直连（Keychain 托管）
-- [x] **系统集成能力**：`NSFileViewer` 一键接管与还原、完全磁盘访问检测、全局热键与菜单栏快捷启动器
+- [x] **系统集成能力**：`NSFileViewer` 一键接管与还原、完全磁盘访问检测与全局呼出热键
 - [x] **正式版 v1.0.0 发布与内置更新**：自动化 DMG / ZIP / `SHA256SUMS.txt` 打包流水线、内置 GitHub Releases 自动检查更新（SHA-256 校验 + 原地无缝重启升级）
 - [ ] **视觉与交互持续精修**：更多大目录极限压测、动效细节微调、更多右键模板与多语言本地化（English / 简体中文）
 - [ ] **生态分发拓展**：Developer ID 签名与 Apple Notarization 公证、Universal Binary 及 Homebrew Cask

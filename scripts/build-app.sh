@@ -13,8 +13,8 @@ SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
 
 APP_NAME="Folio"
 BUNDLE_ID="com.folio.filemanager"
-FOLIO_VERSION="${FOLIO_VERSION:-1.1.0}"
-FOLIO_BUILD="${FOLIO_BUILD:-2}"
+FOLIO_VERSION="${FOLIO_VERSION:-1.1.1}"
+FOLIO_BUILD="${FOLIO_BUILD:-3}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -209,6 +209,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+    <true/>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

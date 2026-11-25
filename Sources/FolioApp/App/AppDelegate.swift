@@ -147,14 +147,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            WorkspaceViewModel.shared.summonOrOpenMainWindow()
-            return false
+            return !WorkspaceViewModel.shared.summonOrOpenMainWindow()
         }
         return true
     }
 
+    /// Stay alive in the Dock like Apple Finder when all browser windows are closed,
+    /// so Dock click, Global Hotkey, and `NSFileViewer` reveal can instantly reopen a window.
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !WorkspaceViewModel.shared.showMenuBarExtra
+        false
     }
 
     public func applicationWillTerminate(_ notification: Notification) {

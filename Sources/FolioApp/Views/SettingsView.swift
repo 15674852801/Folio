@@ -306,7 +306,7 @@ private struct ExternalToolsSettingsTab: View {
     }
 }
 
-// MARK: - Tab 4: System Integration (NSFileViewer, FDA, Global Hotkey, MenuBar)
+// MARK: - Tab 4: System Integration (NSFileViewer, FDA, Global Hotkey)
 
 private struct SystemIntegrationSettingsTab: View {
     @Bindable var workspace: WorkspaceViewModel
@@ -393,7 +393,7 @@ private struct SystemIntegrationSettingsTab: View {
                 }
             }
 
-            Section("全局呼出热键与菜单栏常驻") {
+            Section("全局呼出热键") {
                 Toggle("启用全局呼出热键（随时唤起 Folio 主窗口）", isOn: $globalHotkey.isEnabled)
 
                 if globalHotkey.isEnabled {
@@ -416,8 +416,6 @@ private struct SystemIntegrationSettingsTab: View {
                             .foregroundStyle(FolioColors.gitModified)
                     }
                 }
-
-                Toggle("在顶部菜单栏显示 Folio 快捷启动图标", isOn: $workspace.showMenuBarExtra)
             }
         }
         .formStyle(.grouped)
