@@ -1,0 +1,1174 @@
+import SwiftUI
+import AppKit
+@preconcurrency import QuickLookUI
+import FolioCore
+import FolioDesignSystem
+
+// MARK: - SwiftUI Public View
+
+/// High-performance Icon Grid View backed by AppKit `NSCollectionView`.
+/// Features async `QLThumbnailGenerator` thumbnail loading with instant reuse cancellation,
+/// live zoom sizing (`48...160pt`), macOS Finder color tag dots, ghost cut visual state,
+/// native rubber-band multi-selection, drag & drop, inline rename, Quick Look, and native context menus.
+public struct IconGridView: View {
+    public let directoryURI: FileURI
+    public let items: [FileItem]
+    @Binding public var selectedURIs: Set<FileURI>
+    public let cutURIs: Set<FileURI>
+    public let iconSize: CGFloat
+    public let isPaneActive: Bool
+    public let options: BrowserDisplayOptions
+    public let command: BrowserViewCommand?
+    public let router: VFSRouter
+    public weak var delegate: (any BrowserActionDelegate)?
+
+    public init(
+        directoryURI: FileURI,
+        items: [FileItem],
+        selectedURIs: Binding<Set<FileURI>>,
+        cutURIs: Set<FileURI> = [],
+        iconSize: CGFloat = 96,
+        isPaneActive: Bool = true,
+        options: BrowserDisplayOptions = BrowserDisplayOptions(),
+        command: BrowserViewCommand? = nil,
+        router: VFSRouter = .shared,
+        delegate: (any BrowserActionDelegate)? = nil
+    ) {
+        self.directoryURI = directoryURI
+        self.items = items
+        self._selectedURIs = selectedURIs
+        self.cutURIs = cutURIs
+        self.iconSize = min(max(iconSize, 48), 160)
+        self.isPaneActive = isPaneActive
+        self.options = options
+        self.command = command
+        self.router = router
+        self.delegate = delegate
+    }
+
+    public var body: some View {
+        ZStack {
+            IconGridRepresentable(
+                directoryURI: directoryURI,
+                items: items,
+                selectedURIs: $selectedURIs,
+                cutURIs: cutURIs,
+                iconSize: iconSize,
+                isPaneActive: isPaneActive,
+                options: options,
+                command: command,
+                router: router,
+                delegate: delegate
+            )
+
+            if items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(FolioColors.textTertiary)
+                    Text("此文件夹为空")
+                        .font(FolioTypography.itemName(options.density))
+                        .foregroundStyle(FolioColors.textTertiary)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .background(FolioColors.canvas)
+    }
+}
+
+// MARK: - NSCollectionView Representable
+
+private struct IconGridRepresentable: NSViewRepresentable {
+    let directoryURI: FileURI
+    let items: [FileItem]
+    @Binding var selectedURIs: Set<FileURI>
+    let cutURIs: Set<FileURI>
+    let iconSize: CGFloat
+    let isPaneActive: Bool
+    let options: BrowserDisplayOptions
+    let command: BrowserViewCommand?
+    let router: VFSRouter
+    weak var delegate: (any BrowserActionDelegate)?
+
+    func makeCoordinator() -> IconGridCoordinator {
+        IconGridCoordinator(selectedURIs: $selectedURIs, router: router)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.wantsLayer = true
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        scrollView.backgroundColor = .clear
+        scrollView.contentView.wantsLayer = true
+        scrollView.contentView.drawsBackground = false
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets()
+
+        let flow = NSCollectionViewFlowLayout()
+        flow.sectionInset = NSEdgeInsets(top: 14, left: 14, bottom: 18, right: 14)
+        flow.minimumInteritemSpacing = options.density.metrics.gridSpacing
+        flow.minimumLineSpacing = options.density.metrics.gridSpacing
+        flow.itemSize = Self.cardSize(for: iconSize)
+
+        let collectionView = FolioCollectionView()
+        collectionView.wantsLayer = true
+        collectionView.collectionViewLayout = flow
+        collectionView.backgroundColors = [.clear]
+        collectionView.isSelectable = true
+        collectionView.allowsMultipleSelection = true
+        collectionView.allowsEmptySelection = true
+
+        collectionView.register(IconGridCollectionItem.self, forItemWithIdentifier: IconGridCollectionItem.reuseID)
+        collectionView.registerForDraggedTypes([.folioFileURI, .fileURL])
+        collectionView.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
+        collectionView.setDraggingSourceOperationMask([.copy], forLocal: false)
+
+        let coordinator = context.coordinator
+        coordinator.attach(collectionView: collectionView, layout: flow)
+        collectionView.dataSource = coordinator
+        collectionView.delegate = coordinator
+        collectionView.actionHandler = coordinator
+
+        scrollView.documentView = collectionView
+
+        coordinator.update(
+            directoryURI: directoryURI,
+            items: items,
+            selectedURIs: selectedURIs,
+            selectedURIsBinding: $selectedURIs,
+            cutURIs: cutURIs,
+            iconSize: iconSize,
+            isPaneActive: isPaneActive,
+            options: options,
+            command: command,
+            router: router,
+            delegate: delegate
+        )
+
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        nsView.drawsBackground = false
+        nsView.backgroundColor = .clear
+        nsView.contentView.drawsBackground = false
+        context.coordinator.update(
+            directoryURI: directoryURI,
+            items: items,
+            selectedURIs: selectedURIs,
+            selectedURIsBinding: $selectedURIs,
+            cutURIs: cutURIs,
+            iconSize: iconSize,
+            isPaneActive: isPaneActive,
+            options: options,
+            command: command,
+            router: router,
+            delegate: delegate
+        )
+    }
+
+    static func cardSize(for iconSize: CGFloat) -> NSSize {
+        let clamped = min(max(iconSize, 48), 160)
+        let width = max(clamped + 34, 88)
+        let height = clamped + 56
+        return NSSize(width: width, height: height)
+    }
+}
+
+// MARK: - Coordinator
+
+@MainActor
+final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollectionViewDelegate {
+    private var selectedURIsBinding: Binding<Set<FileURI>>
+    private var router: VFSRouter
+    private weak var collectionView: FolioCollectionView?
+    private weak var flowLayout: NSCollectionViewFlowLayout?
+    private weak var delegate: (any BrowserActionDelegate)?
+
+    private var currentDirectoryURI: FileURI = .rootDirectory
+    private var items: [FileItem] = []
+    private var cutURIs: Set<FileURI> = []
+    private var iconSize: CGFloat = 96
+    private var isPaneActive: Bool = true
+    private var options: BrowserDisplayOptions = BrowserDisplayOptions()
+    private var lastHandledCommandID: UUID?
+
+    private var isSyncingSelection = false
+    private var hasInitialized = false
+    private var highlightedDropIndexPath: IndexPath?
+
+    init(selectedURIs: Binding<Set<FileURI>>, router: VFSRouter) {
+        self.selectedURIsBinding = selectedURIs
+        self.router = router
+        super.init()
+    }
+
+    func attach(collectionView: FolioCollectionView, layout: NSCollectionViewFlowLayout) {
+        self.collectionView = collectionView
+        self.flowLayout = layout
+    }
+
+    func update(
+        directoryURI: FileURI,
+        items: [FileItem],
+        selectedURIs: Set<FileURI>,
+        selectedURIsBinding: Binding<Set<FileURI>>,
+        cutURIs: Set<FileURI>,
+        iconSize: CGFloat,
+        isPaneActive: Bool,
+        options: BrowserDisplayOptions,
+        command: BrowserViewCommand?,
+        router: VFSRouter,
+        delegate: (any BrowserActionDelegate)?
+    ) {
+        self.selectedURIsBinding = selectedURIsBinding
+        self.router = router
+        self.delegate = delegate
+
+        let isFirstLoad = !hasInitialized
+        hasInitialized = true
+
+        let dirChanged = isFirstLoad || (directoryURI != currentDirectoryURI)
+        let urisChanged = items.count != self.items.count
+            || zip(items, self.items).contains { $0.uri != $1.uri }
+        let structureChanged = dirChanged || urisChanged
+        let metadataOnlyChanged = !structureChanged && (items != self.items)
+        let sizeChanged = abs(iconSize - self.iconSize) > 0.5
+        let densityChanged = options.density != self.options.density
+        let visualsChanged = cutURIs != self.cutURIs
+            || isPaneActive != self.isPaneActive
+            || options.dimFileExtension != self.options.dimFileExtension
+            || options.showColorTags != self.options.showColorTags
+            || options.showGitStatus != self.options.showGitStatus
+
+        let previousItems = self.items
+        self.currentDirectoryURI = directoryURI
+        self.items = items
+        self.cutURIs = cutURIs
+        self.iconSize = iconSize
+        self.isPaneActive = isPaneActive
+        self.options = options
+
+        if sizeChanged || densityChanged {
+            let savedOrigin = dirChanged ? nil : currentScrollOrigin()
+            flowLayout?.itemSize = IconGridRepresentable.cardSize(for: iconSize)
+            let gap = options.density.metrics.gridSpacing
+            flowLayout?.minimumInteritemSpacing = gap
+            flowLayout?.minimumLineSpacing = gap
+            flowLayout?.invalidateLayout()
+            if let savedOrigin {
+                restoreScrollOrigin(savedOrigin)
+            }
+        }
+
+        if structureChanged {
+            let savedOrigin = dirChanged ? nil : currentScrollOrigin()
+            highlightedDropIndexPath = nil
+            isSyncingSelection = true
+            collectionView?.reloadData()
+            applySelectionToCollectionView(selectedURIs)
+            isSyncingSelection = false
+            if dirChanged {
+                scrollToTop()
+            } else if let savedOrigin {
+                restoreScrollOrigin(savedOrigin)
+            }
+        } else if metadataOnlyChanged {
+            // In-place visible cell update: never reloadData or reset scroll offset!
+            if sizeChanged || densityChanged || visualsChanged {
+                refreshVisibleItems()
+            } else {
+                var changedIndices = IndexSet()
+                for idx in items.indices where items[idx] != previousItems[idx] {
+                    changedIndices.insert(idx)
+                }
+                refreshVisibleItems(limitedTo: changedIndices)
+            }
+            syncSelectionFromSwiftUI(selectedURIs)
+        } else if sizeChanged || densityChanged || visualsChanged {
+            refreshVisibleItems()
+            syncSelectionFromSwiftUI(selectedURIs)
+        } else {
+            syncSelectionFromSwiftUI(selectedURIs)
+        }
+
+        if let command, command.id != lastHandledCommandID {
+            lastHandledCommandID = command.id
+            handleCommand(command.kind)
+        }
+    }
+
+    private func currentScrollOrigin() -> NSPoint? {
+        collectionView?.enclosingScrollView?.contentView.bounds.origin
+    }
+
+    private func restoreScrollOrigin(_ origin: NSPoint) {
+        guard let collectionView, let scrollView = collectionView.enclosingScrollView else { return }
+        collectionView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let minY = -clipView.contentInsets.top
+        let docHeight = max(
+            collectionView.bounds.height,
+            flowLayout?.collectionViewContentSize.height ?? 0
+        )
+        let maxY = max(minY, docHeight - clipView.bounds.height + clipView.contentInsets.bottom)
+        let clamped = NSPoint(x: max(0, origin.x), y: min(max(origin.y, minY), maxY))
+        if abs(clipView.bounds.origin.y - clamped.y) > 0.5 {
+            clipView.scroll(to: clamped)
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
+
+    private func scrollToTop() {
+        guard let collectionView, let scrollView = collectionView.enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        let top = NSPoint(x: 0, y: -clipView.contentInsets.top)
+        clipView.scroll(to: top)
+        scrollView.reflectScrolledClipView(clipView)
+    }
+
+    private func handleCommand(_ kind: BrowserViewCommand.Kind) {
+        switch kind {
+        case .beginInlineRename(let uri):
+            beginInlineRename(for: uri)
+        case .selectAll:
+            collectionView?.selectAll(nil)
+            propagateSelection()
+        case .expandAll, .collapseAll, .reloadChildren:
+            break
+        }
+    }
+
+    func beginInlineRename(for uri: FileURI) {
+        guard let collectionView,
+              let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
+        let ip = IndexPath(item: idx, section: 0)
+        collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+        if let cell = collectionView.item(at: ip) as? IconGridCollectionItem {
+            cell.beginInlineRename()
+        }
+    }
+
+    private func refreshVisibleItems(limitedTo targetIndices: IndexSet? = nil) {
+        guard let collectionView else { return }
+        for ip in collectionView.indexPathsForVisibleItems() {
+            if let targetIndices, !targetIndices.contains(ip.item) { continue }
+            guard items.indices.contains(ip.item),
+                  let cell = collectionView.item(at: ip) as? IconGridCollectionItem else { continue }
+            configure(cell: cell, at: ip)
+        }
+    }
+
+    private func configure(cell: IconGridCollectionItem, at indexPath: IndexPath) {
+        let item = items[indexPath.item]
+        cell.configure(
+            item: item,
+            iconSize: iconSize,
+            isCutGhost: cutURIs.contains(item.uri),
+            isPaneActive: isPaneActive,
+            isDropHighlighted: highlightedDropIndexPath == indexPath,
+            options: options
+        )
+        cell.onDoubleClick = { [weak self] mods in
+            self?.handleOpen(item: item, modifiers: mods)
+        }
+        cell.onCommitRename = { [weak self] newName in
+            self?.delegate?.browserRename(item: item, to: newName)
+        }
+    }
+
+    private func syncSelectionFromSwiftUI(_ desired: Set<FileURI>) {
+        guard !isSyncingSelection else { return }
+        let current = Set(selectedItems().map(\.uri))
+        if current == desired { return }
+
+        isSyncingSelection = true
+        applySelectionToCollectionView(desired)
+        isSyncingSelection = false
+        refreshVisibleItems()
+    }
+
+    private func applySelectionToCollectionView(_ desired: Set<FileURI>) {
+        guard let collectionView else { return }
+        var indexPaths = Set<IndexPath>()
+        for (idx, item) in items.enumerated() where desired.contains(item.uri) {
+            indexPaths.insert(IndexPath(item: idx, section: 0))
+        }
+        collectionView.selectionIndexPaths = indexPaths
+    }
+
+    private func propagateSelection() {
+        guard !isSyncingSelection else { return }
+        let selected = selectedItems()
+        let uris = Set(selected.map(\.uri))
+        isSyncingSelection = true
+        selectedURIsBinding.wrappedValue = uris
+        isSyncingSelection = false
+
+        delegate?.browserDidSelect(items: selected)
+        QuickLookController.shared.updateSelectionIfVisible(items: selected, router: router)
+        refreshVisibleItems()
+    }
+
+    func selectedItems() -> [FileItem] {
+        guard let collectionView else { return [] }
+        return collectionView.selectionIndexPaths
+            .sorted { $0.item < $1.item }
+            .compactMap { items.indices.contains($0.item) ? items[$0.item] : nil }
+    }
+
+    private func handleOpen(item: FileItem, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains([.command, .option]), let uri = BrowserFormatters.browsableTargetURI(for: item) {
+            delegate?.browserOpenInOtherPane(uri: uri)
+        } else if modifiers.contains(.command), let uri = BrowserFormatters.browsableTargetURI(for: item) {
+            delegate?.browserOpenInNewTab(uri: uri)
+        } else {
+            delegate?.browserOpen(item: item)
+        }
+    }
+
+    // MARK: - NSCollectionViewDataSource
+
+    func numberOfSections(in collectionView: NSCollectionView) -> Int {
+        1
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+        items.count
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let cell = collectionView.makeItem(withIdentifier: IconGridCollectionItem.reuseID, for: indexPath) as! IconGridCollectionItem
+        configure(cell: cell, at: indexPath)
+        return cell
+    }
+
+    // MARK: - Selection Delegates
+
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        propagateSelection()
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        propagateSelection()
+    }
+
+    // MARK: - Drag & Drop
+
+    func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> (any NSPasteboardWriting)? {
+        guard items.indices.contains(indexPath.item) else { return nil }
+        return BrowserFormatters.pasteboardItem(for: items[indexPath.item])
+    }
+
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        validateDrop draggingInfo: any NSDraggingInfo,
+        proposedIndexPath proposedDropIndexPath: AutoreleasingUnsafeMutablePointer<NSIndexPath>,
+        dropOperation proposedDropOperation: UnsafeMutablePointer<NSCollectionView.DropOperation>
+    ) -> NSDragOperation {
+        let sourceURIs = BrowserFormatters.extractDroppedURIs(from: draggingInfo.draggingPasteboard)
+        guard !sourceURIs.isEmpty else {
+            setDropHighlight(nil)
+            return []
+        }
+
+        let ip = proposedDropIndexPath.pointee as IndexPath
+        var destinationURI = currentDirectoryURI
+        var highlightIP: IndexPath?
+
+        if proposedDropOperation.pointee == .on,
+           items.indices.contains(ip.item),
+           items[ip.item].isDirectory {
+            destinationURI = items[ip.item].uri
+            highlightIP = ip
+        } else {
+            proposedDropOperation.pointee = .on
+        }
+
+        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
+        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
+        let isCopy = isOptionCopy || isCrossScheme
+
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+            setDropHighlight(nil)
+            return []
+        }
+
+        setDropHighlight(highlightIP)
+        return isCopy ? .copy : .move
+    }
+
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        acceptDrop draggingInfo: any NSDraggingInfo,
+        indexPath: IndexPath,
+        dropOperation: NSCollectionView.DropOperation
+    ) -> Bool {
+        setDropHighlight(nil)
+        let sourceURIs = BrowserFormatters.extractDroppedURIs(from: draggingInfo.draggingPasteboard)
+        guard !sourceURIs.isEmpty else { return false }
+
+        let destinationURI: FileURI
+        if dropOperation == .on,
+           items.indices.contains(indexPath.item),
+           items[indexPath.item].isDirectory {
+            destinationURI = items[indexPath.item].uri
+        } else {
+            destinationURI = currentDirectoryURI
+        }
+
+        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
+        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
+        let isCopy = isOptionCopy || isCrossScheme
+
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+            return false
+        }
+
+        delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+        return true
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) {
+        setDropHighlight(nil)
+    }
+
+    func clearDropHighlight() {
+        setDropHighlight(nil)
+    }
+
+    private func setDropHighlight(_ newIP: IndexPath?) {
+        guard newIP != highlightedDropIndexPath else { return }
+        let oldIP = highlightedDropIndexPath
+        highlightedDropIndexPath = newIP
+        if let oldIP, let cell = collectionView?.item(at: oldIP) as? IconGridCollectionItem {
+            cell.setDropHighlighted(false)
+        }
+        if let newIP, let cell = collectionView?.item(at: newIP) as? IconGridCollectionItem {
+            cell.setDropHighlighted(true)
+        }
+    }
+
+    // MARK: - Context Menu, Middle Click & Keyboard
+
+    func handleFocus() {
+        delegate?.browserDidFocusPane()
+    }
+
+    func handleMiddleClick(at point: NSPoint) {
+        guard let ip = collectionView?.indexPathForItem(at: point),
+              items.indices.contains(ip.item),
+              let targetURI = BrowserFormatters.browsableTargetURI(for: items[ip.item]) else { return }
+        delegate?.browserOpenInNewTab(uri: targetURI)
+    }
+
+    func buildContextMenu(at point: NSPoint) -> NSMenu {
+        delegate?.browserDidFocusPane()
+        var clickedItem: FileItem?
+        if let collectionView, let ip = collectionView.indexPathForItem(at: point), items.indices.contains(ip.item) {
+            clickedItem = items[ip.item]
+            if !collectionView.selectionIndexPaths.contains(ip) {
+                collectionView.selectionIndexPaths = [ip]
+                propagateSelection()
+            }
+        }
+        let ctx = BrowserContextMenuContext(
+            currentDirectoryURI: currentDirectoryURI,
+            selectedItems: selectedItems(),
+            clickedItem: clickedItem
+        )
+        return BrowserContextMenuBuilder.buildMenu(
+            context: ctx,
+            delegate: delegate,
+            onRequestInlineRename: { [weak self] uri in
+                self?.beginInlineRename(for: uri)
+            }
+        )
+    }
+
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        let selected = selectedItems()
+
+        if event.keyCode == 49 && mods.isEmpty {
+            if !selected.isEmpty { delegate?.browserQuickLook(items: selected) }
+            return true
+        }
+
+        if (event.keyCode == 36 || event.keyCode == 76) && mods.isEmpty {
+            guard let first = selected.first else { return false }
+            if options.enterOpensItem {
+                delegate?.browserOpen(item: first)
+            } else if selected.count == 1 {
+                beginInlineRename(for: first.uri)
+            }
+            return true
+        }
+
+        if event.keyCode == 120 && mods.isEmpty {
+            if selected.count == 1, let first = selected.first {
+                beginInlineRename(for: first.uri)
+                return true
+            }
+            if selected.count > 1 {
+                delegate?.browserRequestBatchRename(items: selected)
+                return true
+            }
+        }
+
+        if mods == .command && chars == "o" {
+            for item in selected { delegate?.browserOpen(item: item) }
+            return true
+        }
+
+        if mods == [.command, .option] && chars == "c" {
+            let targets = selected.isEmpty
+                ? [FileItem(uri: currentDirectoryURI, name: currentDirectoryURI.lastPathComponent, kind: .folder)]
+                : selected
+            delegate?.browserCopyAbsolutePath(items: targets, shellEscaped: false)
+            return true
+        }
+
+        if mods == .command {
+            switch chars {
+            case "c":
+                guard !selected.isEmpty else { return false }
+                delegate?.browserCopy(items: selected)
+                return true
+            case "x":
+                guard !selected.isEmpty else { return false }
+                delegate?.browserCut(items: selected)
+                return true
+            case "v":
+                delegate?.browserPaste(into: currentDirectoryURI)
+                return true
+            case "d":
+                guard !selected.isEmpty else { return false }
+                delegate?.browserDuplicate(items: selected)
+                return true
+            case "i":
+                if let first = selected.first {
+                    delegate?.browserShowInspector(for: first)
+                    return true
+                }
+            default:
+                break
+            }
+        }
+
+        if mods == [.command, .shift] && chars == "r" && !selected.isEmpty {
+            delegate?.browserRequestBatchRename(items: selected)
+            return true
+        }
+
+        if event.keyCode == 51 && !selected.isEmpty {
+            if mods == .command {
+                delegate?.browserTrash(items: selected)
+                return true
+            }
+            if mods == [.command, .option] {
+                delegate?.browserDeletePermanently(items: selected)
+                return true
+            }
+        }
+
+        return false
+    }
+}
+
+// MARK: - Custom NSCollectionView Subclass
+
+@MainActor
+final class FolioCollectionView: NSCollectionView {
+    weak var actionHandler: IconGridCoordinator?
+
+    override func mouseDown(with event: NSEvent) {
+        actionHandler?.handleFocus()
+        super.mouseDown(with: event)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2 {
+            let pt = convert(event.locationInWindow, from: nil)
+            actionHandler?.handleMiddleClick(at: pt)
+            return
+        }
+        super.otherMouseUp(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let pt = convert(event.locationInWindow, from: nil)
+        return actionHandler?.buildContextMenu(at: pt)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if actionHandler?.handleKeyDown(event) == true {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        super.draggingExited(sender)
+        actionHandler?.clearDropHighlight()
+    }
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookController.shared.attach(panel: panel)
+        }
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        guard let panel else { return }
+        MainActor.assumeIsolated {
+            QuickLookController.shared.detach(panel: panel)
+        }
+    }
+}
+
+// MARK: - Grid Card CollectionViewItem
+
+@MainActor
+private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDelegate {
+    static let reuseID = NSUserInterfaceItemIdentifier("folio.grid.item")
+
+    private let cardView = IconGridCardView()
+    private let thumbContainer = NSView()
+    private let thumbImageView = NSImageView()
+    private let gitPillView = AppKitGitPillView()
+    private let iCloudBadgeView = NSImageView()
+    private let titleRow = NSStackView()
+    private let tagDotsView = AppKitTagDotsView()
+    private let nameField = NSTextField(labelWithString: "")
+    private let sizeLabel = NSTextField(labelWithString: "")
+
+    private var thumbWidthConstraint: NSLayoutConstraint!
+    private var thumbHeightConstraint: NSLayoutConstraint!
+
+    private var thumbnailToken: ThumbnailRequestToken?
+    private var currentItem: FileItem?
+    private var lastThumbnailKey: String?
+    private var currentOptions: BrowserDisplayOptions = BrowserDisplayOptions()
+    private var isInlineEditing = false
+
+    var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
+    var onCommitRename: ((String) -> Void)?
+
+    override func loadView() {
+        self.view = cardView
+        setupLayout()
+    }
+
+    private func setupLayout() {
+        cardView.onDoubleClick = { [weak self] mods in
+            self?.onDoubleClick?(mods)
+        }
+        cardView.onHoverChanged = { [weak self] hovering in
+            self?.animateThumbHoverLift(hovering)
+        }
+
+        thumbContainer.wantsLayer = true
+        thumbContainer.layer?.masksToBounds = false
+        thumbContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        thumbImageView.imageScaling = .scaleProportionallyUpOrDown
+        thumbImageView.imageAlignment = .alignCenter
+        thumbImageView.wantsLayer = true
+        thumbImageView.layer?.cornerCurve = .continuous
+        thumbImageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbContainer.addSubview(thumbImageView)
+
+        gitPillView.translatesAutoresizingMaskIntoConstraints = false
+        thumbContainer.addSubview(gitPillView)
+
+        iCloudBadgeView.imageScaling = .scaleProportionallyDown
+        iCloudBadgeView.translatesAutoresizingMaskIntoConstraints = false
+        thumbContainer.addSubview(iCloudBadgeView)
+
+        nameField.isEditable = false
+        nameField.isSelectable = false
+        nameField.isBordered = false
+        nameField.drawsBackground = false
+        nameField.alignment = .center
+        nameField.maximumNumberOfLines = 2
+        nameField.lineBreakMode = .byTruncatingMiddle
+        nameField.cell?.wraps = true
+        nameField.delegate = self
+
+        sizeLabel.alignment = .center
+        sizeLabel.maximumNumberOfLines = 1
+        sizeLabel.lineBreakMode = .byTruncatingTail
+        sizeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 4
+        titleRow.translatesAutoresizingMaskIntoConstraints = false
+        titleRow.addArrangedSubview(tagDotsView)
+        titleRow.addArrangedSubview(nameField)
+
+        cardView.addSubview(thumbContainer)
+        cardView.addSubview(titleRow)
+        cardView.addSubview(sizeLabel)
+
+        thumbWidthConstraint = thumbContainer.widthAnchor.constraint(equalToConstant: 96)
+        thumbHeightConstraint = thumbContainer.heightAnchor.constraint(equalToConstant: 96)
+
+        NSLayoutConstraint.activate([
+            thumbContainer.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 8),
+            thumbContainer.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            thumbWidthConstraint,
+            thumbHeightConstraint,
+
+            thumbImageView.centerXAnchor.constraint(equalTo: thumbContainer.centerXAnchor),
+            thumbImageView.centerYAnchor.constraint(equalTo: thumbContainer.centerYAnchor),
+            thumbImageView.widthAnchor.constraint(lessThanOrEqualTo: thumbContainer.widthAnchor),
+            thumbImageView.heightAnchor.constraint(lessThanOrEqualTo: thumbContainer.heightAnchor),
+
+            gitPillView.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -2),
+            gitPillView.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -2),
+
+            iCloudBadgeView.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 2),
+            iCloudBadgeView.topAnchor.constraint(equalTo: thumbContainer.topAnchor, constant: 2),
+            iCloudBadgeView.widthAnchor.constraint(equalToConstant: 14),
+            iCloudBadgeView.heightAnchor.constraint(equalToConstant: 14),
+
+            titleRow.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 5),
+            titleRow.leadingAnchor.constraint(greaterThanOrEqualTo: cardView.leadingAnchor, constant: 6),
+            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -6),
+            titleRow.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+
+            sizeLabel.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: 1),
+            sizeLabel.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 6),
+            sizeLabel.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -6)
+        ])
+    }
+
+    override var isSelected: Bool {
+        didSet {
+            cardView.isCardSelected = isSelected
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        thumbnailToken?.cancel()
+        thumbnailToken = nil
+        currentItem = nil
+        lastThumbnailKey = nil
+        isInlineEditing = false
+        thumbImageView.image = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        thumbContainer.layer?.transform = CATransform3DIdentity
+        CATransaction.commit()
+        cardView.isCardSelected = false
+        cardView.isHovered = false
+        cardView.isCutGhost = false
+        cardView.isDropHighlighted = false
+    }
+
+    private func animateThumbHoverLift(_ hovering: Bool) {
+        guard let layer = thumbContainer.layer else { return }
+        let target = hovering ? CATransform3DMakeTranslation(0, 2.5, 0) : CATransform3DIdentity
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(hovering ? 0.16 : 0.20)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        layer.transform = target
+        CATransaction.commit()
+    }
+
+    func setDropHighlighted(_ highlighted: Bool) {
+        cardView.isDropHighlighted = highlighted
+    }
+
+    func configure(
+        item: FileItem,
+        iconSize: CGFloat,
+        isCutGhost: Bool,
+        isPaneActive: Bool,
+        isDropHighlighted: Bool,
+        options: BrowserDisplayOptions
+    ) {
+        self.currentItem = item
+        self.currentOptions = options
+
+        thumbWidthConstraint.constant = iconSize
+        thumbHeightConstraint.constant = iconSize
+
+        cardView.isPaneActive = isPaneActive
+        cardView.isCardSelected = isSelected
+        cardView.isCutGhost = isCutGhost
+        cardView.isDropHighlighted = isDropHighlighted
+
+        if !isInlineEditing {
+            nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
+                for: item,
+                density: options.density,
+                dimExtension: options.dimFileExtension,
+                alignment: .center,
+                lineBreakMode: .byTruncatingMiddle
+            )
+        }
+
+        sizeLabel.font = FolioTypography.nsMetaTabularFont(options.density)
+        sizeLabel.textColor = FolioColors.nsTextTertiary
+        sizeLabel.stringValue = item.isDirectory ? (item.size != nil ? item.formattedSize : "文件夹") : item.formattedSize
+
+        if options.showColorTags && !item.tags.isEmpty {
+            tagDotsView.isHidden = false
+            tagDotsView.tags = item.tags
+        } else {
+            tagDotsView.isHidden = true
+        }
+
+        if options.showGitStatus, let git = item.gitStatus, git != .clean, !git.shortCode.isEmpty {
+            gitPillView.isHidden = false
+            gitPillView.configure(status: git)
+        } else {
+            gitPillView.isHidden = true
+        }
+
+        switch item.iCloudStatus {
+        case .notApplicable, .current:
+            iCloudBadgeView.isHidden = true
+        case .notDownloaded:
+            iCloudBadgeView.isHidden = false
+            iCloudBadgeView.image = NSImage(systemSymbolName: "icloud.and.arrow.down", accessibilityDescription: nil)
+            iCloudBadgeView.contentTintColor = FolioColors.nsTextSecondary
+        case .downloading, .uploading:
+            iCloudBadgeView.isHidden = false
+            iCloudBadgeView.image = NSImage(systemSymbolName: "icloud", accessibilityDescription: nil)
+            iCloudBadgeView.contentTintColor = FolioColors.nsAccent
+        case .error:
+            iCloudBadgeView.isHidden = false
+            iCloudBadgeView.image = NSImage(systemSymbolName: "exclamationmark.icloud", accessibilityDescription: nil)
+            iCloudBadgeView.contentTintColor = FolioColors.nsGitDeleted
+        }
+
+        // Request async thumbnail via ThumbnailCache only when URI, mtime, or iconSize changed
+        // (avoids flashing back to placeholder during selection/hover/metadata-only refreshes).
+        let thumbKey = "\(item.uri.rawValue)#\(Int(iconSize))#\(Int64(item.modifiedAt?.timeIntervalSince1970 ?? 0))"
+        if thumbKey != lastThumbnailKey {
+            lastThumbnailKey = thumbKey
+            thumbnailToken?.cancel()
+            let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+
+            if let cached = ThumbnailCache.shared.cachedThumbnail(for: item, pixelSize: iconSize) {
+                applyThumbnail(cached.image, isRich: cached.isRich)
+            } else {
+                applyThumbnail(FolioIcons.nsIcon(for: item, size: iconSize), isRich: false)
+                let expectedURI = item.uri
+                thumbnailToken = ThumbnailCache.shared.requestThumbnail(
+                    for: item,
+                    pointSize: iconSize,
+                    scale: scale
+                ) { [weak self] image, isRich in
+                    guard let self, self.currentItem?.uri == expectedURI else { return }
+                    self.applyThumbnail(image, isRich: isRich)
+                }
+            }
+        }
+    }
+
+    private func applyThumbnail(_ image: NSImage, isRich: Bool) {
+        thumbImageView.image = image
+        if isRich {
+            thumbImageView.layer?.cornerRadius = 8
+            thumbImageView.layer?.cornerCurve = .continuous
+            thumbImageView.layer?.masksToBounds = true
+            thumbImageView.layer?.borderWidth = 0.5
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                thumbImageView.layer?.borderColor = FolioColors.nsBorderStrong.cgColor
+            }
+            thumbContainer.layer?.shadowColor = NSColor.black.cgColor
+            thumbContainer.layer?.shadowOpacity = 0.18
+            thumbContainer.layer?.shadowRadius = 7
+            thumbContainer.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        } else {
+            thumbImageView.layer?.cornerRadius = 0
+            thumbImageView.layer?.masksToBounds = false
+            thumbImageView.layer?.borderWidth = 0
+            thumbImageView.layer?.borderColor = nil
+            thumbContainer.layer?.shadowColor = NSColor.black.cgColor
+            thumbContainer.layer?.shadowOpacity = 0.08
+            thumbContainer.layer?.shadowRadius = 4
+            thumbContainer.layer?.shadowOffset = CGSize(width: 0, height: -1.5)
+        }
+    }
+
+    func beginInlineRename() {
+        guard let item = currentItem, !isInlineEditing else { return }
+        isInlineEditing = true
+        nameField.isEditable = true
+        nameField.isSelectable = true
+        nameField.isBordered = true
+        nameField.bezelStyle = .roundedBezel
+        nameField.drawsBackground = true
+        nameField.backgroundColor = FolioColors.nsCanvas
+        nameField.font = FolioTypography.nsItemFont(currentOptions.density, medium: item.isDirectory)
+        nameField.textColor = FolioColors.nsTextPrimary
+        nameField.stringValue = item.name
+
+        view.window?.makeFirstResponder(nameField)
+        if let editor = nameField.currentEditor() {
+            editor.selectedRange = NSRange(location: 0, length: (item.baseName as NSString).length)
+        }
+    }
+
+    private func endInlineRename(commit: Bool) {
+        guard isInlineEditing else { return }
+        let proposed = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        isInlineEditing = false
+        nameField.isEditable = false
+        nameField.isSelectable = false
+        nameField.isBordered = false
+        nameField.drawsBackground = false
+
+        if let item = currentItem {
+            if commit && !proposed.isEmpty && proposed != item.name {
+                onCommitRename?(proposed)
+            }
+            nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
+                for: item,
+                density: currentOptions.density,
+                dimExtension: currentOptions.dimFileExtension,
+                alignment: .center,
+                lineBreakMode: .byTruncatingMiddle
+            )
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        let movement = (obj.userInfo?["NSTextMovement"] as? Int) ?? 0
+        endInlineRename(commit: movement != NSTextMovement.cancel.rawValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            endInlineRename(commit: false)
+            return true
+        }
+        return false
+    }
+}
+
+@MainActor
+private final class IconGridCardView: NSView {
+    var isCardSelected: Bool = false { didSet { needsDisplay = true } }
+    var isPaneActive: Bool = true { didSet { needsDisplay = true } }
+    var isHovered: Bool = false {
+        didSet {
+            if oldValue != isHovered {
+                onHoverChanged?(isHovered)
+                needsDisplay = true
+            }
+        }
+    }
+    var isDropHighlighted: Bool = false { didSet { needsDisplay = true } }
+    var isCutGhost: Bool = false {
+        didSet {
+            if oldValue != isCutGhost {
+                for sub in subviews { sub.alphaValue = isCutGhost ? 0.48 : 1.0 }
+                needsDisplay = true
+            }
+        }
+    }
+
+    var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        subview.alphaValue = isCutGhost ? 0.48 : 1.0
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        if event.clickCount == 2 {
+            onDoubleClick?(event.modifierFlags)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 1, dy: 1)
+        let radius: CGFloat = 11
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+
+        if isDropHighlighted {
+            FolioColors.nsAccentSoft.setFill()
+            path.fill()
+            FolioColors.nsAccent.withAlphaComponent(0.8).setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        } else if isCardSelected {
+            if isPaneActive {
+                FolioColors.nsSelectedActive.setFill()
+                path.fill()
+                if let ctx = NSGraphicsContext.current?.cgContext {
+                    ctx.saveGState()
+                    path.addClip()
+                    let topY = rect.maxY - 0.75
+                    ctx.setStrokeColor(FolioColors.nsSelectedTopHighlight.cgColor)
+                    ctx.setLineWidth(0.5)
+                    ctx.move(to: CGPoint(x: rect.minX + radius * 0.45, y: topY))
+                    ctx.addLine(to: CGPoint(x: rect.maxX - radius * 0.45, y: topY))
+                    ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                FolioColors.nsSelectedActiveBorder.setStroke()
+                path.lineWidth = 0.75
+                path.stroke()
+            } else {
+                FolioColors.nsSelectedInactive.setFill()
+                path.fill()
+            }
+        } else if isHovered {
+            FolioColors.nsHover.setFill()
+            path.fill()
+        }
+
+        if isCutGhost {
+            let dashed = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: radius - 0.5, yRadius: radius - 0.5)
+            let pattern: [CGFloat] = [4.0, 3.0]
+            dashed.setLineDash(pattern, count: pattern.count, phase: 0)
+            dashed.lineWidth = 1.0
+            FolioColors.nsAccent.withAlphaComponent(0.72).setStroke()
+            dashed.stroke()
+        }
+    }
+}

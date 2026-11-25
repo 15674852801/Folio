@@ -1,0 +1,1911 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Folio — macOS 现代原生文件管理器 UI 原型</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; user-select: none; }
+    .select-text-allow { user-select: text; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .font-mono-code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    /* Simulated macOS Desktop Backdrop */
+    .stage-light .macos-wallpaper {
+      background:
+        radial-gradient(circle at 14% 20%, rgba(125, 196, 255, 0.55), transparent 46%),
+        radial-gradient(circle at 86% 18%, rgba(255, 198, 224, 0.52), transparent 44%),
+        radial-gradient(circle at 72% 84%, rgba(167, 232, 219, 0.55), transparent 48%),
+        radial-gradient(circle at 22% 82%, rgba(203, 195, 255, 0.50), transparent 50%),
+        linear-gradient(145deg, #e7eef8 0%, #f1eaf7 50%, #e4f1f4 100%);
+    }
+    .stage-dark .macos-wallpaper {
+      background:
+        radial-gradient(circle at 16% 18%, rgba(39, 108, 204, 0.36), transparent 48%),
+        radial-gradient(circle at 84% 22%, rgba(126, 56, 158, 0.34), transparent 46%),
+        radial-gradient(circle at 74% 85%, rgba(16, 134, 128, 0.30), transparent 48%),
+        radial-gradient(circle at 20% 82%, rgba(56, 70, 148, 0.34), transparent 52%),
+        linear-gradient(145deg, #0d1220 0%, #141225 52%, #0e1924 100%);
+    }
+
+    /* Window tokens scoped inside .macos-stage (never touching :root) */
+    .stage-light {
+      --win-bg: rgba(255, 255, 255, 0.92);
+      --win-canvas: #ffffff;
+      --win-canvas-alt: rgba(0, 0, 0, 0.018);
+      --win-sidebar: rgba(244, 246, 250, 0.70);
+      --win-inspector: rgba(248, 249, 252, 0.78);
+      --win-toolbar: rgba(255, 255, 255, 0.62);
+      --win-pill: rgba(255, 255, 255, 0.72);
+      --win-pill-hover: rgba(255, 255, 255, 0.94);
+      --win-border: rgba(15, 23, 42, 0.09);
+      --win-border-strong: rgba(15, 23, 42, 0.14);
+      --win-glass-edge: rgba(255, 255, 255, 0.85);
+      --win-text: #1d1d1f;
+      --win-text-2: #636369;
+      --win-text-3: #8e8e93;
+      --win-hover: rgba(0, 0, 0, 0.045);
+      --win-selected: rgba(0, 122, 255, 0.14);
+      --win-selected-border: rgba(0, 122, 255, 0.24);
+      --win-selected-inactive: rgba(0, 0, 0, 0.075);
+      --win-accent: #007aff;
+      --win-accent-soft: rgba(0, 122, 255, 0.12);
+      --win-popover: rgba(252, 252, 254, 0.88);
+      --win-terminal-bg: rgba(247, 248, 251, 0.95);
+      --win-shadow: 0 28px 70px rgba(15, 23, 42, 0.22), 0 2px 10px rgba(15, 23, 42, 0.08);
+    }
+
+    .stage-dark {
+      --win-bg: rgba(24, 25, 29, 0.92);
+      --win-canvas: #18191d;
+      --win-canvas-alt: rgba(255, 255, 255, 0.022);
+      --win-sidebar: rgba(28, 30, 38, 0.68);
+      --win-inspector: rgba(26, 28, 34, 0.78);
+      --win-toolbar: rgba(34, 36, 44, 0.62);
+      --win-pill: rgba(255, 255, 255, 0.075);
+      --win-pill-hover: rgba(255, 255, 255, 0.13);
+      --win-border: rgba(255, 255, 255, 0.09);
+      --win-border-strong: rgba(255, 255, 255, 0.15);
+      --win-glass-edge: rgba(255, 255, 255, 0.18);
+      --win-text: #f2f3f5;
+      --win-text-2: #9b9da6;
+      --win-text-3: #686b75;
+      --win-hover: rgba(255, 255, 255, 0.055);
+      --win-selected: rgba(10, 132, 255, 0.24);
+      --win-selected-border: rgba(10, 132, 255, 0.40);
+      --win-selected-inactive: rgba(255, 255, 255, 0.09);
+      --win-accent: #0a84ff;
+      --win-accent-soft: rgba(10, 132, 255, 0.18);
+      --win-popover: rgba(34, 36, 44, 0.90);
+      --win-terminal-bg: rgba(18, 19, 24, 0.96);
+      --win-shadow: 0 32px 80px rgba(0, 0, 0, 0.58), 0 2px 12px rgba(0, 0, 0, 0.32);
+    }
+
+    /* macOS 26/27 Liquid Glass vs macOS 15 Sequoia Material differentiation */
+    .mat-liquid .folio-window {
+      border-radius: 18px;
+      box-shadow: var(--win-shadow), inset 0 1px 0 var(--win-glass-edge);
+      backdrop-filter: blur(28px) saturate(185%);
+      -webkit-backdrop-filter: blur(28px) saturate(185%);
+    }
+    .mat-liquid .glass-capsule {
+      background: var(--win-pill);
+      border: 1px solid var(--win-border);
+      box-shadow: inset 0 1px 0 var(--win-glass-edge), 0 2px 8px rgba(0,0,0,0.06);
+      backdrop-filter: blur(18px) saturate(180%);
+      -webkit-backdrop-filter: blur(18px) saturate(180%);
+      border-radius: 9999px;
+      transition: all 0.16s ease;
+    }
+    .mat-liquid .glass-capsule:hover {
+      background: var(--win-pill-hover);
+      transform: translateY(-0.5px);
+    }
+    .mat-liquid .sidebar-surface {
+      background: var(--win-sidebar);
+      backdrop-filter: blur(32px) saturate(190%);
+    }
+
+    .mat-sequoia .folio-window {
+      border-radius: 12px;
+      box-shadow: var(--win-shadow);
+      backdrop-filter: blur(18px) saturate(135%);
+      -webkit-backdrop-filter: blur(18px) saturate(135%);
+    }
+    .mat-sequoia .glass-capsule {
+      background: var(--win-pill);
+      border: 1px solid var(--win-border);
+      border-radius: 7px;
+      transition: background 0.14s ease;
+    }
+    .mat-sequoia .glass-capsule:hover {
+      background: var(--win-pill-hover);
+    }
+    .mat-sequoia .sidebar-surface {
+      background: var(--win-sidebar);
+      backdrop-filter: blur(20px) saturate(125%);
+    }
+
+    /* Density tokens */
+    .density-standard {
+      --row-h: 32px;
+      --row-px: 10px;
+      --sidebar-h: 29px;
+      --item-font: 13px;
+      --meta-font: 12px;
+      --grid-gap: 12px;
+    }
+    .density-compact {
+      --row-h: 25px;
+      --row-px: 8px;
+      --sidebar-h: 24px;
+      --item-font: 12px;
+      --meta-font: 12px;
+      --grid-gap: 8px;
+    }
+
+    .folio-row {
+      height: var(--row-h);
+      font-size: var(--item-font);
+      border-radius: 7px;
+      transition: background 0.1s ease, opacity 0.15s ease;
+    }
+    .folio-row:hover { background: var(--win-hover); }
+    .folio-row.is-selected {
+      background: var(--win-selected);
+      box-shadow: inset 0 0 0 1px var(--win-selected-border);
+    }
+    .pane-inactive .folio-row.is-selected {
+      background: var(--win-selected-inactive);
+      box-shadow: none;
+    }
+    .folio-row.is-cut, .grid-card.is-cut {
+      opacity: 0.46;
+      outline: 1px dashed var(--win-accent);
+      outline-offset: -1px;
+    }
+
+    .sidebar-item {
+      height: var(--sidebar-h);
+      font-size: 12.5px;
+      border-radius: 7px;
+      transition: background 0.12s ease;
+    }
+    .sidebar-item:hover { background: var(--win-hover); }
+    .sidebar-item.is-active {
+      background: var(--win-selected);
+      color: var(--win-accent);
+      font-weight: 500;
+    }
+
+    .grid-card {
+      border-radius: 10px;
+      transition: background 0.12s ease, transform 0.12s ease;
+    }
+    .grid-card:hover { background: var(--win-hover); }
+    .grid-card.is-selected {
+      background: var(--win-selected);
+      box-shadow: inset 0 0 0 1px var(--win-selected-border);
+    }
+
+    .popover-glass {
+      background: var(--win-popover);
+      border: 1px solid var(--win-border-strong);
+      backdrop-filter: blur(26px) saturate(180%);
+      -webkit-backdrop-filter: blur(26px) saturate(180%);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28), inset 0 1px 0 var(--win-glass-edge);
+    }
+
+    /* Thin native-like scrollbars */
+    .folio-scroll::-webkit-scrollbar { width: 7px; height: 7px; }
+    .folio-scroll::-webkit-scrollbar-track { background: transparent; }
+    .folio-scroll::-webkit-scrollbar-thumb {
+      background: rgba(128, 128, 140, 0.28);
+      border-radius: 999px;
+    }
+    .folio-scroll::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 140, 0.48); }
+
+    .pane-focus-bar {
+      height: 2px;
+      background: transparent;
+      transition: background 0.18s ease;
+    }
+    .pane-active .pane-focus-bar {
+      background: linear-gradient(90deg, transparent, var(--win-accent) 20%, var(--win-accent) 80%, transparent);
+    }
+
+    /* Windows-style Hierarchical Tree Guide Lines */
+    .tree-guides {
+      display: inline-flex;
+      align-items: stretch;
+      align-self: stretch;
+      flex-shrink: 0;
+    }
+    .tree-guide-slot {
+      width: 20px;
+      position: relative;
+      flex-shrink: 0;
+    }
+    .tree-guide-slot.has-vline::before {
+      content: '';
+      position: absolute;
+      left: 9px;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--win-border-strong);
+    }
+    .tree-guide-branch {
+      width: 20px;
+      position: relative;
+      flex-shrink: 0;
+    }
+    .tree-guide-branch::before {
+      content: '';
+      position: absolute;
+      left: 9px;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: var(--win-border-strong);
+    }
+    .tree-guide-branch.is-last::before {
+      bottom: 50%;
+    }
+    .tree-guide-branch::after {
+      content: '';
+      position: absolute;
+      left: 9px;
+      top: 50%;
+      width: 10px;
+      height: 1px;
+      background: var(--win-border-strong);
+    }
+    .folio-row:hover .tree-guide-branch::before,
+    .folio-row:hover .tree-guide-branch::after,
+    .folio-row.is-selected .tree-guide-branch::before,
+    .folio-row.is-selected .tree-guide-branch::after {
+      background: var(--win-accent);
+      opacity: 0.65;
+    }
+    .win-group-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px 4px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--win-accent);
+      cursor: pointer;
+    }
+    .win-group-header::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--win-border);
+    }
+    .win-col-sep {
+      border-right: 1px solid var(--win-border);
+      padding-right: 8px;
+    }
+  </style>
+<style>body{--background:#0f1117;--foreground:#f2f3f5;--card:#181b23;--border:rgba(255,255,255,0.12);--primary:#0a84ff;--primary-foreground:#ffffff;--muted-foreground:#9ca3af;--accent:rgba(255,255,255,0.08);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;}</style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-[1440px] mx-auto px-4 py-4 space-y-3">
+    <!-- Prototype Control Bar -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div class="w-7 h-7 rounded-lg bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center font-semibold text-sm">F</div>
+        <div>
+          <div class="text-sm font-semibold leading-tight flex items-center gap-2">
+            <span>Folio · 现代原生精修风 UI 交互原型</span>
+            <span class="text-xs px-2 py-0.5 rounded-full bg-[var(--primary)]/12 text-[var(--primary)] font-medium">可点击 / 可右键体验</span>
+          </div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">
+            试试：右键文件「复制绝对路径 / 新标签打开 / 剪切」、切左右双栏、切三视图、进入 release.zip 或远程 SFTP、按 Cmd/Ctrl+K 呼出命令面板
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <!-- Theme Toggle -->
+        <div class="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--background)]">
+          <button id="btn-light" onclick="setStageTheme('light')" class="px-2.5 py-1 rounded-md font-medium transition">浅色</button>
+          <button id="btn-dark" onclick="setStageTheme('dark')" class="px-2.5 py-1 rounded-md font-medium transition">深色</button>
+        </div>
+
+        <!-- Material Era Toggle -->
+        <div class="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--background)]">
+          <button id="btn-liquid" onclick="setMaterial('liquid')" class="px-2.5 py-1 rounded-md font-medium transition">macOS 26+ 液态玻璃</button>
+          <button id="btn-sequoia" onclick="setMaterial('sequoia')" class="px-2.5 py-1 rounded-md font-medium transition">macOS 15 毛玻璃</button>
+        </div>
+
+        <!-- Density Toggle -->
+        <div class="inline-flex rounded-lg border border-[var(--border)] p-0.5 bg-[var(--background)]">
+          <button id="btn-standard" onclick="setDensity('standard')" class="px-2.5 py-1 rounded-md font-medium transition">标准密度</button>
+          <button id="btn-compact" onclick="setDensity('compact')" class="px-2.5 py-1 rounded-md font-medium transition">紧凑密度</button>
+        </div>
+
+        <button onclick="openCmdK()" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition flex items-center gap-1.5">
+          <span>命令面板</span>
+          <kbd class="font-mono-code text-xs px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">⌘K</kbd>
+        </button>
+      </div>
+    </div>
+
+    <!-- Simulated macOS Stage -->
+    <div id="macos-stage" class="stage-dark mat-liquid density-standard rounded-2xl overflow-hidden border border-[var(--border)] relative">
+      <div class="macos-wallpaper p-4 md:p-5">
+        <!-- Folio App Window -->
+        <div class="folio-window overflow-hidden flex flex-col relative" style="background: var(--win-bg); color: var(--win-text); border: 1px solid var(--win-border-strong); height: 730px;">
+
+          <!-- Top Integrated Titlebar + Tabs + Global Controls -->
+          <div class="h-11 px-3 flex items-center gap-2 shrink-0 select-none" style="background: var(--win-toolbar); border-bottom: 1px solid var(--win-border);">
+            <!-- Traffic Lights -->
+            <div class="flex items-center gap-2 mr-1">
+              <span class="w-3 h-3 rounded-full bg-[#ff5f57] inline-block shadow-inner"></span>
+              <span class="w-3 h-3 rounded-full bg-[#febc2e] inline-block shadow-inner"></span>
+              <span class="w-3 h-3 rounded-full bg-[#28c840] inline-block shadow-inner"></span>
+            </div>
+
+            <!-- Sidebar Toggle & History -->
+            <button onclick="toggleSidebar()" title="切换侧边栏 (⌘⌥S)" class="glass-capsule w-7 h-7 flex items-center justify-center shrink-0" style="color: var(--win-text-2);">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+            </button>
+            <div class="glass-capsule flex items-center h-7 px-0.5 shrink-0">
+              <button onclick="goBack()" title="后退 (⌘[)" class="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <button onclick="goUp()" title="上级目录 (⌘↑)" class="w-6 h-6 rounded-full flex items-center justify-center hover:opacity-100 opacity-75">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="18 15 12 9 6 15"/></svg>
+              </button>
+            </div>
+
+            <!-- Integrated Tabs Bar -->
+            <div id="tabs-bar" class="flex-1 flex items-center gap-1.5 overflow-x-auto folio-scroll px-1 min-w-0"></div>
+
+            <!-- Right Global Controls -->
+            <div class="flex items-center gap-1.5 shrink-0">
+              <!-- View Switcher -->
+              <div class="glass-capsule flex items-center h-7 p-0.5 gap-0.5" title="切换三视图 (⌘⌥1/2/3)">
+                <button id="view-list" onclick="setViewMode('list')" class="px-2 h-6 rounded-full text-xs flex items-center gap-1 transition">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1.2" fill="currentColor"/><circle cx="4" cy="12" r="1.2" fill="currentColor"/><circle cx="4" cy="18" r="1.2" fill="currentColor"/></svg>
+                  <span class="hidden sm:inline">列表</span>
+                </button>
+                <button id="view-grid" onclick="setViewMode('grid')" class="px-2 h-6 rounded-full text-xs flex items-center gap-1 transition">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+                  <span class="hidden sm:inline">网格</span>
+                </button>
+                <button id="view-columns" onclick="setViewMode('columns')" class="px-2 h-6 rounded-full text-xs flex items-center gap-1 transition">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+                  <span class="hidden sm:inline">分栏</span>
+                </button>
+              </div>
+
+              <!-- Dual Pane Toggle -->
+              <button id="btn-dual" onclick="toggleDualPane()" title="一键左右双栏 (⌘\)" class="glass-capsule h-7 px-2.5 text-xs flex items-center gap-1.5 font-medium">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+                <span>双栏</span>
+              </button>
+
+              <!-- Transfer Queue Pill -->
+              <button id="btn-queue" onclick="toggleTransferPopover()" title="文件传输任务队列" class="glass-capsule h-7 px-2.5 text-xs flex items-center gap-1.5 tabular-nums">
+                <span class="w-2 h-2 rounded-full bg-[#30d158] animate-pulse"></span>
+                <span id="queue-badge-text">68%</span>
+              </button>
+
+              <!-- Terminal Toggle -->
+              <button id="btn-term" onclick="toggleTerminal()" title="内嵌同步终端 (Ctrl+`)" class="glass-capsule w-7 h-7 flex items-center justify-center">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </button>
+
+              <!-- Inspector Toggle -->
+              <button id="btn-inspector" onclick="toggleInspector()" title="右侧 Inspector 预览 (⌘⌥I)" class="glass-capsule w-7 h-7 flex items-center justify-center">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Main Body -->
+          <div class="flex-1 flex min-h-0 overflow-hidden relative">
+            <!-- Left Sidebar -->
+            <aside id="left-sidebar" class="sidebar-surface w-[205px] shrink-0 flex flex-col overflow-y-auto folio-scroll px-2 py-2.5 gap-4" style="border-right: 1px solid var(--win-border);">
+              <div>
+                <div class="px-2.5 mb-1 text-xs font-semibold tracking-wide flex items-center justify-between" style="color: var(--win-text-3);">
+                  <span>目录树导航</span>
+                  <span class="text-xs opacity-75">可展开</span>
+                </div>
+                <div id="sidebar-tree" class="space-y-0.5"></div>
+              </div>
+              <div>
+                <div class="px-2.5 mb-1 text-xs font-semibold tracking-wide" style="color: var(--win-text-3);">收藏夹</div>
+                <div id="sidebar-favorites" class="space-y-0.5"></div>
+              </div>
+              <div>
+                <div class="px-2.5 mb-1 text-xs font-semibold tracking-wide" style="color: var(--win-text-3);">位置与云盘</div>
+                <div id="sidebar-locations" class="space-y-0.5"></div>
+              </div>
+              <div>
+                <div class="px-2.5 mb-1 text-xs font-semibold tracking-wide flex items-center justify-between" style="color: var(--win-text-3);">
+                  <span>远程连接</span>
+                  <span class="text-xs opacity-80">VFS</span>
+                </div>
+                <div id="sidebar-remotes" class="space-y-0.5"></div>
+              </div>
+              <div>
+                <div class="px-2.5 mb-1 text-xs font-semibold tracking-wide" style="color: var(--win-text-3);">原生标签</div>
+                <div id="sidebar-tags" class="space-y-0.5"></div>
+              </div>
+            </aside>
+
+            <!-- Center Workspace (Panes + Terminal + Statusbar) -->
+            <div class="flex-1 flex flex-col min-w-0 overflow-hidden" style="background: var(--win-canvas);">
+              <!-- Panes Container -->
+              <div id="panes-container" class="flex-1 flex min-h-0 overflow-hidden"></div>
+
+              <!-- Embedded Synced Terminal Drawer -->
+              <div id="terminal-drawer" class="hidden shrink-0 flex flex-col" style="height: 158px; background: var(--win-terminal-bg); border-top: 1px solid var(--win-border-strong);">
+                <div class="h-7 px-3 flex items-center justify-between text-xs shrink-0" style="border-bottom: 1px solid var(--win-border); color: var(--win-text-2);">
+                  <div class="flex items-center gap-2">
+                    <span class="font-medium" style="color: var(--win-text);">zsh · 内嵌同步终端</span>
+                    <span id="term-sync-badge" class="px-1.5 py-0.5 rounded text-xs" style="background: var(--win-accent-soft); color: var(--win-accent);">自动跟随目录</span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button onclick="runTerminalQuickCmd('git status')" class="hover:underline">git status</button>
+                    <button onclick="runTerminalQuickCmd('ls -la')" class="hover:underline">ls -la</button>
+                    <button onclick="toggleTerminal()" class="px-1.5 rounded hover:opacity-100 opacity-70">✕</button>
+                  </div>
+                </div>
+                <div id="terminal-output" class="flex-1 overflow-y-auto folio-scroll px-3 py-1.5 font-mono-code text-xs space-y-1 select-text-allow"></div>
+                <form onsubmit="submitTerminalCmd(event)" class="h-7 px-3 flex items-center gap-1.5 font-mono-code text-xs shrink-0" style="border-top: 1px solid var(--win-border);">
+                  <span id="term-prompt" style="color: var(--win-accent);" class="shrink-0"></span>
+                  <input id="term-input" type="text" placeholder="输入 ls / pwd / cd docs / clear 回车试试…" class="flex-1 bg-transparent outline-none select-text-allow" style="color: var(--win-text);" autocomplete="off" />
+                </form>
+              </div>
+
+              <!-- Bottom Status Bar -->
+              <div class="h-7 px-3 flex items-center justify-between text-xs shrink-0 tabular-nums" style="background: var(--win-toolbar); border-top: 1px solid var(--win-border); color: var(--win-text-2);">
+                <div id="status-left" class="flex items-center gap-2 truncate"></div>
+                <div class="flex items-center gap-3 shrink-0">
+                  <div id="cut-status-pill" class="hidden items-center gap-1.5 px-2 py-0.5 rounded-full" style="background: var(--win-accent-soft); color: var(--win-accent);">
+                    <span id="cut-status-text">已剪切 1 项</span>
+                    <button onclick="cancelCut()" class="underline">取消</button>
+                  </div>
+                  <div id="grid-slider-wrap" class="hidden items-center gap-1.5">
+                    <span>缩放</span>
+                    <input id="grid-size-slider" type="range" min="88" max="150" value="112" oninput="setGridSize(this.value)" class="w-20 accent-[#0a84ff]" />
+                  </div>
+                  <span>T9 剩余 1.42 TB</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Inspector Panel -->
+            <aside id="right-inspector" class="w-[264px] shrink-0 flex flex-col overflow-y-auto folio-scroll p-3 gap-3" style="background: var(--win-inspector); border-left: 1px solid var(--win-border);"></aside>
+          </div>
+
+          <!-- Transfer Queue Popover -->
+          <div id="transfer-popover" class="hidden absolute top-12 right-14 w-80 rounded-2xl p-3 z-40 popover-glass space-y-2.5 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-sm">传输任务队列 (2)</span>
+              <span class="tabular-nums" style="color: var(--win-text-2);">84.6 MB/s</span>
+            </div>
+            <div class="space-y-2">
+              <div class="p-2.5 rounded-xl space-y-1.5" style="background: var(--win-hover); border: 1px solid var(--win-border);">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium truncate">上传 → sftp://prod/releases/app.dmg</span>
+                  <button id="q1-toggle" onclick="toggleQueuePause()" class="px-2 py-0.5 rounded-md font-medium" style="background: var(--win-accent-soft); color: var(--win-accent);">暂停</button>
+                </div>
+                <div class="w-full h-1.5 rounded-full overflow-hidden" style="background: var(--win-border);">
+                  <div id="q1-bar" class="h-full rounded-full transition-all" style="width: 68%; background: var(--win-accent);"></div>
+                </div>
+                <div class="flex justify-between tabular-nums" style="color: var(--win-text-2);">
+                  <span>142 MB / 208 MB</span>
+                  <span id="q1-state">剩余 4 秒 · 支持断点续传</span>
+                </div>
+              </div>
+              <div class="p-2.5 rounded-xl space-y-1" style="background: var(--win-hover); border: 1px solid var(--win-border);">
+                <div class="flex items-center justify-between">
+                  <span class="font-medium truncate">ZIP 单文件释放 → FolioCore.swift</span>
+                  <span class="text-[#30d158] font-medium">已完成</span>
+                </div>
+                <div style="color: var(--win-text-2);">18.4 KB · 释放至 /Volumes/T9/super/filework</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Custom Context Menu -->
+          <div id="context-menu" class="hidden absolute z-50 w-60 rounded-xl p-1.5 popover-glass text-xs space-y-0.5"></div>
+
+          <!-- Cmd+K Command Palette Modal -->
+          <div id="cmdk-overlay" class="hidden absolute inset-0 z-50 flex items-start justify-center pt-16 px-4" style="background: rgba(0,0,0,0.34);" onclick="if(event.target===this) closeCmdK()">
+            <div class="w-full max-w-lg rounded-2xl overflow-hidden popover-glass">
+              <div class="px-3.5 py-2.5 flex items-center gap-2.5" style="border-bottom: 1px solid var(--win-border);">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--win-text-2);"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="cmdk-input" type="text" placeholder="搜索命令、跳转目录或切换视图…" oninput="renderCmdKList()" class="flex-1 bg-transparent outline-none text-sm select-text-allow" style="color: var(--win-text);" />
+                <kbd class="font-mono-code text-xs px-1.5 py-0.5 rounded" style="background: var(--win-hover); color: var(--win-text-2);">ESC</kbd>
+              </div>
+              <div id="cmdk-list" class="max-h-72 overflow-y-auto folio-scroll p-1.5 space-y-0.5"></div>
+            </div>
+          </div>
+
+          <!-- Batch Rename Modal -->
+          <div id="rename-overlay" class="hidden absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.36);" onclick="if(event.target===this) closeBatchRename()">
+            <div class="w-full max-w-md rounded-2xl p-4 popover-glass space-y-3 text-xs">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-semibold">可视化批量重命名</span>
+                <button onclick="closeBatchRename()" style="color: var(--win-text-2);">✕</button>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <label class="space-y-1">
+                  <span style="color: var(--win-text-2);">前缀模板</span>
+                  <input id="br-prefix" value="2026_" oninput="renderBatchRenamePreview()" class="w-full px-2.5 py-1.5 rounded-lg outline-none font-mono-code select-text-allow" style="background: var(--win-hover); border: 1px solid var(--win-border); color: var(--win-text);" />
+                </label>
+                <label class="space-y-1">
+                  <span style="color: var(--win-text-2);">查找替换为</span>
+                  <input id="br-replace" value="folio_" oninput="renderBatchRenamePreview()" class="w-full px-2.5 py-1.5 rounded-lg outline-none font-mono-code select-text-allow" style="background: var(--win-hover); border: 1px solid var(--win-border); color: var(--win-text);" />
+                </label>
+              </div>
+              <div class="rounded-xl p-2.5 space-y-1.5 font-mono-code" style="background: var(--win-hover); border: 1px solid var(--win-border);" id="br-preview"></div>
+              <div class="flex justify-end gap-2 pt-1">
+                <button onclick="closeBatchRename()" class="px-3 py-1.5 rounded-lg" style="background: var(--win-hover);">取消</button>
+                <button onclick="applyBatchRename()" class="px-3 py-1.5 rounded-lg text-white font-medium" style="background: var(--win-accent);">应用重命名（支持 ⌘Z 撤销）</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Toast Notification -->
+          <div id="toast" class="pointer-events-none opacity-0 transition-all duration-200 absolute bottom-10 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full popover-glass text-xs font-medium flex items-center gap-2"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Mock Virtual File System (Local + Archive + Remote SFTP + S3 + iCloud)
+    const VFS = {
+      '/Volumes/T9/super/filework': {
+        scheme: 'file',
+        gitBranch: 'main',
+        gitDirty: 2,
+        items: [
+          { name: 'docs', kind: 'folder', typeLabel: '文件夹', size: '42 KB', modified: '2026/11/25 10:12', ext: '', tag: 'blue', git: 'M', children: [
+            { name: 'assets', kind: 'folder', typeLabel: '文件夹', size: '6.4 MB', modified: '2026/11/25 10:05', ext: '', children: [
+              { name: 'liquid-glass-spec.png', kind: 'image', typeLabel: 'PNG 图像', size: '3.2 MB', modified: '2026/11/25 10:04', ext: '.png', dims: '2880 × 1800', colorStops: ['#38bdf8', '#6366f1', '#c084fc'] },
+              { name: 'sidebar-icons.svg', kind: 'code', typeLabel: 'SVG 矢量图', size: '24 KB', modified: '2026/11/25 10:02', ext: '.svg', preview: '<svg viewBox="0 0 24 24"><!-- SF-style vector assets --></svg>' }
+            ]},
+            { name: '01-product-and-architecture.md', kind: 'md', typeLabel: 'Markdown 文档', size: '14.2 KB', modified: '2026/11/25 10:10', ext: '.md', git: 'A', preview: '# 产品规划与系统架构\n\n采用 SwiftUI + AppKit 混合架构：\n• 统一 VFS 协议路由本地/压缩包/远程源\n• NSOutlineView 承载 10 万级流畅列表\n• 独立传输队列与真 Cmd+X 剪切' },
+            { name: '02-design-system-and-ui.md', kind: 'md', typeLabel: 'Markdown 文档', size: '12.6 KB', modified: '2026/11/25 10:11', ext: '.md', git: 'A', preview: '# 现代原生精修风规范\n\n• macOS 26+ Liquid Glass 悬浮胶囊\n• macOS 15 Sequoia 优雅毛玻璃降级\n• Windows 风格多级树状层级引导线' },
+            { name: '03-roadmap-and-project-structure.md', kind: 'md', typeLabel: 'Markdown 文档', size: '8.9 KB', modified: '2026/11/25 10:12', ext: '.md', git: 'A', preview: '# 四期开发路线图\n\nPhase 1: 主力核心 MVP\nPhase 2: Cmd+K + 终端 + Git\nPhase 3: 压缩包直读 + 远程直连\nPhase 4: NSFileViewer 接管与公证' }
+          ]},
+          { name: 'Packages', kind: 'folder', typeLabel: '文件夹', size: '12.4 MB', modified: '2026/11/24 19:24', ext: '', tag: 'purple', git: 'M', children: [
+            { name: 'FolioVFS', kind: 'folder', typeLabel: 'Swift Package', size: '4.2 MB', modified: '2026/11/24 19:20', ext: '', git: 'M', children: [
+              { name: 'Providers', kind: 'folder', typeLabel: '文件夹', size: '2.8 MB', modified: '2026/11/24 19:18', ext: '', children: [
+                { name: 'LocalFileProvider.swift', kind: 'code', typeLabel: 'Swift 源码', size: '9.6 KB', modified: '2026/11/24 19:18', ext: '.swift', git: 'M', preview: 'public final class LocalFileProvider: FileSystemProvider {\n  public let scheme = "file"\n  // FSEvents + URLResourceKey prefetching\n}' },
+                { name: 'ArchiveFileProvider.swift', kind: 'code', typeLabel: 'Swift 源码', size: '7.3 KB', modified: '2026/11/24 19:10', ext: '.swift', git: 'A', preview: 'public final class ArchiveFileProvider: FileSystemProvider {\n  public let scheme = "archive"\n  // libarchive streaming single-file extraction\n}' },
+                { name: 'RemoteSFTPProvider.swift', kind: 'code', typeLabel: 'Swift 源码', size: '11.4 KB', modified: '2026/11/24 18:45', ext: '.swift', preview: 'public final class RemoteSFTPProvider: FileSystemProvider {\n  public let scheme = "sftp"\n}' }
+              ]},
+              { name: 'FolioVFS.swift', kind: 'code', typeLabel: 'Swift 源码', size: '6.4 KB', modified: '2026/11/24 19:20', ext: '.swift', git: 'M', preview: 'public protocol FileSystemProvider: Sendable {\n  var scheme: String { get }\n  func listDirectory(at uri: FileURI) -> AsyncThrowingStream<[FileItem], Error>\n  func openReadStream(at uri: FileURI) async throws -> FileReadStream\n}' }
+            ]},
+            { name: 'FolioDesignSystem', kind: 'folder', typeLabel: 'Swift Package', size: '3.1 MB', modified: '2026/11/24 18:55', ext: '', children: [
+              { name: 'FolioSurface.swift', kind: 'code', typeLabel: 'Swift 源码', size: '4.1 KB', modified: '2026/11/24 18:55', ext: '.swift', preview: '@ViewBuilder func folioSurface(_ style: FolioSurfaceStyle) -> some View {\n  if #available(macOS 26.0, *) {\n    self.glassEffect(.regular.interactive())\n  } else {\n    self.background(.ultraThinMaterial)\n  }\n}' },
+              { name: 'TreeGuideRowView.swift', kind: 'code', typeLabel: 'Swift 源码', size: '5.2 KB', modified: '2026/11/25 10:18', ext: '.swift', git: 'A', preview: 'final class TreeGuideRowView: NSTableRowView {\n  // 绘制 Windows 风格 1px 层级连接引导线，悬停与选中柔和提亮\n}' }
+            ]}
+          ]},
+          { name: 'release-v1.0.zip', kind: 'archive', typeLabel: 'ZIP 压缩包', size: '48.2 MB', modified: '2026/11/24 15:02', ext: '.zip', tag: 'orange', archiveTarget: 'archive:///Volumes/T9/super/filework/release-v1.0.zip!' },
+          { name: 'FolioApp.swift', kind: 'code', typeLabel: 'Swift 源码', size: '18.1 KB', modified: '2026/11/25 10:08', ext: '.swift', tag: 'green', git: 'M', preview: '@main\nstruct FolioApp: App {\n  @State private var workspace = WorkspaceController()\n\n  var body: some Scene {\n    WindowGroup {\n      MainBrowserWindow()\n        .environment(workspace)\n    }\n    .windowStyle(.hiddenTitleBar)\n  }\n}' },
+          { name: 'LiquidGlass-Hero.png', kind: 'image', typeLabel: 'PNG 图像', size: '3.6 MB', modified: '2026/11/24 21:40', ext: '.png', tag: 'blue', dims: '3024 × 1964', colorStops: ['#38bdf8', '#818cf8', '#f472b6'] },
+          { name: 'Architecture-Spec.pdf', kind: 'pdf', typeLabel: 'PDF 文稿', size: '2.1 MB', modified: '2026/11/22 14:15', ext: '.pdf', tag: '', pages: 14 },
+          { name: 'README.md', kind: 'md', typeLabel: 'Markdown 文档', size: '4.8 KB', modified: '2026/11/25 09:50', ext: '.md', tag: '', preview: '# Folio for macOS\n\n一款现代原生精修风的 macOS 文件管理器。\n\n快捷键速览：\n- Cmd+X / Cmd+V  真正的剪切与移动\n- Cmd+\\          一键切换左右双栏\n- Cmd+Opt+C      直接复制完整绝对路径' },
+          { name: 'Demo-Preview.mov', kind: 'video', typeLabel: 'QuickTime 影片', size: '124.5 MB', modified: '2026/11/20 17:30', ext: '.mov', tag: 'red', duration: '01:42 · 4K 60fps' }
+        ]
+      },
+      '/Volumes/T9/super/filework/docs': {
+        scheme: 'file',
+        gitBranch: 'main',
+        gitDirty: 2,
+        items: [
+          { name: '01-product-and-architecture.md', kind: 'md', size: '14.2 KB', modified: '今天 10:10', ext: '.md', tag: 'blue', git: 'A', preview: '# 产品规划与系统架构\n\n采用 SwiftUI + AppKit 混合架构：\n• 统一 VFS 协议路由本地/压缩包/远程源\n• NSOutlineView 承载 10 万级流畅列表' },
+          { name: '02-design-system-and-ui.md', kind: 'md', size: '12.6 KB', modified: '今天 10:11', ext: '.md', tag: 'purple', git: 'A', preview: '# 现代原生精修风规范\n\n• macOS 26+ Liquid Glass 悬浮胶囊\n• macOS 15 Sequoia 优雅毛玻璃降级' },
+          { name: '03-roadmap-and-project-structure.md', kind: 'md', size: '8.9 KB', modified: '今天 10:12', ext: '.md', tag: 'green', git: 'A', preview: '# 四期开发路线图\n\nPhase 1: 主力核心 MVP → Phase 4: NSFileViewer 接管与公证发布' }
+        ]
+      },
+      '/Volumes/T9/super/filework/Packages': {
+        scheme: 'file',
+        gitBranch: 'main',
+        gitDirty: 1,
+        items: [
+          { name: 'FolioVFS.swift', kind: 'code', size: '6.4 KB', modified: '昨天 19:20', ext: '.swift', tag: 'purple', git: 'M', preview: 'public protocol FileSystemProvider: Sendable {\n  var scheme: String { get }\n  func listDirectory(at uri: FileURI) -> AsyncThrowingStream<[FileItem], Error>\n}' },
+          { name: 'FolioSurface.swift', kind: 'code', size: '4.1 KB', modified: '昨天 18:55', ext: '.swift', tag: 'blue', preview: '@ViewBuilder func folioSurface(_ style: FolioSurfaceStyle) -> some View {\n  if #available(macOS 26.0, *) { self.glassEffect() }\n}' },
+          { name: 'TransferQueueActor.swift', kind: 'code', size: '11.2 KB', modified: '昨天 16:10', ext: '.swift', tag: '', preview: 'actor TransferQueueActor {\n  func enqueue(_ job: TransferJob) async { ... }\n  func pause(id: UUID) { ... }\n}' }
+        ]
+      },
+      '/Users/zhangchao/Downloads': {
+        scheme: 'file',
+        items: [
+          { name: '设计素材包.zip', kind: 'archive', size: '312.8 MB', modified: '今天 08:45', ext: '.zip', tag: 'orange', archiveTarget: 'archive:///Volumes/T9/super/filework/release-v1.0.zip!' },
+          { name: 'Xcode_27.2_ReleaseNotes.pdf', kind: 'pdf', size: '4.4 MB', modified: '昨天 11:20', ext: '.pdf', pages: 28 },
+          { name: 'Wallpaper-Tahoe.png', kind: 'image', size: '8.2 MB', modified: '11/23 20:10', ext: '.png', tag: 'blue', dims: '5120 × 2880', colorStops: ['#2dd4bf', '#3b82f6', '#6366f1'] },
+          { name: 'install-homebrew.sh', kind: 'code', size: '1.9 KB', modified: '11/19 09:05', ext: '.sh', preview: '#!/bin/zsh\nset -e\necho "Checking Folio CLI dependencies..."' }
+        ]
+      },
+      '/Users/zhangchao/Desktop': {
+        scheme: 'file',
+        items: [
+          { name: 'Folio-Prototype-Shot.png', kind: 'image', size: '1.8 MB', modified: '今天 09:40', ext: '.png', tag: 'green', dims: '2560 × 1600', colorStops: ['#f59e0b', '#ec4899', '#8b5cf6'] },
+          { name: '产品待办.md', kind: 'md', size: '2.3 KB', modified: '昨天 22:15', ext: '.md', preview: '- [x] 完成产品规划访谈\n- [x] 确认三视图与双栏样式\n- [ ] 初始化 Swift Package 工程' }
+        ]
+      },
+      'icloud:///iCloud Drive': {
+        scheme: 'icloud',
+        items: [
+          { name: '工作归档', kind: 'folder', size: '1.2 GB', modified: '今天 09:10', ext: '', cloudState: 'downloaded' },
+          { name: '产品路线图-2026.pdf', kind: 'pdf', size: '6.7 MB', modified: '昨天 14:22', ext: '.pdf', cloudState: 'cloud', pages: 19 },
+          { name: '灵感速记.md', kind: 'md', size: '5.1 KB', modified: '11/21 18:00', ext: '.md', cloudState: 'downloaded', preview: 'iCloud Drive 状态自动标识：\n• 已下载本地可用\n• 仅云端（点击按需下载）' }
+        ]
+      },
+      'archive:///Volumes/T9/super/filework/release-v1.0.zip!': {
+        scheme: 'archive',
+        items: [
+          { name: 'Folio.app', kind: 'folder', size: '41.6 MB', modified: '昨天 15:00', ext: '.app' },
+          { name: 'CHANGELOG.md', kind: 'md', size: '3.4 KB', modified: '昨天 15:01', ext: '.md', preview: '## v1.0.0\n- 压缩包直读浏览，支持单文件预览与拖出释放！\n- 无需整包解压即可浏览包内目录结构。' },
+          { name: 'SHA256SUMS.txt', kind: 'code', size: '0.4 KB', modified: '昨天 15:01', ext: '.txt', preview: 'e3b0c44298fc1c149afbf4c8996fb924  Folio-1.0.0.dmg' }
+        ]
+      },
+      'sftp://prod-tokyo/var/www/folio': {
+        scheme: 'remote',
+        items: [
+          { name: 'releases', kind: 'folder', size: '—', modified: '今天 09:30', ext: '' },
+          { name: 'nginx.conf', kind: 'code', size: '3.2 KB', modified: '11/24 14:12', ext: '.conf', preview: 'server {\n  listen 443 ssl http2;\n  server_name getfolio.app;\n  root /var/www/folio;\n}' },
+          { name: 'appcast.xml', kind: 'code', size: '2.8 KB', modified: '今天 09:31', ext: '.xml', preview: '<!-- Sparkle 2 Auto-Update Feed -->\n<rss version="2.0"><channel><title>Folio Updates</title></channel></rss>' }
+        ]
+      },
+      's3://folio-assets-oss/releases': {
+        scheme: 'remote',
+        items: [
+          { name: 'Folio-1.0-arm64.dmg', kind: 'archive', size: '28.4 MB', modified: '今天 09:15', ext: '.dmg', tag: 'blue' },
+          { name: 'screenshots-dark.png', kind: 'image', size: '2.9 MB', modified: '昨天 20:02', ext: '.png', dims: '2880 × 1800', colorStops: ['#0ea5e9', '#6366f1', '#1e1b4b'] }
+        ]
+      }
+    };
+
+    const TAG_COLORS = {
+      red: { label: '重要', hex: '#ff453a' },
+      orange: { label: '归档', hex: '#ff9f0a' },
+      green: { label: '进行中', hex: '#30d158' },
+      blue: { label: '核心', hex: '#0a84ff' },
+      purple: { label: '架构', hex: '#bf5af2' }
+    };
+
+    // App State
+    const state = {
+      theme: 'dark',
+      material: 'liquid',
+      density: 'standard',
+      viewMode: 'list',
+      dualPane: false,
+      activePane: 0,
+      showSidebar: true,
+      showInspector: true,
+      showTerminal: false,
+      gridSize: 112,
+      queuePaused: false,
+      activeTagFilter: null,
+      showTreeGuides: true,
+      groupByKind: true,
+      collapsedGroups: new Set(),
+      sidebarExpanded: new Set(['root-t9', 'node-filework', 'node-packages']),
+      cutItems: new Set(),
+      expandedFolders: new Set([
+        '/Volumes/T9/super/filework/docs',
+        '/Volumes/T9/super/filework/Packages',
+        '/Volumes/T9/super/filework/Packages/FolioVFS',
+        '/Volumes/T9/super/filework/Packages/FolioVFS/Providers'
+      ]),
+      tabs: [
+        { id: 't1', title: 'filework', path: '/Volumes/T9/super/filework', history: ['/Volumes/T9/super/filework'] },
+        { id: 't2', title: 'Downloads', path: '/Users/zhangchao/Downloads', history: ['/Users/zhangchao/Downloads'] }
+      ],
+      activeTabId: 't1',
+      panes: [
+        { path: '/Volumes/T9/super/filework', selected: 'FolioApp.swift', filter: '', editingPath: false, columnPath: ['docs'] },
+        { path: '/Users/zhangchao/Downloads', selected: '设计素材包.zip', filter: '', editingPath: false, columnPath: [] }
+      ],
+      terminalLogs: [
+        { type: 'info', text: 'Folio Embedded Terminal (SwiftTerm PTY) · 目录自动双向同步已就绪' },
+        { type: 'cmd', text: '❯ /Volumes/T9/super/filework (main) $ git status -sb' },
+        { type: 'out', text: '## main...origin/main\n M FolioApp.swift\n A docs/01-product-and-architecture.md' }
+      ]
+    };
+
+    function getDir(path) {
+      return VFS[path] || { scheme: 'file', items: [] };
+    }
+
+    function getFullPath(dirPath, name) {
+      if (dirPath.endsWith('!')) return `${dirPath}/${name}`;
+      return `${dirPath.replace(/\/$/, '')}/${name}`;
+    }
+
+    function getShortName(path) {
+      if (path.startsWith('archive://')) return 'release-v1.0.zip';
+      if (path.startsWith('sftp://')) return 'prod-tokyo';
+      if (path.startsWith('s3://')) return 'folio-assets-oss';
+      if (path.startsWith('icloud://')) return 'iCloud Drive';
+      const parts = path.split('/').filter(Boolean);
+      return parts[parts.length - 1] || '/';
+    }
+
+    function getSchemeBadge(scheme) {
+      if (scheme === 'archive') return `<span class="px-1.5 py-0.5 rounded text-xs font-semibold shrink-0" style="background: rgba(191,90,242,0.18); color: #bf5af2;">ZIP 虚拟只读</span>`;
+      if (scheme === 'remote') return `<span class="px-1.5 py-0.5 rounded text-xs font-semibold shrink-0" style="background: rgba(42,200,176,0.18); color: #2ac8b0;">远程 VFS</span>`;
+      if (scheme === 'icloud') return `<span class="px-1.5 py-0.5 rounded text-xs font-semibold shrink-0" style="background: rgba(10,132,255,0.16); color: var(--win-accent);">iCloud</span>`;
+      return '';
+    }
+
+    function fileIconSvg(item, size = 18) {
+      const s = size;
+      if (item.kind === 'folder') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h4.1c.7 0 1.35.33 1.77.89l.96 1.28c.28.37.72.58 1.18.58h5A2.5 2.5 0 0 1 21 9.25v8.25A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5v-11Z" fill="#4aa8ff"/><path d="M3 9.5h18v8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5v-8Z" fill="#2997ff" opacity="0.88"/></svg>`;
+      }
+      if (item.kind === 'archive') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="4" y="3" width="16" height="18" rx="3" fill="#bf5af2" opacity="0.22" stroke="#bf5af2" stroke-width="1.6"/><path d="M12 4v16" stroke="#bf5af2" stroke-width="1.6" stroke-dasharray="2 2"/><rect x="10" y="9" width="4" height="4" rx="1" fill="#bf5af2"/></svg>`;
+      }
+      if (item.kind === 'code') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="4" y="3" width="16" height="18" rx="3" fill="#ff9f0a" opacity="0.18" stroke="#ff9f0a" stroke-width="1.5"/><path d="M9.5 10 7 12.5 9.5 15M14.5 10 17 12.5 14.5 15" stroke="#ff9f0a" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`;
+      }
+      if (item.kind === 'md') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="4" y="3" width="16" height="18" rx="3" fill="#0a84ff" opacity="0.16" stroke="#0a84ff" stroke-width="1.5"/><path d="M8 10h8M8 13.5h8M8 17h5" stroke="#0a84ff" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+      }
+      if (item.kind === 'image') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="#30d158" opacity="0.18" stroke="#30d158" stroke-width="1.5"/><circle cx="9" cy="9.5" r="1.5" fill="#30d158"/><path d="M5 17l4.2-4.2 3.1 3.1 2.2-2.2L19 18" stroke="#30d158" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>`;
+      }
+      if (item.kind === 'pdf') {
+        return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="4" y="3" width="16" height="18" rx="3" fill="#ff453a" opacity="0.18" stroke="#ff453a" stroke-width="1.5"/><text x="12" y="14.5" text-anchor="middle" font-size="6.5" font-weight="700" fill="#ff453a">PDF</text></svg>`;
+      }
+      return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" class="shrink-0"><rect x="4" y="3" width="16" height="18" rx="3" fill="#ff375f" opacity="0.18" stroke="#ff375f" stroke-width="1.5"/><polygon points="10,9 16,12 10,15" fill="#ff375f"/></svg>`;
+    }
+
+    function formatFileName(item) {
+      if (!item.ext || item.kind === 'folder') return `<span class="truncate font-medium">${item.name}</span>`;
+      const base = item.name.slice(0, item.name.length - item.ext.length);
+      return `<span class="truncate"><span class="font-medium">${base}</span><span style="color: var(--win-text-3);">${item.ext}</span></span>`;
+    }
+
+    function gitBadge(git) {
+      if (!git) return '';
+      const color = git === 'M' ? '#f59e0b' : '#22c55e';
+      return `<span class="font-mono-code text-xs px-1 rounded font-semibold shrink-0" style="color: ${color}; background: ${color}1f;">${git}</span>`;
+    }
+
+    function tagDot(tag) {
+      if (!tag || !TAG_COLORS[tag]) return '';
+      return `<span class="w-2.5 h-2.5 rounded-full inline-block shrink-0" style="background: ${TAG_COLORS[tag].hex};" title="标签：${TAG_COLORS[tag].label}"></span>`;
+    }
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.innerHTML = `<span class="w-2 h-2 rounded-full" style="background: var(--win-accent);"></span><span>${msg}</span>`;
+      t.classList.remove('opacity-0');
+      t.classList.add('opacity-100');
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => {
+        t.classList.remove('opacity-100');
+        t.classList.add('opacity-0');
+      }, 2400);
+    }
+
+    // Navigation & Tabs
+    function navigatePane(paneIdx, newPath) {
+      if (!VFS[newPath]) {
+        showToast(`原型模拟目录：${newPath}（当前示例包含主项目、docs、Packages、Downloads、Desktop、iCloud、ZIP、SFTP 与 S3）`);
+        return;
+      }
+      state.activePane = paneIdx;
+      const pane = state.panes[paneIdx];
+      pane.path = newPath;
+      pane.editingPath = false;
+      pane.filter = '';
+      const dir = getDir(newPath);
+      pane.selected = dir.items[0] ? dir.items[0].name : null;
+
+      if (paneIdx === 0) {
+        const tab = state.tabs.find(t => t.id === state.activeTabId);
+        if (tab) {
+          tab.path = newPath;
+          tab.title = getShortName(newPath);
+          if (tab.history[tab.history.length - 1] !== newPath) tab.history.push(newPath);
+        }
+      }
+      syncTerminalToPath(newPath);
+      renderAll();
+    }
+
+    function openInNewTab(path) {
+      const target = VFS[path] ? path : '/Volumes/T9/super/filework';
+      const id = 't' + Date.now();
+      state.tabs.push({ id, title: getShortName(target), path: target, history: [target] });
+      state.activeTabId = id;
+      state.panes[0].path = target;
+      const dir = getDir(target);
+      state.panes[0].selected = dir.items[0]?.name || null;
+      state.activePane = 0;
+      syncTerminalToPath(target);
+      renderAll();
+      showToast(`已在新标签页打开「${getShortName(target)}」`);
+    }
+
+    function openInOtherPane(path) {
+      if (!state.dualPane) state.dualPane = true;
+      const otherIdx = state.activePane === 0 ? 1 : 0;
+      navigatePane(otherIdx, path);
+      showToast(`已在双栏另一侧打开「${getShortName(path)}」`);
+    }
+
+    function switchTab(id) {
+      const tab = state.tabs.find(t => t.id === id);
+      if (!tab) return;
+      state.activeTabId = id;
+      state.activePane = 0;
+      state.panes[0].path = tab.path;
+      const dir = getDir(tab.path);
+      state.panes[0].selected = dir.items[0]?.name || null;
+      syncTerminalToPath(tab.path);
+      renderAll();
+    }
+
+    function closeTab(id, e) {
+      e.stopPropagation();
+      if (state.tabs.length <= 1) return;
+      const idx = state.tabs.findIndex(t => t.id === id);
+      state.tabs.splice(idx, 1);
+      if (state.activeTabId === id) {
+        const next = state.tabs[Math.max(0, idx - 1)];
+        switchTab(next.id);
+      } else {
+        renderTabs();
+      }
+    }
+
+    function goBack() {
+      const tab = state.tabs.find(t => t.id === state.activeTabId);
+      if (tab && tab.history.length > 1) {
+        tab.history.pop();
+        const prev = tab.history[tab.history.length - 1];
+        navigatePane(state.activePane, prev);
+      } else {
+        showToast('已是历史记录起点');
+      }
+    }
+
+    function goUp() {
+      const pane = state.panes[state.activePane];
+      if (pane.path.startsWith('archive://')) {
+        navigatePane(state.activePane, '/Volumes/T9/super/filework');
+        return;
+      }
+      const parts = pane.path.split('/');
+      parts.pop();
+      const parent = parts.join('/') || '/';
+      if (VFS[parent]) navigatePane(state.activePane, parent);
+      else showToast(`上级目录 ${parent} 不在演示数据集中`);
+    }
+
+    function searchItemsRecursive(items, parentPath, targetName) {
+      for (const item of items) {
+        const curFull = getFullPath(parentPath, item.name);
+        if (item.name === targetName) return { item, fullPath: curFull };
+        if (item.children) {
+          const nested = searchItemsRecursive(item.children, curFull, targetName);
+          if (nested) return nested;
+        }
+        if (item.archiveTarget && VFS[item.archiveTarget]) {
+          const nestedArc = searchItemsRecursive(VFS[item.archiveTarget].items, item.archiveTarget, targetName);
+          if (nestedArc) return nestedArc;
+        }
+      }
+      return null;
+    }
+
+    function findItemInPane(paneIdx, name) {
+      const pane = state.panes[paneIdx];
+      const dir = getDir(pane.path);
+      return searchItemsRecursive(dir.items, pane.path, name);
+    }
+
+    function openItemByName(paneIdx, name) {
+      const found = findItemInPane(paneIdx, name);
+      if (found) openItem(paneIdx, found.item);
+    }
+
+    function openItem(paneIdx, item) {
+      const pane = state.panes[paneIdx];
+      if (item.kind === 'folder') {
+        const sub = getFullPath(pane.path, item.name);
+        if (VFS[sub]) navigatePane(paneIdx, sub);
+        else showToast(`进入目录：${sub}`);
+      } else if (item.kind === 'archive' && item.archiveTarget) {
+        navigatePane(paneIdx, item.archiveTarget);
+        showToast('已以虚拟文件夹直读打开压缩包（无需整包解压）');
+      } else {
+        showToast(`原生 Quick Look 预览：${item.name}`);
+      }
+    }
+
+    // Clipboard & Cut
+    function copyAbsolutePath(fullPath, shellEscaped = false) {
+      const finalStr = shellEscaped ? fullPath.replace(/ /g, '\\ ') : fullPath;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(finalStr).catch(() => {});
+      }
+      showToast(`已复制绝对路径：${finalStr}`);
+    }
+
+    function cutItem(fullPath) {
+      state.cutItems.clear();
+      state.cutItems.add(fullPath);
+      renderAll();
+      showToast('已进入幽灵剪切态 · 切换目标目录按 ⌘V 移动，或按 Esc 取消');
+    }
+
+    function cancelCut() {
+      state.cutItems.clear();
+      renderAll();
+      showToast('已取消剪切');
+    }
+
+    // Top Control Handlers
+    function setStageTheme(t) {
+      state.theme = t;
+      const stage = document.getElementById('macos-stage');
+      stage.classList.toggle('stage-light', t === 'light');
+      stage.classList.toggle('stage-dark', t === 'dark');
+      updateTopButtons();
+    }
+
+    function setMaterial(m) {
+      state.material = m;
+      const stage = document.getElementById('macos-stage');
+      stage.classList.toggle('mat-liquid', m === 'liquid');
+      stage.classList.toggle('mat-sequoia', m === 'sequoia');
+      updateTopButtons();
+    }
+
+    function setDensity(d) {
+      state.density = d;
+      const stage = document.getElementById('macos-stage');
+      stage.classList.toggle('density-standard', d === 'standard');
+      stage.classList.toggle('density-compact', d === 'compact');
+      updateTopButtons();
+    }
+
+    function setViewMode(mode) {
+      state.viewMode = mode;
+      renderAll();
+    }
+
+    function toggleDualPane() {
+      state.dualPane = !state.dualPane;
+      if (!state.dualPane) state.activePane = 0;
+      renderAll();
+    }
+
+    function toggleSidebar() {
+      state.showSidebar = !state.showSidebar;
+      renderAll();
+    }
+
+    function toggleInspector() {
+      state.showInspector = !state.showInspector;
+      renderAll();
+    }
+
+    function toggleTerminal() {
+      state.showTerminal = !state.showTerminal;
+      renderAll();
+      if (state.showTerminal) {
+        setTimeout(() => document.getElementById('term-input')?.focus(), 50);
+      }
+    }
+
+    function setGridSize(val) {
+      state.gridSize = Number(val);
+      renderPanes();
+    }
+
+    function toggleTransferPopover() {
+      document.getElementById('transfer-popover').classList.toggle('hidden');
+    }
+
+    function toggleQueuePause() {
+      state.queuePaused = !state.queuePaused;
+      document.getElementById('q1-toggle').textContent = state.queuePaused ? '继续' : '暂停';
+      document.getElementById('q1-state').textContent = state.queuePaused ? '已暂停 · 断点已保存' : '剩余 4 秒 · 支持断点续传';
+      document.getElementById('queue-badge-text').textContent = state.queuePaused ? '已暂停' : '68%';
+    }
+
+    // Embedded Synced Terminal
+    function syncTerminalToPath(path) {
+      const clean = path.startsWith('/') ? path : `/Volumes/T9/super/filework  # (${path})`;
+      state.terminalLogs.push({ type: 'sync', text: `↻ 自动同步目录 → cd ${clean}` });
+      if (state.terminalLogs.length > 24) state.terminalLogs.shift();
+    }
+
+    function submitTerminalCmd(e) {
+      e.preventDefault();
+      const input = document.getElementById('term-input');
+      const cmd = input.value.trim();
+      if (!cmd) return;
+      input.value = '';
+      runTerminalQuickCmd(cmd);
+    }
+
+    function runTerminalQuickCmd(cmd) {
+      const curPath = state.panes[state.activePane].path;
+      state.terminalLogs.push({ type: 'cmd', text: `❯ ${getShortName(curPath)} $ ${cmd}` });
+      if (cmd === 'clear') {
+        state.terminalLogs = [];
+      } else if (cmd === 'pwd') {
+        state.terminalLogs.push({ type: 'out', text: curPath });
+      } else if (cmd.startsWith('ls')) {
+        const names = getDir(curPath).items.map(i => i.kind === 'folder' ? `${i.name}/` : i.name).join('   ');
+        state.terminalLogs.push({ type: 'out', text: names || '(empty)' });
+      } else if (cmd === 'git status') {
+        state.terminalLogs.push({ type: 'out', text: 'On branch main\nChanges not staged: FolioApp.swift\nUntracked: docs/' });
+      } else if (cmd.startsWith('cd ')) {
+        const sub = cmd.slice(3).trim();
+        if (sub === '..') goUp();
+        else {
+          const target = getFullPath(curPath, sub);
+          if (VFS[target]) {
+            navigatePane(state.activePane, target);
+            state.terminalLogs.push({ type: 'out', text: `已反向同步文件区至 ${target}` });
+          } else {
+            state.terminalLogs.push({ type: 'out', text: `cd: no such directory in prototype: ${sub}` });
+          }
+        }
+      } else {
+        state.terminalLogs.push({ type: 'out', text: `已执行：${cmd}（真实应用内接入 SwiftTerm 完整本地 zsh PTY）` });
+      }
+      renderTerminal();
+    }
+
+    // Context Menu
+    function showContextMenuByName(e, paneIdx, name) {
+      const found = findItemInPane(paneIdx, name);
+      if (!found) return;
+      showContextMenu(e, paneIdx, found.item, found.fullPath);
+    }
+
+    function showContextMenu(e, paneIdx, item, resolvedPath) {
+      e.preventDefault();
+      e.stopPropagation();
+      state.activePane = paneIdx;
+      state.panes[paneIdx].selected = item.name;
+      renderPanes();
+      renderInspector();
+
+      const pane = state.panes[paneIdx];
+      const fullPath = resolvedPath || getFullPath(pane.path, item.name);
+      const canOpenFolder = item.kind === 'folder' || (item.kind === 'archive' && item.archiveTarget);
+      const openTargetPath = item.kind === 'archive' ? item.archiveTarget : fullPath;
+
+      const menu = document.getElementById('context-menu');
+      const winRect = document.querySelector('.folio-window').getBoundingClientRect();
+      let left = e.clientX - winRect.left;
+      let top = e.clientY - winRect.top;
+      if (left + 250 > winRect.width) left = winRect.width - 256;
+      if (top + 340 > winRect.height) top = Math.max(48, winRect.height - 348);
+      menu.style.left = left + 'px';
+      menu.style.top = top + 'px';
+
+      const menuRow = (label, shortcut, onclickJs, accent = false, danger = false) => `
+        <button onclick="${onclickJs}; hideContextMenu();" class="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between text-left transition hover:bg-[var(--win-hover)]" style="color: ${danger ? '#ff453a' : accent ? 'var(--win-accent)' : 'var(--win-text)'};">
+          <span class="${accent ? 'font-medium' : ''}">${label}</span>
+          <span class="font-mono-code text-xs" style="color: var(--win-text-3);">${shortcut}</span>
+        </button>`;
+      const divider = `<div class="my-1" style="height: 1px; background: var(--win-border);"></div>`;
+
+      menu.innerHTML = `
+        ${menuRow(item.kind === 'archive' ? '浏览压缩包内容' : '打开', '⌘O', `openItemByName(${paneIdx}, '${item.name}')`)}
+        ${canOpenFolder ? menuRow('在新标签页中打开', '⌘点击', `openInNewTab('${openTargetPath}')`, true) : ''}
+        ${canOpenFolder ? menuRow('在双栏另一侧打开', '⌘⌥点击', `openInOtherPane('${openTargetPath}')`) : ''}
+        ${divider}
+        ${menuRow('复制绝对路径', '⌘⌥C', `copyAbsolutePath('${fullPath}')`, true)}
+        ${menuRow('复制 Shell 转义路径', '⌥点击', `copyAbsolutePath('${fullPath}', true)`)}
+        ${menuRow('在终端中打开当前位置', '⌘⇧T', `if(!state.showTerminal) toggleTerminal(); runTerminalQuickCmd('pwd')`)}
+        ${menuRow('在 Cursor / VS Code 中打开', '', `showToast('已调用 Cursor 打开：${fullPath}')`)}
+        ${divider}
+        ${menuRow('剪切（真实移动）', '⌘X', `cutItem('${fullPath}')`)}
+        ${menuRow('复制', '⌘C', `showToast('已复制到剪贴板：${item.name}')`)}
+        ${menuRow('批量重命名…', '⌘⇧R', `openBatchRename()`)}
+        ${divider}
+        ${menuRow('移至废纸篓', '⌘⌫', `showToast('已移至废纸篓（按 ⌘Z 可立即撤销）')`, false, true)}
+      `;
+      menu.classList.remove('hidden');
+    }
+
+    function hideContextMenu() {
+      document.getElementById('context-menu').classList.add('hidden');
+    }
+
+    // Cmd+K Palette
+    const COMMANDS = [
+      { label: '切换 单栏 / 左右双栏布局', shortcut: '⌘\\', run: () => toggleDualPane() },
+      { label: '复制当前选中项的完整绝对路径', shortcut: '⌘⌥C', run: () => {
+        const p = state.panes[state.activePane];
+        copyAbsolutePath(getFullPath(p.path, p.selected || ''));
+      }},
+      { label: '在新建标签页打开 Downloads', shortcut: '⌘T', run: () => openInNewTab('/Users/zhangchao/Downloads') },
+      { label: '展开 / 收起底部内嵌同步终端', shortcut: 'Ctrl+`', run: () => toggleTerminal() },
+      { label: '进入压缩包直读：release-v1.0.zip', shortcut: 'ZIP', run: () => navigatePane(state.activePane, 'archive:///Volumes/T9/super/filework/release-v1.0.zip!') },
+      { label: '直连远程服务器：sftp://prod-tokyo', shortcut: 'SFTP', run: () => navigatePane(state.activePane, 'sftp://prod-tokyo/var/www/folio') },
+      { label: '打开可视化批量重命名面板', shortcut: '⌘⇧R', run: () => openBatchRename() },
+      { label: '切换到 列表视图', shortcut: '⌘⌥1', run: () => setViewMode('list') },
+      { label: '切换到 图标网格视图', shortcut: '⌘⌥2', run: () => setViewMode('grid') },
+      { label: '切换到 分栏视图 (Miller Columns)', shortcut: '⌘⌥3', run: () => setViewMode('columns') },
+      { label: '切换 浅色 / 深色模式', shortcut: 'Theme', run: () => setStageTheme(state.theme === 'dark' ? 'light' : 'dark') },
+      { label: '切换 macOS 26+ 液态玻璃 / macOS 15 毛玻璃', shortcut: 'Glass', run: () => setMaterial(state.material === 'liquid' ? 'sequoia' : 'liquid') }
+    ];
+
+    function openCmdK() {
+      document.getElementById('cmdk-overlay').classList.remove('hidden');
+      const input = document.getElementById('cmdk-input');
+      input.value = '';
+      renderCmdKList();
+      setTimeout(() => input.focus(), 30);
+    }
+    function closeCmdK() {
+      document.getElementById('cmdk-overlay').classList.add('hidden');
+    }
+    function renderCmdKList() {
+      const q = (document.getElementById('cmdk-input').value || '').toLowerCase();
+      const filtered = COMMANDS.filter(c => c.label.toLowerCase().includes(q) || c.shortcut.toLowerCase().includes(q));
+      const list = document.getElementById('cmdk-list');
+      list.innerHTML = filtered.map((c, idx) => `
+        <button onclick="execCmdK(${COMMANDS.indexOf(c)})" class="w-full px-3 py-2 rounded-xl flex items-center justify-between text-xs text-left transition hover:bg-[var(--win-selected)] ${idx === 0 ? 'bg-[var(--win-hover)]' : ''}">
+          <span class="font-medium">${c.label}</span>
+          <span class="font-mono-code text-xs px-1.5 py-0.5 rounded" style="background: var(--win-hover); color: var(--win-text-2);">${c.shortcut}</span>
+        </button>
+      `).join('') || `<div class="p-4 text-center text-xs" style="color: var(--win-text-3);">没有匹配的命令</div>`;
+    }
+    function execCmdK(i) {
+      closeCmdK();
+      COMMANDS[i]?.run();
+    }
+
+    // Batch Rename Modal
+    function openBatchRename() {
+      document.getElementById('rename-overlay').classList.remove('hidden');
+      renderBatchRenamePreview();
+    }
+    function closeBatchRename() {
+      document.getElementById('rename-overlay').classList.add('hidden');
+    }
+    function renderBatchRenamePreview() {
+      const pre = document.getElementById('br-prefix').value;
+      const rep = document.getElementById('br-replace').value;
+      const sample = ['Hero-01.png', 'Hero-02.png', 'Hero-03.png'];
+      document.getElementById('br-preview').innerHTML = sample.map(name => `
+        <div class="flex items-center justify-between gap-2">
+          <span style="color: var(--win-text-2);">${name}</span>
+          <span style="color: var(--win-text-3);">→</span>
+          <span style="color: var(--win-accent);">${pre}${name.replace('Hero-', rep)}</span>
+        </div>
+      `).join('');
+    }
+    function applyBatchRename() {
+      closeBatchRename();
+      showToast('批量重命名完成（3 项），已写入 Undo 事务栈');
+    }
+
+    // Rendering Functions
+    function updateTopButtons() {
+      const setBtn = (id, active) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.className = active
+          ? 'px-2.5 py-1 rounded-md font-medium transition bg-[var(--primary)] text-[var(--primary-foreground)]'
+          : 'px-2.5 py-1 rounded-md font-medium transition text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+      };
+      setBtn('btn-light', state.theme === 'light');
+      setBtn('btn-dark', state.theme === 'dark');
+      setBtn('btn-liquid', state.material === 'liquid');
+      setBtn('btn-sequoia', state.material === 'sequoia');
+      setBtn('btn-standard', state.density === 'standard');
+      setBtn('btn-compact', state.density === 'compact');
+
+      ['list', 'grid', 'columns'].forEach(v => {
+        const el = document.getElementById('view-' + v);
+        if (!el) return;
+        if (state.viewMode === v) {
+          el.style.background = 'var(--win-selected)';
+          el.style.color = 'var(--win-accent)';
+          el.style.fontWeight = '600';
+        } else {
+          el.style.background = 'transparent';
+          el.style.color = 'var(--win-text-2)';
+          el.style.fontWeight = '400';
+        }
+      });
+
+      const dualBtn = document.getElementById('btn-dual');
+      dualBtn.style.background = state.dualPane ? 'var(--win-selected)' : '';
+      dualBtn.style.color = state.dualPane ? 'var(--win-accent)' : 'var(--win-text)';
+
+      const termBtn = document.getElementById('btn-term');
+      termBtn.style.color = state.showTerminal ? 'var(--win-accent)' : 'var(--win-text-2)';
+
+      const inspBtn = document.getElementById('btn-inspector');
+      inspBtn.style.color = state.showInspector ? 'var(--win-accent)' : 'var(--win-text-2)';
+    }
+
+    function renderTabs() {
+      const bar = document.getElementById('tabs-bar');
+      bar.innerHTML = state.tabs.map(t => {
+        const active = t.id === state.activeTabId;
+        return `
+          <div onclick="switchTab('${t.id}')" class="glass-capsule h-7 px-2.5 flex items-center gap-1.5 text-xs cursor-pointer max-w-[165px] shrink-0" style="${active ? 'background: var(--win-selected); color: var(--win-accent); border-color: var(--win-selected-border); font-weight: 600;' : 'color: var(--win-text-2);'}">
+            <span class="truncate">${t.title}</span>
+            ${state.tabs.length > 1 ? `<button onclick="closeTab('${t.id}', event)" class="w-4 h-4 rounded-full flex items-center justify-center hover:bg-black/10 text-xs leading-none">×</button>` : ''}
+          </div>
+        `;
+      }).join('') + `
+        <button onclick="openInNewTab('/Volumes/T9/super/filework')" title="新建标签页 (⌘T)" class="glass-capsule w-7 h-7 flex items-center justify-center text-sm shrink-0" style="color: var(--win-text-2);">+</button>
+      `;
+    }
+
+    const SIDEBAR_TREE_DATA = [
+      {
+        id: 'root-t9', label: 'T9 外置固态盘', path: '/Volumes/T9/super/filework', icon: '💾',
+        children: [
+          {
+            id: 'node-filework', label: 'filework', path: '/Volumes/T9/super/filework', icon: '📁',
+            children: [
+              { id: 'node-docs', label: 'docs', path: '/Volumes/T9/super/filework/docs', icon: '📁', children: [
+                { id: 'node-assets', label: 'assets', path: '/Volumes/T9/super/filework/docs', icon: '📁' }
+              ]},
+              { id: 'node-packages', label: 'Packages', path: '/Volumes/T9/super/filework/Packages', icon: '📁', children: [
+                { id: 'node-vfs', label: 'FolioVFS', path: '/Volumes/T9/super/filework/Packages', icon: '📦' },
+                { id: 'node-ds', label: 'FolioDesignSystem', path: '/Volumes/T9/super/filework/Packages', icon: '🎨' }
+              ]}
+            ]
+          }
+        ]
+      }
+    ];
+
+    function toggleSidebarTreeNode(id, e) {
+      e.stopPropagation();
+      if (state.sidebarExpanded.has(id)) state.sidebarExpanded.delete(id);
+      else state.sidebarExpanded.add(id);
+      renderSidebar();
+    }
+
+    function renderSidebarTreeNodes(nodes, depth, curPath) {
+      let html = '';
+      nodes.forEach((n, idx) => {
+        const hasChildren = n.children && n.children.length > 0;
+        const expanded = hasChildren && state.sidebarExpanded.has(n.id);
+        const active = curPath === n.path && n.id !== 'root-t9' && !state.activeTagFilter;
+        const indentPx = depth * 14;
+        html += `
+          <div onclick="state.activeTagFilter=null; navigatePane(state.activePane, '${n.path}')"
+               oncontextmenu="event.preventDefault(); openInNewTab('${n.path}');"
+               class="sidebar-item w-full pr-2 flex items-center gap-1 cursor-pointer ${active ? 'is-active' : ''}"
+               style="padding-left: ${6 + indentPx}px;" title="点击进入 · 右键新标签打开">
+            ${hasChildren
+              ? `<button onclick="toggleSidebarTreeNode('${n.id}', event)" class="w-4 h-4 flex items-center justify-center rounded hover:bg-black/10 shrink-0 text-xs" style="color: var(--win-text-3);">${expanded ? '▾' : '▸'}</button>`
+              : `<span class="w-4 shrink-0"></span>`}
+            <span class="shrink-0 text-xs">${n.icon}</span>
+            <span class="truncate">${n.label}</span>
+          </div>
+        `;
+        if (expanded) {
+          html += renderSidebarTreeNodes(n.children, depth + 1, curPath);
+        }
+      });
+      return html;
+    }
+
+    function renderSidebar() {
+      const sb = document.getElementById('left-sidebar');
+      sb.classList.toggle('hidden', !state.showSidebar);
+      const curPath = state.panes[state.activePane].path;
+
+      document.getElementById('sidebar-tree').innerHTML = renderSidebarTreeNodes(SIDEBAR_TREE_DATA, 0, curPath);
+
+      const makeItem = (label, path, icon, extra = '') => {
+        const active = curPath === path && !state.activeTagFilter;
+        return `
+          <button onclick="state.activeTagFilter=null; navigatePane(state.activePane, '${path}')" oncontextmenu="event.preventDefault(); openInNewTab('${path}');" title="点击进入 · 右键新标签打开" class="sidebar-item w-full px-2.5 flex items-center justify-between gap-2 text-left ${active ? 'is-active' : ''}">
+            <span class="flex items-center gap-2 min-w-0">
+              <span class="shrink-0">${icon}</span>
+              <span class="truncate">${label}</span>
+            </span>
+            ${extra}
+          </button>`;
+      };
+
+      document.getElementById('sidebar-favorites').innerHTML = [
+        makeItem('filework', '/Volumes/T9/super/filework', '📁'),
+        makeItem('文档 docs', '/Volumes/T9/super/filework/docs', '📝'),
+        makeItem('下载 Downloads', '/Users/zhangchao/Downloads', '⬇️'),
+        makeItem('桌面 Desktop', '/Users/zhangchao/Desktop', '🖥️')
+      ].join('');
+
+      document.getElementById('sidebar-locations').innerHTML = [
+        makeItem('T9 外置固态盘', '/Volumes/T9/super/filework', '💾', `<span onclick="event.stopPropagation(); showToast('正在安全弹出 T9 外置固态盘…')" title="安全弹出" class="text-xs opacity-65 hover:opacity-100 px-1">⏏</span>`),
+        makeItem('iCloud Drive', 'icloud:///iCloud Drive', '☁️'),
+        makeItem('release-v1.0.zip', 'archive:///Volumes/T9/super/filework/release-v1.0.zip!', '📦', `<span class="text-xs" style="color:#bf5af2;">直读</span>`)
+      ].join('');
+
+      document.getElementById('sidebar-remotes').innerHTML = [
+        makeItem('prod-tokyo (SFTP)', 'sftp://prod-tokyo/var/www/folio', '🌐', `<span class="w-1.5 h-1.5 rounded-full bg-[#30d158]"></span>`),
+        makeItem('folio-assets (S3)', 's3://folio-assets-oss/releases', '🪣', `<span class="w-1.5 h-1.5 rounded-full bg-[#30d158]"></span>`)
+      ].join('');
+
+      document.getElementById('sidebar-tags').innerHTML = Object.entries(TAG_COLORS).map(([k, v]) => `
+        <button onclick="state.activeTagFilter = state.activeTagFilter === '${k}' ? null : '${k}'; renderAll();" class="sidebar-item w-full px-2.5 flex items-center gap-2 text-left ${state.activeTagFilter === k ? 'is-active' : ''}">
+          <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background: ${v.hex};"></span>
+          <span>${v.label}</span>
+        </button>
+      `).join('');
+    }
+
+    function renderBreadcrumbs(paneIdx, pane, dir) {
+      if (pane.editingPath) {
+        return `
+          <form onsubmit="submitPathEdit(event, ${paneIdx})" class="flex-1 flex items-center gap-1.5 min-w-0">
+            <input id="path-input-${paneIdx}" value="${pane.path}" onblur="cancelPathEdit(${paneIdx})" class="flex-1 px-2 py-0.5 rounded-md font-mono-code text-xs outline-none select-text-allow" style="background: var(--win-canvas); border: 1px solid var(--win-accent); color: var(--win-text);" />
+          </form>
+        `;
+      }
+      const segments = pane.path.split('/').filter(Boolean);
+      let acc = pane.path.startsWith('/') ? '' : '';
+      const chips = segments.slice(-4).map((seg, i, arr) => {
+        const isLast = i === arr.length - 1;
+        const clickPath = seg === 'filework' ? '/Volumes/T9/super/filework' : (seg === 'docs' ? '/Volumes/T9/super/filework/docs' : pane.path);
+        return `
+          <button onclick="event.stopPropagation(); navigatePane(${paneIdx}, '${clickPath}')" class="px-1.5 py-0.5 rounded hover:bg-[var(--win-hover)] truncate max-w-[130px] ${isLast ? 'font-semibold' : ''}" style="color: ${isLast ? 'var(--win-text)' : 'var(--win-text-2)'};">${seg}</button>
+          ${!isLast ? `<span style="color: var(--win-text-3);">›</span>` : ''}
+        `;
+      }).join('');
+
+      const gitPill = dir.gitBranch
+        ? `<span class="ml-1 px-1.5 py-0.5 rounded-full text-xs font-mono-code flex items-center gap-1 shrink-0" style="background: rgba(245,158,11,0.14); color: #f59e0b;">⎇ ${dir.gitBranch}${dir.gitDirty ? ` ●${dir.gitDirty}` : ''}</span>`
+        : '';
+
+      return `
+        <div onclick="startPathEdit(${paneIdx})" title="点击空白处直接编辑完整路径 (⌘L)" class="flex-1 flex items-center gap-1 min-w-0 cursor-text overflow-hidden">
+          ${getSchemeBadge(dir.scheme)}
+          <div class="flex items-center gap-0.5 min-w-0 overflow-hidden">${chips}</div>
+          ${gitPill}
+        </div>
+      `;
+    }
+
+    function startPathEdit(paneIdx) {
+      state.activePane = paneIdx;
+      state.panes[paneIdx].editingPath = true;
+      renderPanes();
+      setTimeout(() => {
+        const el = document.getElementById(`path-input-${paneIdx}`);
+        if (el) { el.focus(); el.select(); }
+      }, 20);
+    }
+
+    function cancelPathEdit(paneIdx) {
+      state.panes[paneIdx].editingPath = false;
+      renderPanes();
+    }
+
+    function submitPathEdit(e, paneIdx) {
+      e.preventDefault();
+      const val = document.getElementById(`path-input-${paneIdx}`).value.trim();
+      state.panes[paneIdx].editingPath = false;
+      navigatePane(paneIdx, val);
+    }
+
+    function toggleExpandFolder(folderFullPath, e) {
+      e.stopPropagation();
+      if (state.expandedFolders.has(folderFullPath)) state.expandedFolders.delete(folderFullPath);
+      else state.expandedFolders.add(folderFullPath);
+      renderPanes();
+    }
+
+    function collectFolderPaths(items, parentPath, out) {
+      items.forEach(item => {
+        if (item.children && item.children.length) {
+          const fp = getFullPath(parentPath, item.name);
+          out.push(fp);
+          collectFolderPaths(item.children, fp, out);
+        }
+      });
+    }
+
+    function expandAllInPane(paneIdx) {
+      const pane = state.panes[paneIdx];
+      const paths = [];
+      collectFolderPaths(getDir(pane.path).items, pane.path, paths);
+      paths.forEach(p => state.expandedFolders.add(p));
+      renderPanes();
+    }
+
+    function collapseAllInPane(paneIdx) {
+      const pane = state.panes[paneIdx];
+      const paths = [];
+      collectFolderPaths(getDir(pane.path).items, pane.path, paths);
+      paths.forEach(p => state.expandedFolders.delete(p));
+      renderPanes();
+    }
+
+    function toggleListGroup(groupKey) {
+      if (state.collapsedGroups.has(groupKey)) state.collapsedGroups.delete(groupKey);
+      else state.collapsedGroups.add(groupKey);
+      renderPanes();
+    }
+
+    function getKindLabel(item) {
+      if (item.typeLabel) return item.typeLabel;
+      const map = { folder: '文件夹', archive: '压缩包', code: '源代码', md: 'Markdown', image: '图像', pdf: 'PDF 文稿', video: '视频' };
+      return map[item.kind] || '文件';
+    }
+
+    function getFilteredItems(pane) {
+      const dir = getDir(pane.path);
+      let items = [...dir.items];
+      items.sort((a, b) => (a.kind === 'folder' ? 0 : 1) - (b.kind === 'folder' ? 0 : 1));
+      if (pane.filter) {
+        const q = pane.filter.toLowerCase();
+        const matchTree = (node) => {
+          if (node.name.toLowerCase().includes(q)) return true;
+          if (node.children) return node.children.some(matchTree);
+          return false;
+        };
+        items = items.filter(matchTree);
+      }
+      if (state.activeTagFilter) {
+        items = items.filter(i => i.tag === state.activeTagFilter);
+      }
+      return items;
+    }
+
+    function buildTreeGuidesHtml(ancestorsHasNext, isLastChild) {
+      if (!state.showTreeGuides) {
+        const pad = ancestorsHasNext.length * 18;
+        return pad > 0 ? `<span style="width:${pad}px;" class="shrink-0"></span>` : '';
+      }
+      if (ancestorsHasNext.length === 0) return '';
+      let html = `<span class="tree-guides">`;
+      for (let d = 0; d < ancestorsHasNext.length - 1; d++) {
+        html += `<span class="tree-guide-slot ${ancestorsHasNext[d] ? 'has-vline' : ''}"></span>`;
+      }
+      html += `<span class="tree-guide-branch ${isLastChild ? 'is-last' : ''}"></span>`;
+      html += `</span>`;
+      return html;
+    }
+
+    function renderTreeRowsRecursive(paneIdx, pane, items, parentPath, ancestorsHasNext, rowsOut) {
+      items.forEach((item, idx) => {
+        const isLast = idx === items.length - 1;
+        const fullPath = getFullPath(parentPath, item.name);
+        const selected = pane.selected === item.name;
+        const isCut = state.cutItems.has(fullPath);
+        const hasChildren = item.children && item.children.length > 0;
+        const isExpanded = hasChildren && state.expandedFolders.has(fullPath);
+        const iconSize = state.density === 'compact' ? 15 : 17;
+
+        const guidesHtml = buildTreeGuidesHtml(ancestorsHasNext, isLast);
+
+        const colsClass = state.dualPane
+          ? 'grid-cols-[minmax(140px,1fr)_92px_68px]'
+          : 'grid-cols-[minmax(190px,1fr)_122px_90px_72px]';
+
+        rowsOut.push(`
+          <div onclick="selectItem(${paneIdx}, '${item.name}')" ondblclick="openItemByName(${paneIdx}, '${item.name}')" oncontextmenu="showContextMenuByName(event, ${paneIdx}, '${item.name}')"
+               class="folio-row mx-1.5 px-2 grid ${colsClass} items-center gap-2 cursor-default ${selected ? 'is-selected' : ''} ${isCut ? 'is-cut' : ''}">
+            <div class="flex items-center gap-1.5 min-w-0 h-full">
+              ${guidesHtml}
+              ${hasChildren
+                ? `<button onclick="toggleExpandFolder('${fullPath}', event)" title="${isExpanded ? '折叠子目录' : '展开子目录'}" class="w-4 h-4 flex items-center justify-center rounded hover:bg-black/10 shrink-0 text-xs" style="color: var(--win-text-2);">${isExpanded ? '▾' : '▸'}</button>`
+                : `<span class="w-4 shrink-0"></span>`}
+              ${fileIconSvg(item, iconSize)}
+              ${formatFileName(item)}
+              ${item.cloudState === 'cloud' ? `<span class="text-xs px-1 rounded" style="color: var(--win-accent); background: var(--win-accent-soft);">☁︎</span>` : ''}
+              ${tagDot(item.tag)}
+              ${gitBadge(item.git)}
+            </div>
+            <div class="text-left tabular-nums truncate" style="font-size: var(--meta-font); color: var(--win-text-3);">${item.modified}</div>
+            ${state.dualPane ? '' : `<div class="text-left truncate" style="font-size: var(--meta-font); color: var(--win-text-2);">${getKindLabel(item)}</div>`}
+            <div class="text-right tabular-nums truncate" style="font-size: var(--meta-font); color: var(--win-text-2);">${item.kind === 'folder' && !item.size ? '' : item.size}</div>
+          </div>
+        `);
+
+        if (isExpanded) {
+          const sortedChildren = [...item.children].sort((a, b) => (a.kind === 'folder' ? 0 : 1) - (b.kind === 'folder' ? 0 : 1));
+          const nextAncestors = [...ancestorsHasNext, !isLast];
+          renderTreeRowsRecursive(paneIdx, pane, sortedChildren, fullPath, nextAncestors, rowsOut);
+        }
+      });
+    }
+
+    function renderListView(paneIdx, pane, items) {
+      const rows = [];
+      if (state.groupByKind) {
+        const folders = items.filter(i => i.kind === 'folder');
+        const files = items.filter(i => i.kind !== 'folder');
+        if (folders.length > 0) {
+          const gKey = `${paneIdx}::folders`;
+          const collapsed = state.collapsedGroups.has(gKey);
+          rows.push(`
+            <div onclick="toggleListGroup('${gKey}')" class="win-group-header">
+              <span>${collapsed ? '▸' : '▾'}</span>
+              <span>文件夹 (${folders.length})</span>
+            </div>
+          `);
+          if (!collapsed) renderTreeRowsRecursive(paneIdx, pane, folders, pane.path, [], rows);
+        }
+        if (files.length > 0) {
+          const gKey = `${paneIdx}::files`;
+          const collapsed = state.collapsedGroups.has(gKey);
+          rows.push(`
+            <div onclick="toggleListGroup('${gKey}')" class="win-group-header mt-1">
+              <span>${collapsed ? '▸' : '▾'}</span>
+              <span>文件 (${files.length})</span>
+            </div>
+          `);
+          if (!collapsed) renderTreeRowsRecursive(paneIdx, pane, files, pane.path, [], rows);
+        }
+      } else {
+        renderTreeRowsRecursive(paneIdx, pane, items, pane.path, [], rows);
+      }
+
+      return `
+        <!-- Windows-style Hierarchy Toolbar Strip -->
+        <div class="h-7 px-3 flex items-center justify-between text-xs shrink-0" style="background: var(--win-canvas); border-bottom: 1px solid var(--win-border); color: var(--win-text-2);">
+          <div class="flex items-center gap-2">
+            <span class="font-medium" style="color: var(--win-text);">层级详情列表</span>
+            <button onclick="event.stopPropagation(); expandAllInPane(${paneIdx})" class="px-1.5 py-0.5 rounded hover:bg-[var(--win-hover)]">全部展开</button>
+            <button onclick="event.stopPropagation(); collapseAllInPane(${paneIdx})" class="px-1.5 py-0.5 rounded hover:bg-[var(--win-hover)]">全部折叠</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="event.stopPropagation(); state.showTreeGuides=!state.showTreeGuides; renderPanes();" class="px-2 py-0.5 rounded-full text-xs transition" style="${state.showTreeGuides ? 'background: var(--win-accent-soft); color: var(--win-accent); font-weight: 500;' : 'background: var(--win-hover); color: var(--win-text-2);'}">层级引导线：${state.showTreeGuides ? '开' : '关'}</button>
+            <button onclick="event.stopPropagation(); state.groupByKind=!state.groupByKind; renderPanes();" class="px-2 py-0.5 rounded-full text-xs transition" style="${state.groupByKind ? 'background: var(--win-accent-soft); color: var(--win-accent); font-weight: 500;' : 'background: var(--win-hover); color: var(--win-text-2);'}">按类型分组：${state.groupByKind ? '开' : '关'}</button>
+          </div>
+        </div>
+        <!-- Windows Details Columns Header -->
+        <div class="px-3.5 py-1.5 grid ${state.dualPane ? 'grid-cols-[minmax(140px,1fr)_92px_68px]' : 'grid-cols-[minmax(190px,1fr)_122px_90px_72px]'} gap-2 text-xs font-medium shrink-0" style="color: var(--win-text-3); border-bottom: 1px solid var(--win-border); background: var(--win-canvas-alt);">
+          <span class="pl-5 win-col-sep">名称 ▲</span>
+          <span class="win-col-sep">修改日期</span>
+          ${state.dualPane ? '' : `<span class="win-col-sep">类型</span>`}
+          <span class="text-right">大小</span>
+        </div>
+        <div class="flex-1 overflow-y-auto folio-scroll py-1 space-y-0.5">
+          ${rows.join('') || `<div class="p-8 text-center text-xs" style="color: var(--win-text-3);">没有匹配的文件</div>`}
+        </div>
+      `;
+    }
+
+    function renderGridView(paneIdx, pane, items) {
+      const sz = state.gridSize;
+      const cards = items.map(item => {
+        const fullPath = getFullPath(pane.path, item.name);
+        const selected = pane.selected === item.name;
+        const isCut = state.cutItems.has(fullPath);
+
+        let thumb = '';
+        if (item.kind === 'image' && item.colorStops) {
+          thumb = `<div class="w-full h-16 rounded-lg shadow-sm" style="background: linear-gradient(135deg, ${item.colorStops.join(', ')}); border: 1px solid var(--win-border-strong);"></div>`;
+        } else {
+          thumb = `<div class="h-16 flex items-center justify-center">${fileIconSvg(item, Math.round(sz * 0.42))}</div>`;
+        }
+
+        return `
+          <div onclick="selectItem(${paneIdx}, '${item.name}')" ondblclick="openItemByName(${paneIdx}, '${item.name}')" oncontextmenu="showContextMenuByName(event, ${paneIdx}, '${item.name}')"
+               class="grid-card p-2 flex flex-col items-center gap-1.5 text-center cursor-default ${selected ? 'is-selected' : ''} ${isCut ? 'is-cut' : ''}">
+            ${thumb}
+            <div class="w-full text-xs leading-snug truncate flex items-center justify-center gap-1">
+              ${tagDot(item.tag)}
+              ${formatFileName(item)}
+            </div>
+            <div class="text-xs tabular-nums" style="color: var(--win-text-3);">${item.size}</div>
+          </div>
+        `;
+      }).join('');
+
+      return `
+        <div class="flex-1 overflow-y-auto folio-scroll p-3">
+          <div class="grid" style="grid-template-columns: repeat(auto-fill, minmax(${sz}px, 1fr)); gap: var(--grid-gap);">
+            ${cards || `<div class="col-span-full p-8 text-center text-xs" style="color: var(--win-text-3);">没有匹配的文件</div>`}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderColumnsView(paneIdx, pane, items) {
+      // Column 1: current dir; Column 2: if selected item is a folder with children or sub-VFS, show it!
+      const selectedItem = items.find(i => i.name === pane.selected) || items[0];
+      let col2Items = [];
+      let col2Title = '';
+      if (selectedItem) {
+        if (selectedItem.children) {
+          col2Items = selectedItem.children;
+          col2Title = selectedItem.name;
+        } else if (selectedItem.archiveTarget && VFS[selectedItem.archiveTarget]) {
+          col2Items = VFS[selectedItem.archiveTarget].items;
+          col2Title = selectedItem.name + ' (ZIP)';
+        }
+      }
+
+      const col1Html = items.map(item => {
+        const selected = pane.selected === item.name;
+        return `
+          <div onclick="selectItem(${paneIdx}, '${item.name}')" ondblclick="openItemByName(${paneIdx}, '${item.name}')" oncontextmenu="showContextMenuByName(event, ${paneIdx}, '${item.name}')"
+               class="folio-row px-2 flex items-center justify-between gap-2 cursor-default ${selected ? 'is-selected' : ''}">
+            <div class="flex items-center gap-2 min-w-0">
+              ${fileIconSvg(item, 16)}
+              ${formatFileName(item)}
+            </div>
+            ${item.kind === 'folder' || item.kind === 'archive' ? `<span style="color: var(--win-text-3);">›</span>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      const col2Html = col2Items.length
+        ? col2Items.map(ch => `
+            <div onclick="selectItem(${paneIdx}, '${ch.name}')" ondblclick="openItemByName(${paneIdx}, '${ch.name}')" oncontextmenu="showContextMenuByName(event, ${paneIdx}, '${ch.name}')"
+                 class="folio-row px-2 flex items-center justify-between gap-2 cursor-default ${pane.selected === ch.name ? 'is-selected' : ''}">
+              <div class="flex items-center gap-2 min-w-0">
+                ${fileIconSvg(ch, 16)}
+                ${formatFileName(ch)}
+              </div>
+              <span class="text-xs tabular-nums shrink-0" style="color: var(--win-text-3);">${ch.size}</span>
+            </div>
+          `).join('')
+        : `<div class="h-full flex flex-col items-center justify-center p-6 text-center gap-2" style="color: var(--win-text-3);">
+             ${selectedItem ? fileIconSvg(selectedItem, 44) : ''}
+             <div class="text-xs font-medium" style="color: var(--win-text);">${selectedItem ? selectedItem.name : ''}</div>
+             <div class="text-xs">${selectedItem ? `${selectedItem.size} · ${selectedItem.modified}` : '选择文件夹以展开下一级分栏'}</div>
+           </div>`;
+
+      return `
+        <div class="flex-1 flex min-h-0 overflow-x-auto folio-scroll">
+          <div class="w-60 shrink-0 overflow-y-auto folio-scroll p-1.5 space-y-0.5" style="border-right: 1px solid var(--win-border);">
+            ${col1Html}
+          </div>
+          <div class="w-64 shrink-0 overflow-y-auto folio-scroll p-1.5 space-y-0.5" style="border-right: 1px solid var(--win-border);">
+            ${col2Title ? `<div class="px-2 py-1 text-xs font-semibold" style="color: var(--win-text-3);">${col2Title}</div>` : ''}
+            ${col2Html}
+          </div>
+          <div class="flex-1 min-w-[160px] flex items-center justify-center p-4 text-xs text-center" style="color: var(--win-text-3);">
+            Miller Columns 分栏模式<br/>双击任意目录进入，或点击右键在新标签页打开
+          </div>
+        </div>
+      `;
+    }
+
+    function selectItem(paneIdx, name) {
+      state.activePane = paneIdx;
+      state.panes[paneIdx].selected = name;
+      renderPanes();
+      renderInspector();
+      renderStatusBar();
+    }
+
+    function onFilterInput(paneIdx, val) {
+      state.panes[paneIdx].filter = val;
+      renderPanes();
+    }
+
+    function renderPanes() {
+      const container = document.getElementById('panes-container');
+      const count = state.dualPane ? 2 : 1;
+      let html = '';
+
+      for (let i = 0; i < count; i++) {
+        const pane = state.panes[i];
+        const dir = getDir(pane.path);
+        const items = getFilteredItems(pane);
+        const isActive = state.activePane === i;
+
+        let bodyHtml = '';
+        if (state.viewMode === 'list') bodyHtml = renderListView(i, pane, items);
+        else if (state.viewMode === 'grid') bodyHtml = renderGridView(i, pane, items);
+        else bodyHtml = renderColumnsView(i, pane, items);
+
+        html += `
+          <section onclick="if(state.activePane!==${i}){state.activePane=${i}; renderPanes(); renderInspector(); renderSidebar(); renderStatusBar();}"
+                   class="flex-1 flex flex-col min-w-0 overflow-hidden ${isActive ? 'pane-active' : 'pane-inactive'}"
+                   style="${i === 1 ? 'border-left: 1px solid var(--win-border-strong);' : ''}">
+            <div class="pane-focus-bar shrink-0"></div>
+            <!-- Pane Path & Quick Filter Bar -->
+            <div class="h-9 px-2.5 flex items-center justify-between gap-2 shrink-0 text-xs" style="background: var(--win-canvas-alt); border-bottom: 1px solid var(--win-border);">
+              ${renderBreadcrumbs(i, pane, dir)}
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button onclick="event.stopPropagation(); copyAbsolutePath('${pane.path}')" title="复制当前目录绝对路径 (⌘⌥C)" class="px-1.5 py-0.5 rounded hover:bg-[var(--win-hover)]" style="color: var(--win-text-2);">复制路径</button>
+                <input value="${pane.filter}" onclick="event.stopPropagation()" oninput="onFilterInput(${i}, this.value)" placeholder="瞬时过滤…" class="w-24 focus:w-32 transition-all px-2 py-0.5 rounded-full text-xs outline-none select-text-allow" style="background: var(--win-pill); border: 1px solid var(--win-border); color: var(--win-text);" />
+              </div>
+            </div>
+            ${bodyHtml}
+          </section>
+        `;
+      }
+
+      container.innerHTML = html;
+      document.getElementById('grid-slider-wrap').classList.toggle('hidden', state.viewMode !== 'grid');
+      document.getElementById('grid-slider-wrap').classList.toggle('flex', state.viewMode === 'grid');
+    }
+
+    function findSelectedItemObject() {
+      const pane = state.panes[state.activePane];
+      const found = findItemInPane(state.activePane, pane.selected);
+      if (found) return found;
+      const dir = getDir(pane.path);
+      return dir.items[0] ? { item: dir.items[0], fullPath: getFullPath(pane.path, dir.items[0].name) } : null;
+    }
+
+    function toggleItemTag(tagKey) {
+      const found = findSelectedItemObject();
+      if (!found) return;
+      found.item.tag = found.item.tag === tagKey ? '' : tagKey;
+      renderAll();
+    }
+
+    function renderInspector() {
+      const el = document.getElementById('right-inspector');
+      el.classList.toggle('hidden', !state.showInspector);
+      const found = findSelectedItemObject();
+      if (!found) {
+        el.innerHTML = `<div class="text-xs p-4 text-center" style="color: var(--win-text-3);">未选中文件</div>`;
+        return;
+      }
+      const { item, fullPath } = found;
+
+      let previewBox = '';
+      if (item.kind === 'image' && item.colorStops) {
+        previewBox = `
+          <div class="w-full h-36 rounded-xl flex items-end p-2.5 shadow-sm" style="background: linear-gradient(135deg, ${item.colorStops.join(', ')}); border: 1px solid var(--win-border-strong);">
+            <span class="px-2 py-0.5 rounded-full text-xs text-white font-medium" style="background: rgba(0,0,0,0.42); backdrop-filter: blur(8px);">${item.dims || 'PNG'}</span>
+          </div>`;
+      } else if (item.preview) {
+        previewBox = `
+          <div class="w-full h-36 rounded-xl p-2.5 overflow-auto folio-scroll font-mono-code text-xs leading-relaxed select-text-allow" style="background: var(--win-canvas); border: 1px solid var(--win-border); color: var(--win-text-2); white-space: pre-wrap;">${item.preview.replace(/</g, '&lt;')}</div>`;
+      } else {
+        previewBox = `
+          <div class="w-full h-32 rounded-xl flex flex-col items-center justify-center gap-2" style="background: var(--win-canvas); border: 1px solid var(--win-border);">
+            ${fileIconSvg(item, 48)}
+            <span class="text-xs" style="color: var(--win-text-3);">${item.duration || (item.pages ? `${item.pages} 页 PDF` : item.kind.toUpperCase())}</span>
+          </div>`;
+      }
+
+      el.innerHTML = `
+        <div class="flex items-center justify-between text-xs">
+          <span class="font-semibold" style="color: var(--win-text-2);">检查器与增强预览</span>
+          <span class="px-1.5 py-0.5 rounded" style="background: var(--win-hover); color: var(--win-text-3);">Space 放大</span>
+        </div>
+
+        ${previewBox}
+
+        <div class="space-y-1">
+          <div class="text-sm font-semibold break-all leading-snug">${item.name}</div>
+          <div class="text-xs tabular-nums" style="color: var(--win-text-2);">${item.size} · 修改于 ${item.modified}</div>
+        </div>
+
+        <!-- Quick Actions -->
+        <div class="grid grid-cols-2 gap-1.5 text-xs">
+          <button onclick="copyAbsolutePath('${fullPath}')" class="glass-capsule py-1.5 px-2 font-medium text-center" style="color: var(--win-accent);">复制绝对路径</button>
+          <button onclick="openInNewTab('${item.kind === 'archive' && item.archiveTarget ? item.archiveTarget : state.panes[state.activePane].path}')" class="glass-capsule py-1.5 px-2 font-medium text-center">新标签打开</button>
+        </div>
+
+        <!-- Path Box -->
+        <div class="p-2.5 rounded-xl space-y-1 text-xs" style="background: var(--win-canvas); border: 1px solid var(--win-border);">
+          <div style="color: var(--win-text-3);">完整路径</div>
+          <div class="font-mono-code break-all select-text-allow leading-relaxed" style="color: var(--win-text-2);">${fullPath}</div>
+        </div>
+
+        <!-- Native Tags Picker -->
+        <div class="p-2.5 rounded-xl space-y-2 text-xs" style="background: var(--win-canvas); border: 1px solid var(--win-border);">
+          <div style="color: var(--win-text-3);">原生彩色标签（点击切换）</div>
+          <div class="flex items-center gap-2">
+            ${Object.entries(TAG_COLORS).map(([k, v]) => `
+              <button onclick="toggleItemTag('${k}')" title="${v.label}" class="w-5 h-5 rounded-full flex items-center justify-center transition ${item.tag === k ? 'scale-110 ring-2 ring-offset-1 ring-[#0a84ff]' : 'opacity-70 hover:opacity-100'}" style="background: ${v.hex};"></button>
+            `).join('')}
+          </div>
+        </div>
+
+        <!-- Metadata & Permissions -->
+        <div class="p-2.5 rounded-xl space-y-1.5 text-xs tabular-nums" style="background: var(--win-canvas); border: 1px solid var(--win-border);">
+          <div class="flex justify-between"><span style="color: var(--win-text-3);">权限</span><span class="font-mono-code">${item.kind === 'folder' ? 'drwxr-xr-x' : '-rw-r--r--'}</span></div>
+          <div class="flex justify-between"><span style="color: var(--win-text-3);">SHA-256</span><span class="font-mono-code">9f86d0...a2c1</span></div>
+          <div class="flex justify-between"><span style="color: var(--win-text-3);">来源引擎</span><span>${getDir(state.panes[state.activePane].path).scheme.toUpperCase()} VFS</span></div>
+        </div>
+      `;
+    }
+
+    function renderTerminal() {
+      const drawer = document.getElementById('terminal-drawer');
+      drawer.classList.toggle('hidden', !state.showTerminal);
+      if (!state.showTerminal) return;
+      const curPath = state.panes[state.activePane].path;
+      document.getElementById('term-prompt').textContent = `❯ ${getShortName(curPath)} $`;
+      const out = document.getElementById('terminal-output');
+      out.innerHTML = state.terminalLogs.map(l => {
+        const col = l.type === 'cmd' ? 'var(--win-text)' : l.type === 'sync' ? '#2ac8b0' : 'var(--win-text-2)';
+        return `<div style="color: ${col}; white-space: pre-wrap;">${l.text}</div>`;
+      }).join('');
+      out.scrollTop = out.scrollHeight;
+    }
+
+    function renderStatusBar() {
+      const pane = state.panes[state.activePane];
+      const items = getFilteredItems(pane);
+      document.getElementById('status-left').innerHTML = `
+        <span>共 ${items.length} 项</span>
+        <span>·</span>
+        <span>已选「${pane.selected || '无'}」</span>
+        <span>·</span>
+        <span style="color: var(--win-text-3);">${state.dualPane ? `当前焦点：${state.activePane === 0 ? '左侧窗格' : '右侧窗格'}` : '单栏模式（按 ⌘\\ 切双栏）'}</span>
+      `;
+      const cutPill = document.getElementById('cut-status-pill');
+      if (state.cutItems.size > 0) {
+        cutPill.classList.remove('hidden');
+        cutPill.classList.add('flex');
+        document.getElementById('cut-status-text').textContent = `已剪切 ${state.cutItems.size} 项`;
+      } else {
+        cutPill.classList.add('hidden');
+        cutPill.classList.remove('flex');
+      }
+    }
+
+    function renderAll() {
+      updateTopButtons();
+      renderTabs();
+      renderSidebar();
+      renderPanes();
+      renderInspector();
+      renderTerminal();
+      renderStatusBar();
+    }
+
+    // Global Keyboard Shortcuts inside Prototype
+    window.addEventListener('keydown', (e) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openCmdK();
+      } else if (e.key === 'Escape') {
+        hideContextMenu();
+        closeCmdK();
+        closeBatchRename();
+        if (state.cutItems.size > 0) cancelCut();
+      } else if (mod && e.key === '\\') {
+        e.preventDefault();
+        toggleDualPane();
+      } else if (e.ctrlKey && e.key === '`') {
+        e.preventDefault();
+        toggleTerminal();
+      } else if (mod && e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        const found = findSelectedItemObject();
+        if (found) copyAbsolutePath(found.fullPath);
+      } else if (mod && e.key.toLowerCase() === 'x' && document.activeElement.tagName !== 'INPUT') {
+        e.preventDefault();
+        const found = findSelectedItemObject();
+        if (found) cutItem(found.fullPath);
+      }
+    });
+
+    window.addEventListener('click', (e) => {
+      if (!e.target.closest('#context-menu')) hideContextMenu();
+      if (!e.target.closest('#transfer-popover') && !e.target.closest('#btn-queue')) {
+        document.getElementById('transfer-popover').classList.add('hidden');
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

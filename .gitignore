@@ -1,0 +1,49 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+
+# Swift Package Manager & Xcode
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+Package.resolved
+
+# Release & Packaging Artifacts
+*.dmg
+*.pkg
+*.app/
+dist/
+
+# Promo Video (Remotion dependencies & rendered media outputs)
+promo-video/node_modules/
+promo-video/out/
+promo-video/public/*.wav
+promo-video/public/*.mp3
+promo-video/.cache/
+
+# Environment & Secrets
+.env
+.env.*
+*.pem
+*.p12
+*.mobileprovision
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*~

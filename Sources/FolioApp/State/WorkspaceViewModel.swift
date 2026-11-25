@@ -1,0 +1,1475 @@
+import Foundation
+import AppKit
+import SwiftUI
+import Observation
+import FolioCore
+import FolioDesignSystem
+import FolioTransfer
+import FolioBrowserViews
+import FolioTerminalAndSystem
+
+// MARK: - Tab & Closed-Tab Models
+
+@MainActor
+@Observable
+public final class BrowserTab: Identifiable {
+    public let id = UUID()
+    public let leftPane: PaneViewModel
+    public let rightPane: PaneViewModel
+    public var isDualPane: Bool
+    public var activeSide: PaneSide = .left
+
+    public var activePane: PaneViewModel {
+        (isDualPane && activeSide == .right) ? rightPane : leftPane
+    }
+
+    public var inactivePane: PaneViewModel {
+        activeSide == .left ? rightPane : leftPane
+    }
+
+    public var title: String {
+        activePane.tabTitle
+    }
+
+    public init(
+        leftURI: FileURI,
+        rightURI: FileURI? = nil,
+        isDualPane: Bool = false,
+        router: VFSRouter = .shared
+    ) {
+        self.leftPane = PaneViewModel(initialURI: leftURI, side: .left, router: router)
+        self.rightPane = PaneViewModel(initialURI: rightURI ?? leftURI, side: .right, router: router)
+        self.isDualPane = isDualPane
+    }
+}
+
+public struct ClosedTabSnapshot: Sendable {
+    public let leftURI: FileURI
+    public let rightURI: FileURI
+    public let isDualPane: Bool
+}
+
+// MARK: - Pane Delegate Bridge
+
+@MainActor
+public final class PaneActionBridge: BrowserActionDelegate {
+    private weak var workspace: WorkspaceViewModel?
+    private weak var pane: PaneViewModel?
+
+    public init(workspace: WorkspaceViewModel, pane: PaneViewModel) {
+        self.workspace = workspace
+        self.pane = pane
+    }
+
+    public var availableTerminals: [ExternalToolDescriptor] {
+        ExternalToolsManager.shared.installedTerminals.map {
+            ExternalToolDescriptor(id: $0.id, name: $0.name, appURL: $0.appURL, symbolName: "terminal")
+        }
+    }
+
+    public var availableEditors: [ExternalToolDescriptor] {
+        ExternalToolsManager.shared.installedEditors.map {
+            ExternalToolDescriptor(id: $0.id, name: $0.name, appURL: $0.appURL, symbolName: "chevron.left.forwardslash.chevron.right")
+        }
+    }
+
+    public var canPaste: Bool {
+        CutboardState.shared.resolvePastePayload() != nil
+    }
+
+    public var isReadOnlyDirectory: Bool {
+        pane?.isReadOnly ?? false
+    }
+
+    public func browserDidFocusPane() {
+        guard let workspace, let pane else { return }
+        workspace.focusPane(pane)
+    }
+
+    public func browserDidSelect(items: [FileItem]) {
+        guard let workspace, let pane else { return }
+        pane.cacheSelectedItems(items)
+        workspace.focusPane(pane)
+        QuickLookController.shared.updateSelectionIfVisible(items: items, router: workspace.router)
+    }
+
+    public func browserOpen(item: FileItem) {
+        guard let workspace, let pane else { return }
+        workspace.focusPane(pane)
+        workspace.openItem(item, in: pane)
+    }
+
+    public func browserOpen(items: [FileItem], withApplication appURL: URL) {
+        let urls = items.compactMap(\.uri.localFileURL)
+        guard !urls.isEmpty else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: config)
+    }
+
+    public func browserOpenInNewTab(uri: FileURI) {
+        workspace?.openInNewTab(uri: uri)
+    }
+
+    public func browserOpenInOtherPane(uri: FileURI) {
+        workspace?.openInOtherPane(uri: uri)
+    }
+
+    public func browserBrowseArchive(item: FileItem) {
+        guard let workspace, let pane else { return }
+        workspace.focusPane(pane)
+        workspace.browseArchive(item, in: pane)
+    }
+
+    public func browserCopyAbsolutePath(items: [FileItem], shellEscaped: Bool) {
+        workspace?.copyAbsolutePaths(items.map(\.uri), shellEscaped: shellEscaped)
+    }
+
+    public func browserOpenInTerminal(directoryURI: FileURI, tool: ExternalToolDescriptor?) {
+        workspace?.openInTerminal(directoryURI: directoryURI, tool: tool)
+    }
+
+    public func browserOpenInEditor(items: [FileItem], tool: ExternalToolDescriptor?) {
+        workspace?.openInEditor(items: items, tool: tool)
+    }
+
+    public func browserCreateNewFolder(in parentURI: FileURI) {
+        guard let workspace, let pane else { return }
+        workspace.createNewFolder(in: parentURI, targetPane: pane)
+    }
+
+    public func browserCreateNewFile(in parentURI: FileURI, template: NewFileTemplateKind) {
+        guard let workspace, let pane else { return }
+        workspace.createNewFile(in: parentURI, template: template, targetPane: pane)
+    }
+
+    public func browserCut(items: [FileItem]) {
+        workspace?.cutItems(items)
+    }
+
+    public func browserCopy(items: [FileItem]) {
+        workspace?.copyItems(items)
+    }
+
+    public func browserPaste(into destinationURI: FileURI) {
+        workspace?.paste(into: destinationURI)
+    }
+
+    public func browserDuplicate(items: [FileItem]) {
+        workspace?.duplicateItems(items)
+    }
+
+    public func browserTrash(items: [FileItem]) {
+        workspace?.trashItems(items)
+    }
+
+    public func browserDeletePermanently(items: [FileItem]) {
+        workspace?.deletePermanently(items)
+    }
+
+    public func browserRename(item: FileItem, to newName: String) {
+        workspace?.renameItem(item, to: newName)
+    }
+
+    public func browserRequestBatchRename(items: [FileItem]) {
+        workspace?.openBatchRename(for: items)
+    }
+
+    public func browserQuickLook(items: [FileItem]) {
+        guard let workspace else { return }
+        QuickLookController.shared.togglePreview(for: items, router: workspace.router)
+    }
+
+    public func browserShowInspector(for item: FileItem) {
+        guard let workspace, let pane else { return }
+        workspace.focusPane(pane)
+        pane.selectedURIs = [item.uri]
+        workspace.showInspector = true
+    }
+
+    public func browserCompressToZIP(items: [FileItem], destinationDirectory: FileURI) {
+        workspace?.compressToZIP(items: items, destinationDirectory: destinationDirectory)
+    }
+
+    public func browserExtractArchive(item: FileItem, to destinationDirectory: FileURI) {
+        workspace?.extractArchive(item: item, to: destinationDirectory)
+    }
+
+    public func browserToggleTag(_ tag: TagColor, on items: [FileItem]) {
+        workspace?.toggleTag(tag, on: items)
+    }
+
+    public func browserChangeSort(field: SortField, ascending: Bool) {
+        workspace?.changeSort(field: field, ascending: ascending)
+    }
+
+    public func browserToggleTreeGuides() {
+        workspace?.showTreeGuides.toggle()
+    }
+
+    public func browserToggleGroupByKind() {
+        workspace?.groupByKind.toggle()
+    }
+
+    public func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) {
+        workspace?.handleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+    }
+}
+
+// MARK: - WorkspaceViewModel
+
+@MainActor
+@Observable
+public final class WorkspaceViewModel {
+    public static let shared = WorkspaceViewModel()
+
+    private enum PrefKey {
+        static let appearance = "folio.pref.appearance"
+        static let density = "folio.pref.density"
+        static let viewMode = "folio.pref.viewMode"
+        static let showTreeGuides = "folio.pref.showTreeGuides"
+        static let groupByKind = "folio.pref.groupByKind"
+        static let foldersFirst = "folio.pref.foldersFirst"
+        static let showHiddenFiles = "folio.pref.showHiddenFiles"
+        static let dimFileExtension = "folio.pref.dimFileExtension"
+        static let doubleClickOpensArchive = "folio.pref.doubleClickOpensArchive"
+        static let showMenuBarExtra = "folio.pref.showMenuBarExtra"
+        static let gridIconSize = "folio.pref.gridIconSize"
+        static let favorites = "folio.pref.favorites"
+    }
+
+    // Core Services
+    public let router: VFSRouter
+    public let transferEngine: TransferQueueEngine
+    public let conflictResolver: ConflictResolver
+    public let cutboard: CutboardState
+    public let undoManager: UndoTransactionManager
+    public let terminalSession: PTYTerminalSession
+    public let externalTools: ExternalToolsManager
+    public let systemIntegration: SystemIntegrationManager
+    public let shortcutManager: ShortcutManager
+    public let globalHotkey: GlobalHotkeyManager
+
+    // Multi-Tab State
+    public var tabs: [BrowserTab] = []
+    public var activeTabID: UUID
+    public private(set) var closedTabs: [ClosedTabSnapshot] = []
+
+    // Layout & Panels
+    public var viewMode: BrowserViewMode {
+        didSet { UserDefaults.standard.set(viewMode.rawValue, forKey: PrefKey.viewMode) }
+    }
+    public var showSidebar: Bool = true
+    public var showInspector: Bool = true
+    public var showTerminal: Bool = false {
+        didSet {
+            if showTerminal {
+                if !terminalSession.isRunning {
+                    let dir = activePane.currentURI.localFileURL ?? FileManager.default.homeDirectoryForCurrentUser
+                    terminalSession.start(in: dir)
+                } else {
+                    terminalSession.syncDirectory(to: activePane.currentURI)
+                }
+            }
+        }
+    }
+    public var gridIconSize: CGFloat {
+        didSet { UserDefaults.standard.set(Double(gridIconSize), forKey: PrefKey.gridIconSize) }
+    }
+
+    // Display Preferences
+    public var appearance: AppearancePreference {
+        didSet {
+            UserDefaults.standard.set(appearance.rawValue, forKey: PrefKey.appearance)
+            NSApp?.appearance = appearance.nsAppearance
+        }
+    }
+    public var density: DensityMode {
+        didSet { UserDefaults.standard.set(density.rawValue, forKey: PrefKey.density) }
+    }
+    public var showTreeGuides: Bool {
+        didSet { UserDefaults.standard.set(showTreeGuides, forKey: PrefKey.showTreeGuides) }
+    }
+    public var groupByKind: Bool {
+        didSet { UserDefaults.standard.set(groupByKind, forKey: PrefKey.groupByKind) }
+    }
+    public var foldersFirst: Bool {
+        didSet {
+            UserDefaults.standard.set(foldersFirst, forKey: PrefKey.foldersFirst)
+            syncOptionsToAllPanes()
+        }
+    }
+    public var showHiddenFiles: Bool {
+        didSet {
+            UserDefaults.standard.set(showHiddenFiles, forKey: PrefKey.showHiddenFiles)
+            syncOptionsToAllPanes()
+        }
+    }
+    public var dimFileExtension: Bool {
+        didSet { UserDefaults.standard.set(dimFileExtension, forKey: PrefKey.dimFileExtension) }
+    }
+    public var doubleClickOpensArchive: Bool {
+        didSet { UserDefaults.standard.set(doubleClickOpensArchive, forKey: PrefKey.doubleClickOpensArchive) }
+    }
+    public var showMenuBarExtra: Bool {
+        didSet { UserDefaults.standard.set(showMenuBarExtra, forKey: PrefKey.showMenuBarExtra) }
+    }
+    public var sortBy: SortField = .name {
+        didSet { syncOptionsToAllPanes() }
+    }
+    public var sortAscending: Bool = true {
+        didSet { syncOptionsToAllPanes() }
+    }
+
+    // Sidebar Data
+    public var sidebarTreeRoots: [SidebarTreeNode] = []
+    public var favorites: [FavoriteItem] = []
+    public var volumes: [MountedVolume] = []
+    public var iCloudURI: FileURI?
+    public var remoteBookmarks: [RemoteBookmark] = []
+
+    // Modals, Popovers & Toast
+    public var showCommandPalette: Bool = false
+    public var showTransferPopover: Bool = false
+    public var batchRenameTargetItems: [FileItem]? = nil
+    public var showRemoteSheet: Bool = false
+    public var editingRemoteBookmark: RemoteBookmark? = nil
+    public var toastMessage: String? = nil
+
+    @ObservationIgnored
+    private var paneBridges: [UUID: PaneActionBridge] = [:]
+
+    @ObservationIgnored
+    private var volumeWatchTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var toastDismissTask: Task<Void, Never>?
+
+    /// Registered by SwiftUI `@Environment(\.openWindow)` so closing the last browser window
+    /// still allows MenuBarExtra, Global Hotkey, Dock reopen, and NSFileViewer reveal to recreate it.
+    @ObservationIgnored
+    public var openMainWindowHandler: (@MainActor () -> Void)?
+
+    // MARK: - Init
+
+    public init(router: VFSRouter = .shared) {
+        self.router = router
+        self.transferEngine = .shared
+        self.conflictResolver = .shared
+        self.cutboard = .shared
+        self.undoManager = .shared
+        self.externalTools = .shared
+        self.systemIntegration = .shared
+        self.shortcutManager = .shared
+        self.globalHotkey = .shared
+
+        let defaults = UserDefaults.standard
+        self.appearance = AppearancePreference(rawValue: defaults.string(forKey: PrefKey.appearance) ?? "") ?? .system
+        self.density = DensityMode(rawValue: defaults.string(forKey: PrefKey.density) ?? "") ?? .standard
+        self.viewMode = BrowserViewMode(rawValue: defaults.string(forKey: PrefKey.viewMode) ?? "") ?? .list
+        self.showTreeGuides = defaults.object(forKey: PrefKey.showTreeGuides) as? Bool ?? true
+        self.groupByKind = defaults.object(forKey: PrefKey.groupByKind) as? Bool ?? true
+        self.foldersFirst = defaults.object(forKey: PrefKey.foldersFirst) as? Bool ?? true
+        self.showHiddenFiles = defaults.object(forKey: PrefKey.showHiddenFiles) as? Bool ?? false
+        self.dimFileExtension = defaults.object(forKey: PrefKey.dimFileExtension) as? Bool ?? true
+        self.doubleClickOpensArchive = defaults.object(forKey: PrefKey.doubleClickOpensArchive) as? Bool ?? true
+        self.showMenuBarExtra = defaults.object(forKey: PrefKey.showMenuBarExtra) as? Bool ?? true
+        let savedGrid = defaults.double(forKey: PrefKey.gridIconSize)
+        self.gridIconSize = savedGrid >= 48 ? CGFloat(savedGrid) : 104
+
+        let startURI = Self.resolveInitialDirectoryURI()
+        let downloadsURI = FileURI.file(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path)
+
+        let firstTab = BrowserTab(leftURI: startURI, rightURI: downloadsURI, isDualPane: false, router: router)
+        self.tabs = [firstTab]
+        self.activeTabID = firstTab.id
+        self.terminalSession = PTYTerminalSession(
+            initialDirectory: startURI.localFileURL ?? FileManager.default.homeDirectoryForCurrentUser
+        )
+
+        configureTabPanes(firstTab)
+        loadSidebarData(initialURI: startURI)
+        wireGlobalCallbacks()
+
+        // Kick off initial directory load
+        firstTab.leftPane.navigate(to: startURI, recordHistory: false)
+    }
+
+    // MARK: - Active Tab / Pane Accessors
+
+    public var activeTab: BrowserTab {
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+    }
+
+    public var activePane: PaneViewModel {
+        activeTab.activePane
+    }
+
+    public var displayOptions: BrowserDisplayOptions {
+        BrowserDisplayOptions(
+            density: density,
+            showTreeGuides: showTreeGuides,
+            groupByKind: groupByKind,
+            foldersFirst: foldersFirst,
+            sortBy: sortBy,
+            ascending: sortAscending,
+            includeHidden: showHiddenFiles,
+            dimFileExtension: dimFileExtension,
+            enterOpensItem: shortcutManager.enterOpensItem,
+            showGitStatus: true,
+            showColorTags: true,
+            showHierarchyToolbar: false
+        )
+    }
+
+    public var currentVolumeFreeSpaceText: String? {
+        let curPath = activePane.currentURI.isLocal ? activePane.currentURI.path : "/"
+        let sorted = volumes.sorted { $0.uri.path.count > $1.uri.path.count }
+        if let matched = sorted.first(where: { curPath.hasPrefix($0.uri.path) }),
+           let free = matched.formattedAvailableSpace {
+            return "\(matched.name) 剩余 \(free)"
+        }
+        return volumes.first?.formattedAvailableSpace.map { "可用 \($0)" }
+    }
+
+    public func bridge(for pane: PaneViewModel) -> PaneActionBridge {
+        if let existing = paneBridges[pane.id] {
+            return existing
+        }
+        let bridge = PaneActionBridge(workspace: self, pane: pane)
+        paneBridges[pane.id] = bridge
+        return bridge
+    }
+
+    // MARK: - Tab & Dual-Pane Management
+
+    public func openNewTab(uri: FileURI? = nil) {
+        let target = uri ?? activePane.currentURI
+        let rightDefault = FileURI.file(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path)
+        let tab = BrowserTab(leftURI: target, rightURI: rightDefault, isDualPane: false, router: router)
+        configureTabPanes(tab)
+        tabs.append(tab)
+        activeTabID = tab.id
+        tab.leftPane.navigate(to: target, recordHistory: false)
+        syncTerminalToActivePane()
+    }
+
+    public func openInNewTab(uri: FileURI) {
+        openNewTab(uri: uri)
+        showToast("已在新标签页打开「\(uri.lastPathComponent)」")
+    }
+
+    public func switchToTab(id: UUID) {
+        guard tabs.contains(where: { $0.id == id }) else { return }
+        activeTabID = id
+        syncTerminalToActivePane()
+    }
+
+    public func switchToTab(index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        switchToTab(id: tabs[index].id)
+    }
+
+    public func selectPreviousTab() {
+        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        let prev = (idx - 1 + tabs.count) % tabs.count
+        switchToTab(index: prev)
+    }
+
+    public func selectNextTab() {
+        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        let next = (idx + 1) % tabs.count
+        switchToTab(index: next)
+    }
+
+    public func closeTab(id: UUID) {
+        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let removed = tabs.remove(at: idx)
+        closedTabs.append(ClosedTabSnapshot(
+            leftURI: removed.leftPane.currentURI,
+            rightURI: removed.rightPane.currentURI,
+            isDualPane: removed.isDualPane
+        ))
+        if closedTabs.count > 25 {
+            closedTabs.removeFirst()
+        }
+        paneBridges.removeValue(forKey: removed.leftPane.id)
+        paneBridges.removeValue(forKey: removed.rightPane.id)
+
+        if activeTabID == id {
+            let nextIdx = max(0, idx - 1)
+            activeTabID = tabs[nextIdx].id
+            syncTerminalToActivePane()
+        }
+    }
+
+    public func closeActiveTab() {
+        closeTab(id: activeTabID)
+    }
+
+    public func reopenClosedTab() {
+        guard let snap = closedTabs.popLast() else {
+            showToast("没有可恢复的已关闭标签页")
+            return
+        }
+        let tab = BrowserTab(leftURI: snap.leftURI, rightURI: snap.rightURI, isDualPane: snap.isDualPane, router: router)
+        configureTabPanes(tab)
+        tabs.append(tab)
+        activeTabID = tab.id
+        tab.leftPane.navigate(to: snap.leftURI, recordHistory: false)
+        if snap.isDualPane {
+            tab.rightPane.navigate(to: snap.rightURI, recordHistory: false)
+        }
+        syncTerminalToActivePane()
+        showToast("已恢复标签页「\(tab.title)」")
+    }
+
+    public func toggleDualPane() {
+        let tab = activeTab
+        tab.isDualPane.toggle()
+        if tab.isDualPane {
+            if tab.rightPane.rawItems.isEmpty {
+                tab.rightPane.navigate(to: tab.rightPane.currentURI, recordHistory: false)
+            }
+        } else {
+            tab.activeSide = .left
+        }
+        syncTerminalToActivePane()
+    }
+
+    public func toggleActivePaneSide() {
+        guard activeTab.isDualPane else { return }
+        activeTab.activeSide = activeTab.activeSide == .left ? .right : .left
+        syncTerminalToActivePane()
+    }
+
+    public func focusPane(_ pane: PaneViewModel) {
+        guard let tab = tabs.first(where: { $0.leftPane.id == pane.id || $0.rightPane.id == pane.id }) else { return }
+        activeTabID = tab.id
+        let newSide: PaneSide = (tab.rightPane.id == pane.id && tab.isDualPane) ? .right : .left
+        if tab.activeSide != newSide {
+            tab.activeSide = newSide
+            syncTerminalToActivePane()
+        }
+    }
+
+    public func openInOtherPane(uri: FileURI) {
+        let tab = activeTab
+        if !tab.isDualPane {
+            tab.isDualPane = true
+        }
+        let targetSide: PaneSide = tab.activeSide == .left ? .right : .left
+        let targetPane = targetSide == .left ? tab.leftPane : tab.rightPane
+        tab.activeSide = targetSide
+        targetPane.navigate(to: uri, recordHistory: true)
+        syncTerminalToActivePane()
+        showToast("已在双栏另一侧打开「\(uri.lastPathComponent)」")
+    }
+
+    // MARK: - Window Summon & External NSFileViewer Reveal Support
+
+    /// Brings an existing main browser window to front, or recreates the SwiftUI `main-browser`
+    /// WindowGroup scene when the user previously closed all windows while MenuBarExtra stayed alive.
+    public func summonOrOpenMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        let isMainBrowserWindow: (NSWindow) -> Bool = { window in
+            guard window.canBecomeMain else { return false }
+            let ident = window.identifier?.rawValue ?? ""
+            if ident.localizedCaseInsensitiveContains("settings") || window.className.localizedCaseInsensitiveContains("settings") {
+                return false
+            }
+            return ident.contains("main-browser") || window.isVisible || window.isMiniaturized
+        }
+        let existingMain = NSApp.windows.first(where: { window in
+            window.canBecomeMain && (window.identifier?.rawValue.contains("main-browser") == true)
+        }) ?? NSApp.windows.first(where: isMainBrowserWindow)
+
+        if let win = existingMain {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        if let openMainWindowHandler {
+            openMainWindowHandler()
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                if let win = NSApp.windows.first(where: isMainBrowserWindow) {
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
+    }
+
+    public func revealExternalURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        summonOrOpenMainWindow()
+
+        for (idx, url) in urls.enumerated() {
+            var isDir: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            let targetPane: PaneViewModel
+            if idx == 0 {
+                targetPane = activePane
+            } else {
+                openNewTab(uri: isDir.boolValue ? FileURI.fileURL(url) : FileURI.fileURL(url.deletingLastPathComponent()))
+                targetPane = activePane
+            }
+
+            if exists && isDir.boolValue {
+                targetPane.navigate(to: FileURI.fileURL(url), recordHistory: true)
+            } else {
+                let parent = FileURI.fileURL(url.deletingLastPathComponent())
+                let fileURI = FileURI.fileURL(url)
+                targetPane.navigate(to: parent, recordHistory: true, highlightURI: fileURI)
+            }
+        }
+    }
+
+    // MARK: - Core File Operations
+
+    public func openItem(_ item: FileItem, in pane: PaneViewModel? = nil) {
+        let targetPane = pane ?? activePane
+        if item.isDirectory {
+            targetPane.navigate(to: item.uri, recordHistory: true)
+            return
+        }
+        if item.isArchive && doubleClickOpensArchive {
+            browseArchive(item, in: targetPane)
+            return
+        }
+        if let localURL = item.uri.localFileURL {
+            NSWorkspace.shared.open(localURL)
+        } else {
+            Task {
+                do {
+                    let tempURL = try await router.materializeToLocalTemp(uri: item.uri)
+                    await MainActor.run {
+                        _ = NSWorkspace.shared.open(tempURL)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.showToast("无法打开文件：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
+    public func browseArchive(_ item: FileItem, in pane: PaneViewModel? = nil) {
+        let targetPane = pane ?? activePane
+        if let localPath = item.uri.localFileURL?.path {
+            let archiveURI = FileURI.archive(filePath: localPath, innerPath: "")
+            targetPane.navigate(to: archiveURI, recordHistory: true)
+            showToast("已以虚拟目录直读压缩包「\(item.name)」")
+        } else if item.uri.isArchive {
+            targetPane.navigate(to: item.uri, recordHistory: true)
+        }
+    }
+
+    public func copyAbsolutePaths(_ uris: [FileURI], shellEscaped: Bool) {
+        let targets = uris.isEmpty ? [activePane.currentURI] : uris
+        cutboard.copyPaths(targets, shellEscaped: shellEscaped)
+        if targets.count == 1 {
+            let text = shellEscaped ? targets[0].shellEscapedPath : targets[0].displayPath
+            showToast("已复制\(shellEscaped ? " Shell " : "绝对")路径：\(text)")
+        } else {
+            showToast("已复制 \(targets.count) 项\(shellEscaped ? " Shell " : "绝对")路径")
+        }
+    }
+
+    public func cutItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        cutboard.cut(items.map(\.uri))
+        showToast("已剪切 \(items.count) 项 · 切至目标目录按 ⌘V 移动，Esc 取消")
+    }
+
+    public func copyItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        cutboard.copy(items.map(\.uri))
+        showToast("已复制 \(items.count) 项到剪贴板")
+    }
+
+    public func paste(into destinationURI: FileURI? = nil) {
+        let targetDir = destinationURI ?? activePane.currentURI
+        guard router.capabilities(for: targetDir).contains(.write) else {
+            showToast("当前目录为只读文件系统，无法粘贴")
+            return
+        }
+        guard let jobID = transferEngine.pasteFromCutboard(to: targetDir) else {
+            showToast("剪贴板中没有可粘贴的文件")
+            return
+        }
+        let isMove = cutboard.isCutting
+        showToast(isMove ? "正在移动剪切项…" : "已加入传输队列")
+        refreshAfterJob(jobID)
+    }
+
+    public func cancelCut() {
+        guard cutboard.isCutting else { return }
+        cutboard.cancelCut()
+        showToast("已取消剪切")
+    }
+
+    public func duplicateItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let jobIDs = transferEngine.enqueueDuplicate(sources: items.map(\.uri))
+        showToast("正在创建 \(items.count) 项副本…")
+        for id in jobIDs {
+            refreshAfterJob(id)
+        }
+    }
+
+    public func createNewFolder(in parentURI: FileURI? = nil, targetPane: PaneViewModel? = nil) {
+        let pane = targetPane ?? activePane
+        let dir = parentURI ?? pane.currentURI
+        guard router.capabilities(for: dir).contains(.createDirectory) else {
+            showToast("当前目录不支持新建文件夹")
+            return
+        }
+        let router = self.router
+        Task {
+            let baseURI = dir.appendingPathComponent("新建文件夹", isDirectory: true)
+            let finalURI = await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: true, router: router)
+            do {
+                try await self.undoManager.performCreateDirectory(at: finalURI)
+                await MainActor.run {
+                    self.reloadVisiblePanes(matching: dir)
+                    pane.selectedURIs = [finalURI]
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        pane.sendCommand(.beginInlineRename(finalURI))
+                    }
+                    self.showToast("已新建文件夹「\(finalURI.lastPathComponent)」")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("新建文件夹失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func createNewFile(in parentURI: FileURI? = nil, template: NewFileTemplateKind, targetPane: PaneViewModel? = nil) {
+        let pane = targetPane ?? activePane
+        let dir = parentURI ?? pane.currentURI
+        guard router.capabilities(for: dir).contains(.write) else {
+            showToast("当前目录为只读，无法新建文件")
+            return
+        }
+        let router = self.router
+        Task {
+            let baseURI = dir.appendingPathComponent(template.defaultFilename, isDirectory: false)
+            let finalURI = await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: false, router: router)
+            do {
+                try await self.undoManager.performCreateFile(at: finalURI, contents: template.defaultContents)
+                if template == .shellScript, let local = finalURI.localFileURL {
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: local.path)
+                }
+                await MainActor.run {
+                    self.reloadVisiblePanes(matching: dir)
+                    pane.selectedURIs = [finalURI]
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        pane.sendCommand(.beginInlineRename(finalURI))
+                    }
+                    self.showToast("已新建「\(finalURI.lastPathComponent)」")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("新建文件失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private nonisolated static func resolveUniqueURI(baseURI: FileURI, isDirectory: Bool, router: VFSRouter) async -> FileURI {
+        if !(await router.exists(at: baseURI)) {
+            return baseURI
+        }
+        return await ConflictResolver.uniqueKeepBothURI(for: baseURI, isDirectory: isDirectory) { candidate in
+            await router.exists(at: candidate)
+        }
+    }
+
+    public func renameItem(_ item: FileItem, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != item.name else { return }
+        let destURI = item.uri.deletingLastPathComponent.appendingPathComponent(trimmed, isDirectory: item.isDirectory)
+        Task {
+            do {
+                try await self.undoManager.performRename(from: item.uri, to: destURI)
+                await MainActor.run {
+                    self.reloadAllVisiblePanes()
+                    self.activePane.selectedURIs = [destURI]
+                    self.showToast("已重命名为「\(trimmed)」")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("重命名失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func trashItems(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        Task {
+            do {
+                _ = try await self.undoManager.performTrash(uris: items.map(\.uri))
+                await MainActor.run {
+                    self.reloadAllVisiblePanes()
+                    self.showToast("已移至废纸篓（\(items.count) 项，按 ⌘Z 可撤销）")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("移至废纸篓失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func deletePermanently(_ items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = items.count == 1
+            ? "确定要立即永久删除「\(items[0].name)」吗？"
+            : "确定要立即永久删除这 \(items.count) 个项目吗？"
+        alert.informativeText = "此操作不可撤销，文件不会进入废纸篓。"
+        alert.addButton(withTitle: "永久删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task {
+            do {
+                for item in items {
+                    try await self.router.deletePermanently(itemAt: item.uri)
+                }
+                await MainActor.run {
+                    self.reloadAllVisiblePanes()
+                    self.showToast("已永久删除 \(items.count) 项")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("永久删除失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func performUndo() {
+        guard undoManager.canUndo else {
+            showToast("没有可撤销的文件操作")
+            return
+        }
+        Task {
+            do {
+                if let tx = try await self.undoManager.undo() {
+                    await MainActor.run {
+                        self.reloadAllVisiblePanes()
+                        self.showToast("已撤销：\(tx.title)")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("撤销失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func performRedo() {
+        guard undoManager.canRedo else {
+            showToast("没有可重做的文件操作")
+            return
+        }
+        Task {
+            do {
+                if let tx = try await self.undoManager.redo() {
+                    await MainActor.run {
+                        self.reloadAllVisiblePanes()
+                        self.showToast("已重做：\(tx.title)")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("重做失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    public func openBatchRename(for items: [FileItem]? = nil) {
+        let targets = items ?? activePane.selectedItems
+        let effective = targets.isEmpty ? activePane.displayedItems : targets
+        guard !effective.isEmpty else {
+            showToast("请先选择要批量重命名的项目")
+            return
+        }
+        batchRenameTargetItems = effective
+    }
+
+    public func compressToZIP(items: [FileItem], destinationDirectory: FileURI) {
+        guard !items.isEmpty else { return }
+        let baseName = items.count == 1 ? items[0].baseName : "归档"
+        let zipURI = destinationDirectory.appendingPathComponent("\(baseName).zip")
+        let jobID = transferEngine.enqueueCompress(sources: items.map(\.uri), to: zipURI)
+        showToast("正在压缩为 \(zipURI.lastPathComponent)…")
+        refreshAfterJob(jobID)
+    }
+
+    public func extractArchive(item: FileItem, to destinationDirectory: FileURI) {
+        let targetDir = destinationDirectory.appendingPathComponent(item.baseName, isDirectory: true)
+        let jobID = transferEngine.enqueueExtract(archiveURI: item.uri, to: targetDir)
+        showToast("正在解压「\(item.name)」…")
+        refreshAfterJob(jobID)
+    }
+
+    public func toggleTag(_ tag: TagColor, on items: [FileItem]) {
+        guard !items.isEmpty else { return }
+        var updatedCount = 0
+        for item in items where item.uri.isLocal {
+            if (try? FinderTagManager.toggleTag(tag, for: item.uri)) != nil {
+                updatedCount += 1
+            }
+        }
+        if updatedCount > 0 {
+            reloadAllVisiblePanes()
+            showToast("已更新「\(tag.localizedName)」标签")
+        }
+    }
+
+    public func changeSort(field: SortField, ascending: Bool) {
+        sortBy = field
+        sortAscending = ascending
+    }
+
+    public func handleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) {
+        guard !sourceURIs.isEmpty else { return }
+        let jobID: UUID
+        if isCopy {
+            jobID = transferEngine.enqueueCopy(sources: sourceURIs, to: destinationURI)
+            showToast("正在复制 \(sourceURIs.count) 项到「\(destinationURI.lastPathComponent)」…")
+        } else {
+            jobID = transferEngine.enqueueMove(sources: sourceURIs, to: destinationURI, consumeCutboard: false)
+            showToast("正在移动 \(sourceURIs.count) 项到「\(destinationURI.lastPathComponent)」…")
+        }
+        refreshAfterJob(jobID)
+    }
+
+    // MARK: - Developer Tools & Terminal
+
+    public func openInTerminal(directoryURI: FileURI, tool: ExternalToolDescriptor?) {
+        let dir = directoryURI.isLocal ? directoryURI : activePane.currentURI
+        if let tool, let app = externalTools.installedTerminals.first(where: { $0.id == tool.id }) {
+            _ = externalTools.openInTerminal(uri: dir, app: app)
+            showToast("已在 \(app.name) 中打开")
+            return
+        }
+        if tool == nil {
+            // Default action: open embedded synced terminal drawer (or fallback to external)
+            if !showTerminal {
+                showTerminal = true
+            }
+            terminalSession.syncDirectory(to: dir)
+            return
+        }
+        if externalTools.openInTerminal(uri: dir) {
+            showToast("已在默认终端中打开")
+        }
+    }
+
+    public func openInEditor(items: [FileItem], tool: ExternalToolDescriptor?) {
+        let chosenApp = tool.flatMap { desc in externalTools.installedEditors.first(where: { $0.id == desc.id }) }
+            ?? externalTools.defaultEditor
+        guard let app = chosenApp else {
+            showToast("未检测到已安装的代码编辑器")
+            return
+        }
+        let targets = items.isEmpty ? [activePane.currentURI] : items.map(\.uri)
+        for uri in targets {
+            _ = externalTools.openInEditor(uri: uri, app: app)
+        }
+        showToast("已在 \(app.name) 中打开")
+    }
+
+    public func syncTerminalToActivePane() {
+        guard showTerminal else { return }
+        terminalSession.syncDirectory(to: activePane.currentURI)
+    }
+
+    // MARK: - Volumes, Favorites & Remote Bookmarks
+
+    public func ejectVolume(_ volume: MountedVolume) {
+        Task {
+            do {
+                try await VolumeManager.eject(volumeURI: volume.uri)
+                await MainActor.run {
+                    self.volumes = VolumeManager.mountedVolumes()
+                    self.showToast("已安全推出「\(volume.name)」")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func saveRemoteBookmark(_ bookmark: RemoteBookmark, secret: String?) {
+        do {
+            try RemoteBookmarkStore.shared.upsert(bookmark, secret: secret)
+            remoteBookmarks = RemoteBookmarkStore.shared.allBookmarks()
+            activePane.navigate(to: bookmark.rootURI, recordHistory: true)
+            showToast("已保存并连接「\(bookmark.name)」")
+        } catch {
+            showToast("保存远程连接失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func deleteRemoteBookmark(_ bookmark: RemoteBookmark) {
+        do {
+            try RemoteBookmarkStore.shared.remove(id: bookmark.id)
+            remoteBookmarks = RemoteBookmarkStore.shared.allBookmarks()
+            showToast("已删除远程连接「\(bookmark.name)」")
+        } catch {
+            showToast("删除失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func addCurrentDirectoryToFavorites() {
+        let uri = activePane.currentURI
+        guard !favorites.contains(where: { $0.uri == uri }) else {
+            showToast("当前目录已在收藏夹中")
+            return
+        }
+        favorites.append(FavoriteItem(title: activePane.tabTitle, uri: uri))
+        persistFavorites()
+        showToast("已添加到收藏夹：「\(activePane.tabTitle)」")
+    }
+
+    public func removeFavorite(_ fav: FavoriteItem) {
+        favorites.removeAll { $0.id == fav.id }
+        persistFavorites()
+    }
+
+    // MARK: - Command Palette Catalog (Cmd+K)
+
+    public func buildPaletteCommands() -> [PaletteCommand] {
+        var list: [PaletteCommand] = [
+            PaletteCommand(
+                id: "cmd.dualPane",
+                title: activeTab.isDualPane ? "切换回单栏布局" : "一键开启左右双栏布局",
+                category: "布局",
+                symbolName: "rectangle.split.2x1",
+                shortcutHint: "⌘\\"
+            ) { [weak self] in self?.toggleDualPane() },
+
+            PaletteCommand(
+                id: "cmd.copyPath",
+                title: "复制当前选中项的完整绝对路径",
+                subtitle: activePane.primarySelectedItem?.uri.displayPath ?? activePane.currentURI.displayPath,
+                category: "路径",
+                symbolName: "doc.on.doc",
+                shortcutHint: "⌘⌥C"
+            ) { [weak self] in
+                guard let self else { return }
+                let items = self.activePane.selectedItems
+                self.copyAbsolutePaths(items.map(\.uri), shellEscaped: false)
+            },
+
+            PaletteCommand(
+                id: "cmd.terminal",
+                title: showTerminal ? "收起底部内嵌同步终端" : "展开底部内嵌同步终端",
+                category: "开发",
+                symbolName: "terminal",
+                shortcutHint: "⌃`"
+            ) { [weak self] in self?.showTerminal.toggle() },
+
+            PaletteCommand(
+                id: "cmd.batchRename",
+                title: "打开可视化批量重命名面板",
+                category: "文件",
+                symbolName: "pencil.and.list.clipboard",
+                shortcutHint: "⌘⇧R"
+            ) { [weak self] in self?.openBatchRename() },
+
+            PaletteCommand(
+                id: "cmd.newTab",
+                title: "新建标签页",
+                category: "标签",
+                symbolName: "plus.square.on.square",
+                shortcutHint: "⌘T"
+            ) { [weak self] in self?.openNewTab() },
+
+            PaletteCommand(
+                id: "cmd.newFolder",
+                title: "在当前目录新建文件夹",
+                category: "文件",
+                symbolName: "folder.badge.plus",
+                shortcutHint: "⌘⇧N"
+            ) { [weak self] in self?.createNewFolder() },
+
+            PaletteCommand(
+                id: "cmd.viewList",
+                title: "切换到 Windows 层级详情列表视图",
+                category: "视图",
+                symbolName: "list.bullet.indent",
+                shortcutHint: "⌘⌥1"
+            ) { [weak self] in self?.viewMode = .list },
+
+            PaletteCommand(
+                id: "cmd.viewGrid",
+                title: "切换到图标网格视图",
+                category: "视图",
+                symbolName: "square.grid.2x2",
+                shortcutHint: "⌘⌥2"
+            ) { [weak self] in self?.viewMode = .grid },
+
+            PaletteCommand(
+                id: "cmd.viewColumns",
+                title: "切换到分栏视图 (Miller Columns)",
+                category: "视图",
+                symbolName: "rectangle.split.3x1",
+                shortcutHint: "⌘⌥3"
+            ) { [weak self] in self?.viewMode = .columns },
+
+            PaletteCommand(
+                id: "cmd.toggleGuides",
+                title: showTreeGuides ? "隐藏树状层级引导线" : "显示树状层级引导线",
+                category: "视图",
+                symbolName: "list.bullet.indent"
+            ) { [weak self] in self?.showTreeGuides.toggle() },
+
+            PaletteCommand(
+                id: "cmd.toggleGroup",
+                title: groupByKind ? "关闭按类型分组 (文件夹/文件)" : "开启按类型分组 (文件夹/文件)",
+                category: "视图",
+                symbolName: "rectangle.3.group"
+            ) { [weak self] in self?.groupByKind.toggle() },
+
+            PaletteCommand(
+                id: "cmd.hidden",
+                title: showHiddenFiles ? "隐藏点文件与隐藏项" : "显示隐藏文件 (点文件)",
+                category: "视图",
+                symbolName: "eye",
+                shortcutHint: "⌘⇧."
+            ) { [weak self] in self?.showHiddenFiles.toggle() },
+
+            PaletteCommand(
+                id: "cmd.density",
+                title: density == .standard ? "切换为紧凑密度" : "切换为标准密度",
+                category: "外观",
+                symbolName: "arrow.up.and.down.text.horizontal"
+            ) { [weak self] in
+                guard let self else { return }
+                self.density = self.density == .standard ? .compact : .standard
+            },
+
+            PaletteCommand(
+                id: "cmd.theme",
+                title: "切换浅色 / 深色 / 跟随系统主题",
+                subtitle: "当前：\(appearance.localizedTitle)",
+                category: "外观",
+                symbolName: "circle.lefthalf.filled"
+            ) { [weak self] in
+                guard let self else { return }
+                let all = AppearancePreference.allCases
+                if let idx = all.firstIndex(of: self.appearance) {
+                    self.appearance = all[(idx + 1) % all.count]
+                }
+            },
+
+            PaletteCommand(
+                id: "cmd.addRemote",
+                title: "添加远程连接 (SFTP / WebDAV / S3 / SMB)…",
+                category: "远程",
+                symbolName: "network.badge.shield.half.filled"
+            ) { [weak self] in
+                self?.editingRemoteBookmark = nil
+                self?.showRemoteSheet = true
+            },
+
+            PaletteCommand(
+                id: "cmd.addFav",
+                title: "将当前目录添加到侧边栏收藏夹",
+                subtitle: activePane.currentURI.displayPath,
+                category: "收藏",
+                symbolName: "star"
+            ) { [weak self] in self?.addCurrentDirectoryToFavorites() }
+        ]
+
+        // Quick-jump to Favorites
+        for fav in favorites {
+            list.append(PaletteCommand(
+                id: "fav.\(fav.id)",
+                title: "前往收藏：\(fav.title)",
+                subtitle: fav.uri.displayPath,
+                category: "快速跳转",
+                symbolName: fav.symbolName
+            ) { [weak self] in
+                self?.activePane.navigate(to: fav.uri, recordHistory: true)
+            })
+        }
+
+        // Quick-jump to Remote Bookmarks
+        for bm in remoteBookmarks {
+            list.append(PaletteCommand(
+                id: "remote.\(bm.id.uuidString)",
+                title: "连接远程：\(bm.name)",
+                subtitle: "\(bm.protocolType.rawValue)://\(bm.host)\(bm.basePath)",
+                category: "远程 VFS",
+                symbolName: FolioIcons.symbolName(for: bm.protocolType.fileScheme)
+            ) { [weak self] in
+                self?.activePane.navigate(to: bm.rootURI, recordHistory: true)
+            })
+        }
+
+        // External Editors & Terminals
+        for term in externalTools.installedTerminals {
+            list.append(PaletteCommand(
+                id: "ext.term.\(term.id)",
+                title: "在 \(term.name) 中打开当前目录",
+                category: "外部工具",
+                symbolName: "terminal"
+            ) { [weak self] in
+                guard let self else { return }
+                _ = self.externalTools.openInTerminal(uri: self.activePane.currentURI, app: term)
+            })
+        }
+        for editor in externalTools.installedEditors {
+            list.append(PaletteCommand(
+                id: "ext.ed.\(editor.id)",
+                title: "在 \(editor.name) 中打开选中项或当前目录",
+                category: "外部工具",
+                symbolName: "chevron.left.forwardslash.chevron.right"
+            ) { [weak self] in
+                guard let self else { return }
+                let target = self.activePane.primarySelectedItem?.uri ?? self.activePane.currentURI
+                _ = self.externalTools.openInEditor(uri: target, app: editor)
+            })
+        }
+
+        return list
+    }
+
+    // MARK: - Toast & Helpers
+
+    public func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        toastMessage = message
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                if self?.toastMessage == message {
+                    self?.toastMessage = nil
+                }
+            }
+        }
+    }
+
+    public func reloadAllVisiblePanes() {
+        activeTab.leftPane.reload(preserveSelection: true)
+        if activeTab.isDualPane {
+            activeTab.rightPane.reload(preserveSelection: true)
+        }
+    }
+
+    public func reloadVisiblePanes(matching directoryURI: FileURI) {
+        if activeTab.leftPane.currentURI == directoryURI {
+            activeTab.leftPane.reload(preserveSelection: true)
+        }
+        if activeTab.isDualPane && activeTab.rightPane.currentURI == directoryURI {
+            activeTab.rightPane.reload(preserveSelection: true)
+        }
+    }
+
+    private func refreshAfterJob(_ jobID: UUID) {
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.transferEngine.waitForJob(jobID)
+            await MainActor.run {
+                self.reloadAllVisiblePanes()
+            }
+        }
+    }
+
+    private func configureTabPanes(_ tab: BrowserTab) {
+        let opts = currentListOptions
+        tab.leftPane.listOptions = opts
+        tab.rightPane.listOptions = opts
+        tab.leftPane.onDirectoryNavigated = { [weak self] uri in
+            guard let self, self.activePane.id == tab.leftPane.id else { return }
+            if self.showTerminal {
+                self.terminalSession.syncDirectory(to: uri)
+            }
+        }
+        tab.rightPane.onDirectoryNavigated = { [weak self] uri in
+            guard let self, self.activePane.id == tab.rightPane.id else { return }
+            if self.showTerminal {
+                self.terminalSession.syncDirectory(to: uri)
+            }
+        }
+    }
+
+    private var currentListOptions: ListOptions {
+        ListOptions(
+            includeHidden: showHiddenFiles,
+            foldersFirst: foldersFirst,
+            sortBy: sortBy,
+            ascending: sortAscending
+        )
+    }
+
+    private func syncOptionsToAllPanes() {
+        let opts = currentListOptions
+        for tab in tabs {
+            tab.leftPane.updateDisplayOptions(opts)
+            tab.rightPane.updateDisplayOptions(opts)
+        }
+    }
+
+    private func loadSidebarData(initialURI: FileURI) {
+        volumes = VolumeManager.mountedVolumes()
+        iCloudURI = ICloudManager.iCloudDriveURI()
+        remoteBookmarks = RemoteBookmarkStore.shared.allBookmarks()
+
+        // Load or seed Favorites
+        if let data = UserDefaults.standard.data(forKey: PrefKey.favorites),
+           let decoded = try? JSONDecoder().decode([FavoriteItem].self, from: data),
+           !decoded.isEmpty {
+            favorites = decoded
+        } else {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            var defaults: [FavoriteItem] = []
+            if initialURI.path != home.path {
+                defaults.append(FavoriteItem(title: initialURI.lastPathComponent, uri: initialURI, symbolName: "folder.fill"))
+            }
+            defaults.append(FavoriteItem(title: "个人目录", uri: FileURI.fileURL(home), symbolName: "house.fill"))
+            defaults.append(FavoriteItem(title: "桌面", uri: FileURI.fileURL(home.appendingPathComponent("Desktop")), symbolName: "menubar.dock.rectangle"))
+            defaults.append(FavoriteItem(title: "下载", uri: FileURI.fileURL(home.appendingPathComponent("Downloads")), symbolName: "arrow.down.circle.fill"))
+            defaults.append(FavoriteItem(title: "文稿", uri: FileURI.fileURL(home.appendingPathComponent("Documents")), symbolName: "doc.text.fill"))
+            defaults.append(FavoriteItem(title: "应用程序", uri: FileURI.file("/Applications"), symbolName: "square.grid.2x2.fill"))
+            favorites = defaults
+        }
+
+        rebuildSidebarTreeRoots(initialURI: initialURI)
+
+        volumeWatchTask = Task { [weak self] in
+            for await updated in VolumeManager.observeVolumeChanges() {
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if self.volumes != updated {
+                        self.volumes = updated
+                        self.syncExternalVolumeTreeNodes()
+                    }
+                }
+            }
+        }
+    }
+
+    private func rebuildSidebarTreeRoots(initialURI: FileURI) {
+        let homeURL = FileManager.default.homeDirectoryForCurrentUser
+        let homeURI = FileURI.fileURL(homeURL)
+        var roots: [SidebarTreeNode] = []
+
+        // If started in a specific project folder outside home (e.g. external SSD), show it at top & expanded
+        if !initialURI.path.hasPrefix(homeURI.path) && initialURI.path != "/" {
+            let projectNode = SidebarTreeNode(uri: initialURI, name: initialURI.lastPathComponent, symbolName: "folder.fill")
+            projectNode.isExpanded = true
+            projectNode.loadChildren(includeHidden: showHiddenFiles)
+            roots.append(projectNode)
+        }
+
+        let homeNode = SidebarTreeNode(uri: homeURI, name: homeURL.lastPathComponent, symbolName: "house.fill")
+        homeNode.isExpanded = roots.isEmpty
+        if homeNode.isExpanded {
+            homeNode.loadChildren(includeHidden: showHiddenFiles)
+        }
+        roots.append(homeNode)
+
+        for vol in volumes where vol.isExternal || vol.isRemovable {
+            let volNode = SidebarTreeNode(
+                uri: vol.uri,
+                name: vol.name,
+                symbolName: "externaldrive.fill",
+                isVolumeRoot: true
+            )
+            roots.append(volNode)
+        }
+
+        sidebarTreeRoots = roots
+    }
+
+    private func syncExternalVolumeTreeNodes() {
+        let externalURIs = Set(volumes.filter { $0.isExternal || $0.isRemovable }.map(\.uri))
+        sidebarTreeRoots.removeAll { $0.isVolumeRoot && !externalURIs.contains($0.uri) }
+        for vol in volumes where vol.isExternal || vol.isRemovable {
+            if !sidebarTreeRoots.contains(where: { $0.uri == vol.uri }) {
+                sidebarTreeRoots.append(SidebarTreeNode(
+                    uri: vol.uri,
+                    name: vol.name,
+                    symbolName: "externaldrive.fill",
+                    isVolumeRoot: true
+                ))
+            }
+        }
+    }
+
+    private func persistFavorites() {
+        if let data = try? JSONEncoder().encode(favorites) {
+            UserDefaults.standard.set(data, forKey: PrefKey.favorites)
+        }
+    }
+
+    private func wireGlobalCallbacks() {
+        terminalSession.onDirectoryChangedFromTerminal = { [weak self] newURI in
+            guard let self else { return }
+            if self.activePane.currentURI != newURI {
+                self.activePane.navigate(to: newURI, recordHistory: true)
+            }
+        }
+
+        globalHotkey.onTrigger = { [weak self] in
+            self?.summonOrOpenMainWindow()
+        }
+        globalHotkey.start()
+
+        QuickLookController.shared.onMaterializationStateChanged = { [weak self] loading, name in
+            if loading, let name {
+                self?.showToast("正在提取预览「\(name)」…")
+            }
+        }
+    }
+
+    private static func resolveInitialDirectoryURI() -> FileURI {
+        // Honor optional directory path argument passed on launch (skipping diagnostic flags and their values)
+        let args = Array(ProcessInfo.processInfo.arguments.dropFirst())
+        let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree"]
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if flagsWithValue.contains(arg) {
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            var isDir: ObjCBool = false
+            let expanded = (arg as NSString).expandingTildeInPath
+            if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+                return FileURI.file(expanded)
+            }
+            idx += 1
+        }
+        let cwd = FileManager.default.currentDirectoryPath
+        if cwd != "/" && FileManager.default.fileExists(atPath: cwd) {
+            return FileURI.file(cwd)
+        }
+        return FileURI.homeDirectory
+    }
+}
