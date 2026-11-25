@@ -487,7 +487,14 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             isSyncingSelection = false
 
             if directoryChanged {
-                scrollToTop()
+                if let firstSelected = selectedURIs.first,
+                   let node = nodeByURI[firstSelected],
+                   let row = outlineView?.row(forItem: node),
+                   row >= 0 {
+                    outlineView?.scrollRowToVisible(row)
+                } else {
+                    scrollToTop()
+                }
             } else if let savedOrigin {
                 restoreScrollOrigin(savedOrigin)
             }
@@ -673,6 +680,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             }
         }
         expandIfNeeded(rootNodes)
+        syncAllGroupHeaderChevrons()
     }
 
     // MARK: - Async Lazy Directory Loading
@@ -784,7 +792,16 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             outlineView?.selectAll(nil)
         case .reloadChildren:
             reloadExpandedSubtrees()
+        case .scrollToItem(let uri):
+            scrollToItem(uri)
         }
+    }
+
+    func scrollToItem(_ uri: FileURI) {
+        guard let outlineView, let node = nodeByURI[uri] else { return }
+        let row = outlineView.row(forItem: node)
+        guard row >= 0 else { return }
+        outlineView.scrollRowToVisible(row)
     }
 
     func expandAllFolders() {
@@ -923,8 +940,36 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         outlineView.selectRowIndexes(indexSet, byExtendingSelection: false)
     }
 
+    private func groupHeaderCellView(atRow row: Int) -> WindowsGroupHeaderCellView? {
+        guard let outlineView, row >= 0, row < outlineView.numberOfRows else { return nil }
+        if let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? WindowsGroupHeaderCellView {
+            return cell
+        }
+        if let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) {
+            return rowView.subviews.first(where: { $0 is WindowsGroupHeaderCellView }) as? WindowsGroupHeaderCellView
+        }
+        return nil
+    }
+
+    private func syncAllGroupHeaderChevrons() {
+        guard let outlineView else { return }
+        for root in rootNodes {
+            guard case .group(_, let title) = root.payload else { continue }
+            let row = outlineView.row(forItem: root)
+            guard row >= 0, let groupCell = groupHeaderCellView(atRow: row) else { continue }
+            let expanded = outlineView.isItemExpanded(root)
+            groupCell.configure(title: title, isExpanded: expanded) { [weak self, weak root] in
+                guard let self, let root else { return }
+                self.toggleExpansionAnimated(for: root)
+            }
+        }
+    }
+
     private func refreshVisibleRows(limitedTo targetRows: IndexSet? = nil) {
         guard let outlineView else { return }
+        if targetRows == nil {
+            syncAllGroupHeaderChevrons()
+        }
         let visible = outlineView.rows(in: outlineView.visibleRect)
         guard visible.length > 0 else { return }
         let start = visible.location
@@ -936,6 +981,15 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             let isActiveSelected = isRowSelected && isPaneActive
             if let rowView = outlineView.rowView(atRow: row, makeIfNecessary: false) as? TreeGuideRowView {
                 configure(rowView: rowView, for: node, row: row)
+            }
+            if case .group(_, let title) = node.payload {
+                if let groupCell = groupHeaderCellView(atRow: row) {
+                    groupCell.configure(title: title, isExpanded: outlineView.isItemExpanded(node)) { [weak self, weak node] in
+                        guard let self, let node else { return }
+                        self.toggleExpansionAnimated(for: node)
+                    }
+                }
+                continue
             }
             if let item = node.fileItem {
                 if let nameCell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HierarchicalNameCellView {
@@ -1163,6 +1217,10 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         guard let node = notification.userInfo?["NSObject"] as? TreeNode else { return }
         if let gk = node.groupKind {
             collapsedGroups.remove(gk)
+            if let row = outlineView?.row(forItem: node),
+               let groupCell = groupHeaderCellView(atRow: row) {
+                groupCell.setExpanded(true)
+            }
         } else if let item = node.fileItem {
             expandedURIs.insert(item.uri)
             loadChildrenIfNeeded(for: node)
@@ -1171,6 +1229,17 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
     func outlineViewItemDidExpand(_ notification: Notification) {
         refreshVisibleRows()
+    }
+
+    func outlineViewItemWillCollapse(_ notification: Notification) {
+        guard let node = notification.userInfo?["NSObject"] as? TreeNode else { return }
+        if let gk = node.groupKind {
+            collapsedGroups.insert(gk)
+            if let row = outlineView?.row(forItem: node),
+               let groupCell = groupHeaderCellView(atRow: row) {
+                groupCell.setExpanded(false)
+            }
+        }
     }
 
     func outlineViewItemDidCollapse(_ notification: Notification) {
@@ -2360,10 +2429,22 @@ private final class WindowsGroupHeaderCellView: NSTableCellView {
         refreshVisuals()
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovering = false
+        onClick = nil
+    }
+
     func configure(title: String, isExpanded: Bool, onClick: @escaping () -> Void) {
         isExpandedState = isExpanded
         titleLabel.stringValue = title
         self.onClick = onClick
+        refreshVisuals()
+    }
+
+    func setExpanded(_ expanded: Bool) {
+        guard isExpandedState != expanded else { return }
+        isExpandedState = expanded
         refreshVisuals()
     }
 

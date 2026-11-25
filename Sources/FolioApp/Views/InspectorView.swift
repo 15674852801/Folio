@@ -29,9 +29,16 @@ private enum InspectorDateFormatters {
 
 // MARK: - Inspector View
 
+private struct InspectorLoadKey: Equatable {
+    let selectedURI: FileURI?
+    let directoryURI: FileURI
+}
+
 public struct InspectorView: View {
     public let item: FileItem?
     public let currentDirectoryURI: FileURI
+    public let currentDirectoryFolderCount: Int
+    public let currentDirectoryFileCount: Int
     public let selectedCount: Int
     public let router: VFSRouter
 
@@ -48,12 +55,18 @@ public struct InspectorView: View {
     @State private var isComputingHash = false
     @State private var computedFolderSize: Int64?
     @State private var isComputingFolderSize = false
+    @State private var currentDirectoryItem: FileItem?
+    @State private var computedDirectorySize: Int64?
+    @State private var isComputingDirectorySize = false
+    @State private var directorySizeTask: Task<Void, Never>?
     @State private var isPlayingAudio = false
     @State private var audioPlayer: AVPlayer?
 
     public init(
         item: FileItem?,
         currentDirectoryURI: FileURI,
+        currentDirectoryFolderCount: Int = 0,
+        currentDirectoryFileCount: Int = 0,
         selectedCount: Int,
         router: VFSRouter = .shared,
         onCopyAbsolutePath: @escaping (FileURI) -> Void,
@@ -65,6 +78,8 @@ public struct InspectorView: View {
     ) {
         self.item = item
         self.currentDirectoryURI = currentDirectoryURI
+        self.currentDirectoryFolderCount = currentDirectoryFolderCount
+        self.currentDirectoryFileCount = currentDirectoryFileCount
         self.selectedCount = selectedCount
         self.router = router
         self.onCopyAbsolutePath = onCopyAbsolutePath
@@ -76,6 +91,8 @@ public struct InspectorView: View {
     }
 
     public var body: some View {
+        let activeDirectoryItem = currentDirectoryItem?.uri == currentDirectoryURI ? currentDirectoryItem : nil
+
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 11) {
                 headerBar
@@ -85,13 +102,25 @@ public struct InspectorView: View {
                         .transition(.opacity)
                     titleAndMetaSection(for: item)
                     quickActionsRow(for: item)
-                    absolutePathCard(for: item)
+                    absolutePathCard(for: item.uri)
                     if item.uri.isLocal {
                         tagPickerCard(for: item)
                     }
                     metadataAndHashCard(for: item)
                 } else {
-                    emptyStateCard
+                    currentDirectoryHeaderCard(dirItem: activeDirectoryItem)
+                    quickActionsRow(copyURI: currentDirectoryURI, openInNewTabURI: currentDirectoryURI)
+                    absolutePathCard(for: currentDirectoryURI, title: "当前目录绝对路径")
+                    if let dirItem = activeDirectoryItem,
+                       dirItem.uri.isLocal,
+                       dirItem.uri.path != "/",
+                       dirItem.isWritable {
+                        tagPickerCard(for: dirItem) {
+                            refreshCurrentDirectoryLocalMetadata(for: dirItem.uri)
+                        }
+                    }
+                    currentDirectoryMetadataCard(dirItem: activeDirectoryItem)
+                    selectionPreviewHintCard
                 }
             }
             .padding(.horizontal, 10)
@@ -106,18 +135,31 @@ public struct InspectorView: View {
                 .fill(FolioColors.borderSubtle)
                 .frame(width: 0.5)
         }
-        .animation(FolioMotion.smoothFade, value: item?.uri)
-        .task(id: item?.uri) {
+        .animation(FolioMotion.smoothFade, value: item?.uri ?? currentDirectoryURI)
+        .task(id: InspectorLoadKey(selectedURI: item?.uri, directoryURI: currentDirectoryURI)) {
             stopAudioPlayback()
+            directorySizeTask?.cancel()
+            directorySizeTask = nil
             sha256Hash = nil
             isComputingHash = false
             computedFolderSize = nil
             isComputingFolderSize = false
-            await loadPreview(for: item)
-            await loadFolderSizeIfNeeded(for: item)
+            computedDirectorySize = nil
+            isComputingDirectorySize = false
+
+            if let item {
+                currentDirectoryItem = nil
+                await loadPreview(for: item)
+                await loadFolderSizeIfNeeded(for: item)
+            } else {
+                previewContent = .idle
+                await loadCurrentDirectoryMetadata(for: currentDirectoryURI)
+            }
         }
         .onDisappear {
             stopAudioPlayback()
+            directorySizeTask?.cancel()
+            directorySizeTask = nil
         }
     }
 
@@ -142,6 +184,16 @@ public struct InspectorView: View {
                 }
                 .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 6, verticalPadding: 3))
                 .help("调用 macOS 原生 Quick Look 预览")
+            } else {
+                Text("当前目录")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(FolioColors.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(FolioColors.accentSoft)
+                    )
             }
         }
     }
@@ -399,9 +451,21 @@ public struct InspectorView: View {
     // MARK: - Quick Actions
 
     private func quickActionsRow(for item: FileItem) -> some View {
+        let targetURI: FileURI
+        if item.isDirectory {
+            targetURI = item.uri
+        } else if item.isArchive, let local = item.uri.localFileURL {
+            targetURI = FileURI.archive(filePath: local.path, innerPath: "")
+        } else {
+            targetURI = currentDirectoryURI
+        }
+        return quickActionsRow(copyURI: item.uri, openInNewTabURI: targetURI)
+    }
+
+    private func quickActionsRow(copyURI: FileURI, openInNewTabURI: FileURI) -> some View {
         HStack(spacing: 6) {
             Button {
-                onCopyAbsolutePath(item.uri)
+                onCopyAbsolutePath(copyURI)
             } label: {
                 Label("复制绝对路径", systemImage: "doc.on.doc")
                     .font(.system(size: 11.5, weight: .medium))
@@ -410,15 +474,7 @@ public struct InspectorView: View {
             .buttonStyle(GlassCapsuleStyle(isActive: true, horizontalPadding: 8, verticalPadding: 6))
 
             Button {
-                let targetURI: FileURI
-                if item.isDirectory {
-                    targetURI = item.uri
-                } else if item.isArchive, let local = item.uri.localFileURL {
-                    targetURI = FileURI.archive(filePath: local.path, innerPath: "")
-                } else {
-                    targetURI = currentDirectoryURI
-                }
-                onOpenInNewTab(targetURI)
+                onOpenInNewTab(openInNewTabURI)
             } label: {
                 Label("新标签打开", systemImage: "plus.square.on.square")
                     .font(.system(size: 11.5, weight: .medium))
@@ -430,16 +486,16 @@ public struct InspectorView: View {
 
     // MARK: - Absolute Path Box
 
-    private func absolutePathCard(for item: FileItem) -> some View {
+    private func absolutePathCard(for uri: FileURI, title: String = "完整绝对路径") -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("完整绝对路径")
+                Text(title)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(FolioColors.textTertiary)
                 Spacer()
                 Button {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(item.uri.shellEscapedPath, forType: .string)
+                    NSPasteboard.general.setString(uri.shellEscapedPath, forType: .string)
                     onToast("已复制 Shell 转义路径")
                 } label: {
                     Text("Shell 转义")
@@ -448,7 +504,7 @@ public struct InspectorView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text(item.uri.displayPath)
+            Text(uri.displayPath)
                 .font(FolioTypography.monoPath(11))
                 .foregroundStyle(FolioColors.textSecondary)
                 .textSelection(.enabled)
@@ -468,7 +524,7 @@ public struct InspectorView: View {
 
     // MARK: - Native Tag Picker
 
-    private func tagPickerCard(for item: FileItem) -> some View {
+    private func tagPickerCard(for item: FileItem, afterToggle: (() -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("原生彩色标签（点击切换）")
                 .font(.system(size: 11, weight: .medium))
@@ -476,6 +532,7 @@ public struct InspectorView: View {
 
             FolioTagPickerStrip(selectedTags: item.tags) { tag in
                 onToggleTag(item, tag)
+                afterToggle?()
             }
         }
         .padding(10)
@@ -593,25 +650,210 @@ public struct InspectorView: View {
         }
     }
 
-    private var emptyStateCard: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "sidebar.right")
-                .font(.system(size: 28))
-                .foregroundStyle(FolioColors.textTertiary)
-            Text("选择任意文件或文件夹")
-                .font(.system(size: 12.5, weight: .medium))
+    // MARK: - Current Directory Fallback (No Item Selected)
+
+    private func currentDirectoryHeaderCard(dirItem: FileItem?) -> some View {
+        let totalCount = currentDirectoryFolderCount + currentDirectoryFileCount
+        let typeLabel: String = {
+            if let desc = dirItem?.typeDescription, !desc.isEmpty {
+                return desc
+            }
+            if currentDirectoryURI.isArchive {
+                return "压缩包目录"
+            }
+            if currentDirectoryURI.isRemote {
+                return currentDirectoryURI.scheme.rawValue.uppercased()
+            }
+            return "文件夹"
+        }()
+
+        return HStack(spacing: 11) {
+            currentDirectoryIconView
+                .frame(width: 44, height: 44)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(currentDirectoryDisplayName(dirItem: dirItem))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(FolioColors.textPrimary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+
+                HStack(spacing: 5) {
+                    Text(totalCount == 0 ? "空目录" : "共 \(totalCount) 项")
+                    Text("·")
+                    Text(typeLabel)
+                }
+                .font(FolioTypography.metadata())
                 .foregroundStyle(FolioColors.textSecondary)
-            Text("可实时预览图片、代码高亮、Markdown、PDF、权限与 SHA-256")
-                .font(.system(size: 11))
-                .foregroundStyle(FolioColors.textTertiary)
-                .multilineTextAlignment(.center)
+                .lineLimit(1)
+
+                if let mod = dirItem?.modifiedAt {
+                    Text("修改于 \(InspectorDateFormatters.full.string(from: mod))")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(FolioColors.textTertiary)
+                }
+            }
+            Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 12)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(FolioColors.cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(FolioColors.borderSubtle, lineWidth: 0.5)
+                )
+        )
+    }
+
+    @ViewBuilder
+    private var currentDirectoryIconView: some View {
+        if currentDirectoryURI.isLocal, let localURL = currentDirectoryURI.localFileURL {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: localURL.path))
+                .resizable()
+                .scaledToFit()
+        } else if currentDirectoryURI.isArchive {
+            Image(systemName: "doc.zipper")
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(FolioColors.archiveBadge)
+        } else if currentDirectoryURI.isRemote {
+            Image(systemName: FolioIcons.symbolName(for: currentDirectoryURI.scheme))
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(FolioColors.remoteBadge)
+        } else {
+            Image(systemName: "folder.fill")
+                .font(.system(size: 30, weight: .regular))
+                .foregroundStyle(FolioColors.accent)
+        }
+    }
+
+    private func currentDirectoryDisplayName(dirItem: FileItem?) -> String {
+        if currentDirectoryURI.isLocal {
+            if currentDirectoryURI.path == "/" {
+                let rootName = FileManager.default.displayName(atPath: "/")
+                return rootName.isEmpty ? "Macintosh HD" : rootName
+            }
+            return dirItem?.name ?? currentDirectoryURI.lastPathComponent
+        }
+        if currentDirectoryURI.isArchive {
+            if let inner = currentDirectoryURI.archiveInnerPath, !inner.isEmpty {
+                return (inner as NSString).lastPathComponent
+            }
+            if let host = currentDirectoryURI.archiveHostPath {
+                return (host as NSString).lastPathComponent
+            }
+            return "压缩包"
+        }
+        if currentDirectoryURI.isRemote {
+            if currentDirectoryURI.path == "/" {
+                if let host = currentDirectoryURI.host,
+                   let bookmark = RemoteBookmarkStore.shared.bookmark(forHost: host) {
+                    return bookmark.name
+                }
+                return currentDirectoryURI.host ?? currentDirectoryURI.scheme.rawValue.uppercased()
+            }
+            return currentDirectoryURI.lastPathComponent
+        }
+        return currentDirectoryURI.lastPathComponent
+    }
+
+    private func currentDirectoryMetadataCard(dirItem: FileItem?) -> some View {
+        let totalCount = currentDirectoryFolderCount + currentDirectoryFileCount
+        let countDetail: String = {
+            if totalCount == 0 {
+                return "空目录"
+            }
+            if currentDirectoryFolderCount > 0 && currentDirectoryFileCount > 0 {
+                return "\(currentDirectoryFolderCount) 文件夹、\(currentDirectoryFileCount) 文件"
+            }
+            if currentDirectoryFolderCount > 0 {
+                return "\(currentDirectoryFolderCount) 个文件夹"
+            }
+            return "\(currentDirectoryFileCount) 个文件"
+        }()
+
+        return VStack(alignment: .leading, spacing: 7) {
+            metaRow(label: "包含项目", value: countDetail, isMono: false)
+            if let dirItem {
+                metaRow(label: "权限", value: dirItem.formattedPermissions, isMono: true)
+                if let owner = dirItem.ownerName, !owner.isEmpty {
+                    metaRow(label: "所有者", value: "\(owner)\(dirItem.groupName.map { ":\($0)" } ?? "")", isMono: true)
+                }
+                if let created = dirItem.createdAt {
+                    metaRow(label: "创建时间", value: InspectorDateFormatters.full.string(from: created), isMono: false)
+                }
+                if let target = dirItem.symlinkTarget {
+                    metaRow(label: "链接目标", value: target, isMono: true)
+                }
+                if dirItem.iCloudStatus != .notApplicable {
+                    metaRow(label: "iCloud", value: dirItem.iCloudStatus.localizedLabel, isMono: false)
+                }
+            }
+            metaRow(label: "来源引擎", value: "\(currentDirectoryURI.scheme.rawValue.uppercased()) VFS", isMono: true)
+
+            if currentDirectoryURI.isLocal {
+                Divider()
+                    .background(FolioColors.borderSubtle)
+                HStack {
+                    Text("目录大小")
+                        .font(.system(size: 11))
+                        .foregroundStyle(FolioColors.textTertiary)
+                    Spacer()
+                    if isComputingDirectorySize {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if let size = computedDirectorySize {
+                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                            .font(FolioTypography.metadata())
+                            .foregroundStyle(FolioColors.textPrimary)
+                            .textSelection(.enabled)
+                    } else {
+                        Button {
+                            computeCurrentDirectorySize()
+                        } label: {
+                            Text("计算目录大小")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(FolioColors.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(FolioColors.cardBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(FolioColors.borderSubtle, lineWidth: 0.5)
+                )
+        )
+    }
+
+    private var selectionPreviewHintCard: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 13))
+                .foregroundStyle(FolioColors.textTertiary)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("选择任意文件或文件夹")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(FolioColors.textSecondary)
+                Text("可实时预览图片、代码高亮、Markdown、PDF、权限与 SHA-256")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(FolioColors.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(FolioColors.canvasAlt)
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(FolioColors.borderSubtle, lineWidth: 0.5)
@@ -712,6 +954,49 @@ public struct InspectorView: View {
             }
         } catch {
             previewContent = .generic(symbol: FolioIcons.symbolName(for: item), subtitle: item.typeDescription)
+        }
+    }
+
+    private func loadCurrentDirectoryMetadata(for uri: FileURI) async {
+        if uri.isLocal, let localURL = uri.localFileURL {
+            let loaded = await Task.detached(priority: .userInitiated) {
+                LocalFileProvider.buildFileItem(from: localURL)
+            }.value
+            if Task.isCancelled { return }
+            currentDirectoryItem = loaded
+            if let cached = await FolderSizeCalculator.shared.cachedSize(for: uri), !Task.isCancelled {
+                computedDirectorySize = cached
+            }
+        } else if uri.isArchive {
+            let loaded = try? await router.metadata(for: uri)
+            if Task.isCancelled { return }
+            currentDirectoryItem = loaded
+        } else {
+            currentDirectoryItem = nil
+        }
+    }
+
+    private func refreshCurrentDirectoryLocalMetadata(for uri: FileURI) {
+        guard uri.isLocal, let localURL = uri.localFileURL else { return }
+        if let updated = LocalFileProvider.buildFileItem(from: localURL) {
+            currentDirectoryItem = updated
+        }
+    }
+
+    private func computeCurrentDirectorySize() {
+        let targetURI = currentDirectoryURI
+        guard targetURI.isLocal else { return }
+        directorySizeTask?.cancel()
+        isComputingDirectorySize = true
+        directorySizeTask = Task {
+            let computed = try? await FolderSizeCalculator.shared.size(for: targetURI)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self.currentDirectoryURI == targetURI {
+                    self.computedDirectorySize = computed
+                    self.isComputingDirectorySize = false
+                }
+            }
         }
     }
 

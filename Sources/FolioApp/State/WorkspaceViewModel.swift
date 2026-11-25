@@ -228,6 +228,7 @@ public final class WorkspaceViewModel {
         static let viewMode = "folio.pref.viewMode"
         static let showTreeGuides = "folio.pref.showTreeGuides"
         static let groupByKind = "folio.pref.groupByKind"
+        static let showPathBar = "folio.pref.showPathBar"
         static let foldersFirst = "folio.pref.foldersFirst"
         static let showHiddenFiles = "folio.pref.showHiddenFiles"
         static let dimFileExtension = "folio.pref.dimFileExtension"
@@ -292,6 +293,9 @@ public final class WorkspaceViewModel {
     }
     public var groupByKind: Bool {
         didSet { UserDefaults.standard.set(groupByKind, forKey: PrefKey.groupByKind) }
+    }
+    public var showPathBar: Bool {
+        didSet { UserDefaults.standard.set(showPathBar, forKey: PrefKey.showPathBar) }
     }
     public var foldersFirst: Bool {
         didSet {
@@ -371,6 +375,7 @@ public final class WorkspaceViewModel {
         self.viewMode = BrowserViewMode(rawValue: defaults.string(forKey: PrefKey.viewMode) ?? "") ?? .list
         self.showTreeGuides = defaults.object(forKey: PrefKey.showTreeGuides) as? Bool ?? true
         self.groupByKind = defaults.object(forKey: PrefKey.groupByKind) as? Bool ?? true
+        self.showPathBar = defaults.object(forKey: PrefKey.showPathBar) as? Bool ?? true
         self.foldersFirst = defaults.object(forKey: PrefKey.foldersFirst) as? Bool ?? true
         self.showHiddenFiles = defaults.object(forKey: PrefKey.showHiddenFiles) as? Bool ?? false
         self.dimFileExtension = defaults.object(forKey: PrefKey.dimFileExtension) as? Bool ?? true
@@ -467,14 +472,14 @@ public final class WorkspaceViewModel {
 
     // MARK: - Tab & Dual-Pane Management
 
-    public func openNewTab(uri: FileURI? = nil) {
+    public func openNewTab(uri: FileURI? = nil, highlightURIs: [FileURI] = []) {
         let target = uri ?? activePane.currentURI
         let rightDefault = FileURI.file(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path)
         let tab = BrowserTab(leftURI: target, rightURI: rightDefault, isDualPane: false, router: router)
         configureTabPanes(tab)
         tabs.append(tab)
         activeTabID = tab.id
-        tab.leftPane.navigate(to: target, recordHistory: false)
+        tab.leftPane.navigate(to: target, recordHistory: false, highlightURIs: highlightURIs)
         syncTerminalToActivePane()
     }
 
@@ -595,59 +600,96 @@ public final class WorkspaceViewModel {
     /// Brings an existing main browser window to front, or recreates the SwiftUI `main-browser`
     /// WindowGroup scene when the user previously closed all windows while MenuBarExtra stayed alive.
     public func summonOrOpenMainWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        let isMainBrowserWindow: (NSWindow) -> Bool = { window in
+        NSApp.unhide(nil)
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
+
+        let isUsableMainBrowserWindow: (NSWindow) -> Bool = { window in
             guard window.canBecomeMain else { return false }
             let ident = window.identifier?.rawValue ?? ""
-            if ident.localizedCaseInsensitiveContains("settings") || window.className.localizedCaseInsensitiveContains("settings") {
+            if ident.localizedCaseInsensitiveContains("settings")
+                || window.className.localizedCaseInsensitiveContains("settings")
+                || window.className.localizedCaseInsensitiveContains("StatusBar") {
                 return false
             }
-            return ident.contains("main-browser") || window.isVisible || window.isMiniaturized
+            guard window.isVisible || window.isMiniaturized else { return false }
+            return ident.contains("main-browser") || window.frame.width >= 400
         }
+
         let existingMain = NSApp.windows.first(where: { window in
-            window.canBecomeMain && (window.identifier?.rawValue.contains("main-browser") == true)
-        }) ?? NSApp.windows.first(where: isMainBrowserWindow)
+            isUsableMainBrowserWindow(window) && (window.identifier?.rawValue.contains("main-browser") == true)
+        }) ?? NSApp.windows.first(where: isUsableMainBrowserWindow)
 
         if let win = existingMain {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }
             win.makeKeyAndOrderFront(nil)
+            win.orderFrontRegardless()
             return
         }
 
         if let openMainWindowHandler {
             openMainWindowHandler()
             DispatchQueue.main.async {
-                NSApp.activate(ignoringOtherApps: true)
-                if let win = NSApp.windows.first(where: isMainBrowserWindow) {
+                NSApp.unhide(nil)
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
+                NSApp.activate()
+                if let win = NSApp.windows.first(where: isUsableMainBrowserWindow) {
                     win.makeKeyAndOrderFront(nil)
+                    win.orderFrontRegardless()
                 }
             }
         }
     }
 
     public func revealExternalURLs(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        let fileURLs = urls.filter(\.isFileURL).map(\.standardizedFileURL)
+        guard !fileURLs.isEmpty else { return }
         summonOrOpenMainWindow()
 
-        for (idx, url) in urls.enumerated() {
+        enum RevealGroup {
+            case folder(FileURI)
+            case files(parent: FileURI, items: [FileURI])
+        }
+
+        var groups: [RevealGroup] = []
+        var parentGroupIndex: [FileURI: Int] = [:]
+
+        for url in fileURLs {
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            let targetPane: PaneViewModel
-            if idx == 0 {
-                targetPane = activePane
-            } else {
-                openNewTab(uri: isDir.boolValue ? FileURI.fileURL(url) : FileURI.fileURL(url.deletingLastPathComponent()))
-                targetPane = activePane
+            let isPackage = exists && isDir.boolValue && NSWorkspace.shared.isFilePackage(atPath: url.path)
+            let openAsFolder = exists && isDir.boolValue && !isPackage
+
+            if !openAsFolder && url.lastPathComponent.hasPrefix(".") && !showHiddenFiles {
+                showHiddenFiles = true
             }
 
-            if exists && isDir.boolValue {
-                targetPane.navigate(to: FileURI.fileURL(url), recordHistory: true)
+            if openAsFolder {
+                groups.append(.folder(FileURI.fileURL(url)))
             } else {
                 let parent = FileURI.fileURL(url.deletingLastPathComponent())
                 let fileURI = FileURI.fileURL(url)
-                targetPane.navigate(to: parent, recordHistory: true, highlightURI: fileURI)
+                if let existingIdx = parentGroupIndex[parent],
+                   case .files(let existingParent, var existingItems) = groups[existingIdx] {
+                    if !existingItems.contains(fileURI) {
+                        existingItems.append(fileURI)
+                    }
+                    groups[existingIdx] = .files(parent: existingParent, items: existingItems)
+                } else {
+                    parentGroupIndex[parent] = groups.count
+                    groups.append(.files(parent: parent, items: [fileURI]))
+                }
+            }
+        }
+
+        for group in groups {
+            switch group {
+            case .folder(let folderURI):
+                openNewTab(uri: folderURI)
+            case .files(let parent, let items):
+                openNewTab(uri: parent, highlightURIs: items)
             }
         }
     }
@@ -1172,6 +1214,14 @@ public final class WorkspaceViewModel {
                 category: "视图",
                 symbolName: "rectangle.3.group"
             ) { [weak self] in self?.groupByKind.toggle() },
+
+            PaletteCommand(
+                id: "cmd.togglePathBar",
+                title: showPathBar ? "隐藏底部完整路径栏" : "显示底部完整路径栏",
+                category: "视图",
+                symbolName: "arrow.triangle.turn.up.right.diamond",
+                shortcutHint: "⌘⌥P"
+            ) { [weak self] in self?.showPathBar.toggle() },
 
             PaletteCommand(
                 id: "cmd.hidden",

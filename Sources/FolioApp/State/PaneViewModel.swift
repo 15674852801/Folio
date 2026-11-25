@@ -25,6 +25,8 @@ public final class PaneViewModel: Identifiable {
 
     public private(set) var rawItems: [FileItem] = []
     public private(set) var displayedItems: [FileItem] = []
+    public private(set) var displayedFolderCount: Int = 0
+    public private(set) var displayedFileCount: Int = 0
     public private(set) var isLoading: Bool = false
     public private(set) var errorMessage: String?
     public private(set) var gitSummary: GitRepoSummary?
@@ -110,7 +112,7 @@ public final class PaneViewModel: Identifiable {
     private var spotlightResults: [FileItem] = []
 
     @ObservationIgnored
-    private var pendingHighlightURI: FileURI?
+    private var pendingHighlightURIs: [FileURI] = []
 
     /// Incremented whenever selection changes so async loads never overwrite newer user clicks.
     @ObservationIgnored
@@ -201,10 +203,15 @@ public final class PaneViewModel: Identifiable {
     // MARK: - Navigation
 
     public func navigate(to uri: FileURI, recordHistory: Bool = true, highlightURI: FileURI? = nil) {
+        navigate(to: uri, recordHistory: recordHistory, highlightURIs: highlightURI.map { [$0] } ?? [])
+    }
+
+    public func navigate(to uri: FileURI, recordHistory: Bool = true, highlightURIs: [FileURI]) {
         let changed = uri != currentURI
+        let hasHighlights = !highlightURIs.isEmpty
 
         // Avoid pointless reload / scroll disturbance when re-clicking the already active folder.
-        if !changed && highlightURI == nil && !rawItems.isEmpty && errorMessage == nil {
+        if !changed && !hasHighlights && !rawItems.isEmpty && errorMessage == nil {
             isEditingPath = false
             return
         }
@@ -219,7 +226,7 @@ public final class PaneViewModel: Identifiable {
 
         currentURI = uri
         isEditingPath = false
-        pendingHighlightURI = highlightURI
+        pendingHighlightURIs = highlightURIs
 
         if changed {
             watchDebounceTask?.cancel()
@@ -227,13 +234,13 @@ public final class PaneViewModel: Identifiable {
             gitSummary = nil
             if !filterQuery.isEmpty { filterQuery = "" }
             if isSpotlightMode { isSpotlightMode = false }
-            selectedURIs = highlightURI.map { [$0] } ?? []
-        } else if let highlightURI {
-            selectedURIs = [highlightURI]
+            selectedURIs = Set(highlightURIs)
+        } else if hasHighlights {
+            selectedURIs = Set(highlightURIs)
         }
 
         onDirectoryNavigated?(uri)
-        reload(preserveSelection: !changed && highlightURI == nil, isNavigation: changed)
+        reload(preserveSelection: !changed && !hasHighlights, isNavigation: changed)
         startWatchingCurrentDirectory()
         probeGitStatus(forceRefresh: false)
     }
@@ -292,8 +299,8 @@ public final class PaneViewModel: Identifiable {
             batchSize: 500,
             filterQuery: nil
         )
-        let highlight = pendingHighlightURI
-        pendingHighlightURI = nil
+        let highlights = pendingHighlightURIs
+        pendingHighlightURIs = []
         let startSelectionEpoch = selectionEpoch
         // Only stream intermediate partial batches on brand-new directory navigation when the view has no rows yet.
         // Never truncate an already populated list mid-refresh (that causes NSScrollView to jump back to top).
@@ -321,8 +328,11 @@ public final class PaneViewModel: Identifiable {
                     if self.isLoading { self.isLoading = false }
                     if self.errorMessage != nil { self.errorMessage = nil }
 
-                    if let highlight {
-                        self.selectedURIs = [highlight]
+                    if !highlights.isEmpty {
+                        self.selectedURIs = Set(highlights)
+                        if let firstHighlight = highlights.first {
+                            self.sendCommand(.scrollToItem(firstHighlight))
+                        }
                     } else if preserveSelection {
                         // Never overwrite user's latest selection with a stale snapshot, and never wipe
                         // nested expanded tree child selections that still exist on disk.
@@ -338,6 +348,8 @@ public final class PaneViewModel: Identifiable {
                     guard let self, self.currentURI == targetURI else { return }
                     self.rawItems = []
                     self.displayedItems = []
+                    self.displayedFolderCount = 0
+                    self.displayedFileCount = 0
                     self.isLoading = false
                     self.errorMessage = error.localizedDescription
                 }
@@ -530,6 +542,9 @@ public final class PaneViewModel: Identifiable {
 
         if nextDisplayed != displayedItems {
             displayedItems = nextDisplayed
+            let folderCount = nextDisplayed.reduce(0) { $0 + ($1.isDirectory ? 1 : 0) }
+            displayedFolderCount = folderCount
+            displayedFileCount = nextDisplayed.count - folderCount
         }
     }
 

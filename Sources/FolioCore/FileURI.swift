@@ -45,6 +45,34 @@ public struct BreadcrumbComponent: Identifiable, Hashable, Sendable {
     }
 }
 
+/// A single full-path segment rendered in the native Finder-style Path Bar (never middle-truncated).
+public struct FinderPathSegment: Identifiable, Hashable, Sendable {
+    public enum Role: String, Hashable, Sendable {
+        case rootVolume
+        case externalVolume
+        case folder
+        case archiveBoundary
+        case remoteHost
+        case file
+    }
+
+    public let id: String
+    public let title: String
+    public let uri: FileURI
+    public let role: Role
+
+    public var isNavigableContainer: Bool {
+        role != .file
+    }
+
+    public init(id: String? = nil, title: String, uri: FileURI, role: Role) {
+        self.id = id ?? "\(role.rawValue)-\(uri.rawValue)"
+        self.title = title
+        self.uri = uri
+        self.role = role
+    }
+}
+
 /// Unified identifier for local files, archive entries, and remote VFS locations.
 ///
 /// Formats:
@@ -389,6 +417,172 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
                 ))
             }
             return result
+        }
+    }
+
+    /// Builds complete Finder-style path segments with zero middle omission:
+    /// - External volumes (`/Volumes/<Name>/…`) start directly at `<Name>` (unless viewing `/Volumes` itself).
+    /// - System volume paths (`/Users/<user>/…`, `/Applications/…`) expand completely from the root volume (`Macintosh HD › …`).
+    /// - Archive & remote paths preserve every component without omission.
+    /// - When a single item is selected inside the current directory (or an expanded subtree), its segment is appended at the tail.
+    public func finderPathSegments(
+        selectedURI: FileURI? = nil,
+        selectedIsDirectory: Bool = true,
+        rootVolumeName: String? = nil,
+        localizedDirectoryName: ((String) -> String?)? = nil,
+        remoteHostDisplayName: ((String) -> String?)? = nil
+    ) -> [FinderPathSegment] {
+        let effectiveURI: FileURI
+        let hasTrailingFile: Bool
+        if let selectedURI, selectedURI != self {
+            effectiveURI = selectedURI
+            hasTrailingFile = !selectedIsDirectory
+        } else {
+            effectiveURI = self
+            hasTrailingFile = false
+        }
+
+        let raw = effectiveURI.breadcrumbs
+        guard !raw.isEmpty else { return [] }
+
+        let resolvedRootName: String = {
+            if let rootVolumeName, !rootVolumeName.isEmpty {
+                return rootVolumeName
+            }
+            let name = FileManager.default.displayName(atPath: "/")
+            return name.isEmpty ? "Macintosh HD" : name
+        }()
+
+        func displayTitle(for component: BreadcrumbComponent, isFileLeaf: Bool) -> String {
+            guard !isFileLeaf, !component.isArchiveBoundary, let localPath = component.uri.localFileURL?.path else {
+                return component.title
+            }
+            if let localizedDirectoryName,
+               let localized = localizedDirectoryName(localPath),
+               !localized.isEmpty {
+                return localized
+            }
+            return component.title
+        }
+
+        switch effectiveURI.scheme {
+        case .file:
+            let viewingVolumesRoot = (self.isLocal && self.path == "/Volumes")
+            let isExternalVolume = !viewingVolumesRoot
+                && raw.count >= 3
+                && raw[0].title == "/"
+                && raw[1].title == "Volumes"
+
+            let startIndex = isExternalVolume ? 2 : 0
+            var segments: [FinderPathSegment] = []
+            segments.reserveCapacity(raw.count - startIndex)
+
+            for idx in startIndex..<raw.count {
+                let comp = raw[idx]
+                let isTail = (idx == raw.count - 1)
+                let isFile = isTail && hasTrailingFile
+
+                if idx == startIndex {
+                    if isExternalVolume {
+                        segments.append(FinderPathSegment(
+                            title: displayTitle(for: comp, isFileLeaf: false),
+                            uri: comp.uri,
+                            role: .externalVolume
+                        ))
+                    } else if comp.title == "/" {
+                        segments.append(FinderPathSegment(
+                            title: resolvedRootName,
+                            uri: comp.uri,
+                            role: .rootVolume
+                        ))
+                    } else {
+                        segments.append(FinderPathSegment(
+                            title: displayTitle(for: comp, isFileLeaf: isFile),
+                            uri: comp.uri,
+                            role: isFile ? .file : .folder
+                        ))
+                    }
+                } else {
+                    segments.append(FinderPathSegment(
+                        title: displayTitle(for: comp, isFileLeaf: isFile),
+                        uri: comp.uri,
+                        role: isFile ? .file : .folder
+                    ))
+                }
+            }
+            return segments
+
+        case .archive:
+            let isExternalHost = raw.count >= 3
+                && raw[0].title == "/"
+                && raw[1].title == "Volumes"
+            let startIndex = isExternalHost ? 2 : 0
+            var segments: [FinderPathSegment] = []
+            segments.reserveCapacity(raw.count - startIndex)
+
+            for idx in startIndex..<raw.count {
+                let comp = raw[idx]
+                let isTail = (idx == raw.count - 1)
+                let isFile = isTail && hasTrailingFile && !comp.isArchiveBoundary
+
+                if idx == startIndex {
+                    if isExternalHost {
+                        segments.append(FinderPathSegment(
+                            title: displayTitle(for: comp, isFileLeaf: false),
+                            uri: comp.uri,
+                            role: .externalVolume
+                        ))
+                    } else if comp.title == "/" {
+                        segments.append(FinderPathSegment(
+                            title: resolvedRootName,
+                            uri: comp.uri,
+                            role: .rootVolume
+                        ))
+                    } else {
+                        segments.append(FinderPathSegment(
+                            title: comp.title,
+                            uri: comp.uri,
+                            role: comp.isArchiveBoundary ? .archiveBoundary : .folder
+                        ))
+                    }
+                } else if comp.isArchiveBoundary {
+                    segments.append(FinderPathSegment(
+                        title: comp.title,
+                        uri: comp.uri,
+                        role: .archiveBoundary
+                    ))
+                } else {
+                    segments.append(FinderPathSegment(
+                        title: displayTitle(for: comp, isFileLeaf: isFile),
+                        uri: comp.uri,
+                        role: isFile ? .file : .folder
+                    ))
+                }
+            }
+            return segments
+
+        case .sftp, .webdav, .s3, .smb:
+            var segments: [FinderPathSegment] = []
+            segments.reserveCapacity(raw.count)
+            for (idx, comp) in raw.enumerated() {
+                let isTail = (idx == raw.count - 1)
+                let isFile = isTail && hasTrailingFile
+                if idx == 0 {
+                    let hostTitle = remoteHostDisplayName?(comp.title) ?? comp.title
+                    segments.append(FinderPathSegment(
+                        title: hostTitle.isEmpty ? comp.title : hostTitle,
+                        uri: comp.uri,
+                        role: .remoteHost
+                    ))
+                } else {
+                    segments.append(FinderPathSegment(
+                        title: comp.title,
+                        uri: comp.uri,
+                        role: isFile ? .file : .folder
+                    ))
+                }
+            }
+            return segments
         }
     }
 

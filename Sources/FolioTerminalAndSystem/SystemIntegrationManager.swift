@@ -193,14 +193,9 @@ public final class SystemIntegrationManager {
             throw SystemIntegrationError.commandFailed(result.stderr.isEmpty ? "无法写入 NSFileViewer" : result.stderr)
         }
 
-        // Best-effort LaunchServices folder handler registration; never fails the primary NSFileViewer write.
-        _ = runDefaults([
-            "write",
-            "com.apple.LaunchServices/com.apple.launchservices.secure",
-            "LSHandlers",
-            "-array-add",
-            "{LSHandlerContentType=\"public.folder\";LSHandlerRoleAll=\"\(Self.folioBundleIdentifier)\";}"
-        ])
+        // Refresh LaunchServices registration for the running .app bundle so macOS immediately picks up
+        // `CFBundleDocumentTypes` (including `public.item` Viewer support required by sandboxed apps like WeChat).
+        registerCurrentAppBundleWithLaunchServices()
 
         refreshDefaultFileViewerStatus()
     }
@@ -394,6 +389,21 @@ public final class SystemIntegrationManager {
             }
             index += 1
         }
+    }
+
+    private func registerCurrentAppBundleWithLaunchServices() {
+        let bundleURL = Bundle.main.bundleURL
+        guard bundleURL.pathExtension.lowercased() == "app" else { return }
+        let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: lsregisterPath)
+        process.arguments = ["-f", bundleURL.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
     }
 
     private func runDefaults(_ arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {

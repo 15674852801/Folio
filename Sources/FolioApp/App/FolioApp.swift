@@ -20,6 +20,7 @@ public struct FolioApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 800)
+        .handlesExternalEvents(matching: [])
         .commands {
             FolioMenuCommands(workspace: workspace)
         }
@@ -347,6 +348,13 @@ private struct FolioMenuCommands: Commands {
                 }
             }
             .keyboardShortcut("j", modifiers: .command)
+
+            Button(workspace.showPathBar ? "隐藏路径栏" : "显示路径栏") {
+                withAnimation(FolioMotion.panelSpring) {
+                    workspace.showPathBar.toggle()
+                }
+            }
+            .keyboardShortcut("p", modifiers: [.command, .option])
 
             Divider()
 

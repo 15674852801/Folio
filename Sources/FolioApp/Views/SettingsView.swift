@@ -87,6 +87,7 @@ private struct AppearanceSettingsTab: View {
             }
 
             Section("列表与浏览行为") {
+                Toggle("在面板底部显示原生 Finder 风格完整路径栏 (⌘⌥P)", isOn: $workspace.showPathBar)
                 Toggle("列表视图显示 Windows 风格树状层级引导线 (├─ / └─)", isOn: $workspace.showTreeGuides)
                 Toggle("列表视图默认按类型分组（文件夹 / 文件）", isOn: $workspace.groupByKind)
                 Toggle("始终保持文件夹置顶排序", isOn: $workspace.foldersFirst)

@@ -83,6 +83,7 @@ private struct LaunchDiagnosticOptions {
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingRevealURLs: [URL] = []
+    private var hasFinishedLaunching: Bool = false
     private var windowObserver: NSObjectProtocol?
     private let diagnostics = LaunchDiagnosticOptions.parseCurrentProcess()
     private var diagnosticFallbackWindow: NSWindow?
@@ -95,6 +96,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        hasFinishedLaunching = true
         NSApp.setActivationPolicy(.regular)
 
         if let forced = diagnostics.forcedAppearance {
@@ -136,7 +138,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     /// or opens a folder / archive with Folio.
     public func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
-        if NSApp.windows.isEmpty && WorkspaceViewModel.shared.openMainWindowHandler == nil {
+        if !hasFinishedLaunching {
             pendingRevealURLs.append(contentsOf: urls)
         } else {
             WorkspaceViewModel.shared.revealExternalURLs(urls)

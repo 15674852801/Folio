@@ -180,6 +180,7 @@ public struct BrowserViewCommand: Equatable, Sendable {
         case beginInlineRename(FileURI)
         case selectAll
         case reloadChildren
+        case scrollToItem(FileURI)
     }
 
     public let id: UUID

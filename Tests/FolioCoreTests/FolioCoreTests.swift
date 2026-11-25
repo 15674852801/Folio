@@ -55,6 +55,52 @@ struct FolioCoreTests {
         let crumbs = FileURI.file("/Users/tester/docs").breadcrumbs
         #expect(crumbs.map(\.title) == ["/", "Users", "tester", "docs"])
         #expect(crumbs.last?.uri == FileURI.file("/Users/tester/docs"))
+
+        // Native Finder full path segments (never middle-truncated)
+        let deepSystem = FileURI.file("/Users/tester/Projects/company/backend/src/auth")
+        let systemSegs = deepSystem.finderPathSegments(
+            selectedURI: deepSystem.appendingPathComponent("login.swift"),
+            selectedIsDirectory: false,
+            rootVolumeName: "Macintosh HD",
+            localizedDirectoryName: { path in path == "/Users" ? "用户" : nil }
+        )
+        #expect(systemSegs.map(\.title) == ["Macintosh HD", "用户", "tester", "Projects", "company", "backend", "src", "auth", "login.swift"])
+        #expect(systemSegs.first?.role == .rootVolume)
+        #expect(systemSegs.last?.role == .file)
+        #expect(systemSegs.last?.isNavigableContainer == false)
+
+        let extDir = FileURI.file("/Volumes/T9/super/filework/Sources/FolioApp/Views")
+        let extSegs = extDir.finderPathSegments(
+            selectedURI: extDir.appendingPathComponent("FinderPathBarView.swift"),
+            selectedIsDirectory: false,
+            rootVolumeName: "Macintosh HD"
+        )
+        #expect(extSegs.map(\.title) == ["T9", "super", "filework", "Sources", "FolioApp", "Views", "FinderPathBarView.swift"])
+        #expect(extSegs.first?.role == .externalVolume)
+        #expect(extSegs[1].role == .folder)
+        #expect(extSegs.last?.role == .file)
+
+        // Viewing `/Volumes` directly keeps `Macintosh HD > Volumes > T9` without collapsing prefix
+        let volumesRoot = FileURI.file("/Volumes")
+        let volumesSegs = volumesRoot.finderPathSegments(
+            selectedURI: FileURI.file("/Volumes/T9"),
+            selectedIsDirectory: true,
+            rootVolumeName: "Macintosh HD"
+        )
+        #expect(volumesSegs.map(\.title) == ["Macintosh HD", "Volumes", "T9"])
+        #expect(volumesSegs.last?.role == .folder)
+
+        // Archive on external volume keeps every host & inner segment
+        let extArchive = FileURI.archive(filePath: "/Volumes/T9/super/demo.zip", innerPath: "a/b/c")
+        let archiveSegs = extArchive.finderPathSegments(
+            selectedURI: extArchive.appendingPathComponent("note.md"),
+            selectedIsDirectory: false,
+            rootVolumeName: "Macintosh HD"
+        )
+        #expect(archiveSegs.map(\.title) == ["T9", "super", "demo.zip", "a", "b", "c", "note.md"])
+        #expect(archiveSegs[0].role == .externalVolume)
+        #expect(archiveSegs[2].role == .archiveBoundary)
+        #expect(archiveSegs.last?.role == .file)
     }
 
     @Test("FileURI archive parsing, boundary breadcrumbs, and parent navigation")

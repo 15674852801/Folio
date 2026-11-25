@@ -13,8 +13,8 @@ SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
 
 APP_NAME="Folio"
 BUNDLE_ID="com.folio.filemanager"
-FOLIO_VERSION="${FOLIO_VERSION:-1.0.0}"
-FOLIO_BUILD="${FOLIO_BUILD:-1}"
+FOLIO_VERSION="${FOLIO_VERSION:-1.1.0}"
+FOLIO_BUILD="${FOLIO_BUILD:-2}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -238,6 +238,18 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
                 <string>public.archive</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>All File System Items</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>None</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.item</string>
+            </array>
+        </dict>
     </array>
     <key>NSDesktopFolderUsageDescription</key>
     <string>Folio 需要访问桌面文件夹以浏览和管理您的文件。</string>
@@ -260,6 +272,12 @@ echo -n "APPL????" > "$CONTENTS_DIR/PkgInfo"
 if command -v codesign >/dev/null 2>&1; then
   echo "==> Applying ad-hoc code signature (non-sandboxed)..."
   codesign --force --deep --sign - "$APP_BUNDLE" 2>&1 || true
+fi
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  echo "==> Registering app bundle with LaunchServices..."
+  "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
 echo "==> Done! App bundle created at: $APP_BUNDLE"

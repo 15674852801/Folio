@@ -540,6 +540,8 @@ public struct MainBrowserView: View {
                 InspectorView(
                     item: workspace.activePane.primarySelectedItem,
                     currentDirectoryURI: workspace.activePane.currentURI,
+                    currentDirectoryFolderCount: workspace.activePane.displayedFolderCount,
+                    currentDirectoryFileCount: workspace.activePane.displayedFileCount,
                     selectedCount: workspace.activePane.selectedURIs.count,
                     router: workspace.router,
                     onCopyAbsolutePath: { uri in
@@ -982,15 +984,13 @@ private struct BrowserPaneColumnView: View {
                 FolioPaneFocusBar(isActive: isActive)
             }
 
-            // Unified Breadcrumb + Integrated Hierarchy Icon Controls + Git Pill + Instant Filter
-            BreadcrumbBarView(
+            // Dedicated Top Pane Toolbar (Current Folder + Git Pill + Hierarchy Controls + Copy Path + Filter)
+            PaneToolbarView(
                 currentURI: pane.currentURI,
                 gitSummary: pane.gitSummary,
-                isEditingPath: $pane.isEditingPath,
                 filterQuery: $pane.filterQuery,
                 isSpotlightMode: $pane.isSpotlightMode,
                 filterFieldFocusTrigger: pane.filterFocusTrigger,
-                showHiddenFiles: workspace.showHiddenFiles,
                 isActivePane: isActive,
                 isDualPane: isDualPane,
                 isListMode: workspace.viewMode == .list,
@@ -1010,9 +1010,6 @@ private struct BrowserPaneColumnView: View {
                 },
                 onNavigate: { uri in
                     pane.navigate(to: uri, recordHistory: true)
-                },
-                onOpenInNewTab: { uri in
-                    workspace.openInNewTab(uri: uri)
                 },
                 onCopyCurrentPath: {
                     workspace.copyAbsolutePaths([pane.currentURI], shellEscaped: false)
@@ -1122,6 +1119,50 @@ private struct BrowserPaneColumnView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Native macOS Finder-Style Full Path Bar (Full Width, Zero Middle Ellipsis, Real Icons)
+            if workspace.showPathBar || pane.isEditingPath {
+                FinderPathBarView(
+                    currentURI: pane.currentURI,
+                    selectedItem: pane.selectedURIs.count == 1 ? pane.primarySelectedItem : nil,
+                    isEditingPath: $pane.isEditingPath,
+                    showHiddenFiles: workspace.showHiddenFiles,
+                    isActivePane: isActive,
+                    isDualPane: isDualPane,
+                    onNavigate: { uri in
+                        if uri == pane.currentURI {
+                            pane.selectedURIs = []
+                        } else {
+                            pane.navigate(to: uri, recordHistory: true)
+                        }
+                    },
+                    onOpenSelectedItem: {
+                        if let item = pane.primarySelectedItem {
+                            workspace.openItem(item, in: pane)
+                        }
+                    },
+                    onQuickLookSelectedItem: {
+                        if let item = pane.primarySelectedItem {
+                            QuickLookController.shared.togglePreview(for: [item], router: workspace.router)
+                        }
+                    },
+                    onOpenInNewTab: { uri in
+                        workspace.openInNewTab(uri: uri)
+                    },
+                    onOpenInOtherPane: { uri in
+                        workspace.openInOtherPane(uri: uri)
+                    },
+                    onCopyPath: { uri, shellEscaped in
+                        workspace.copyAbsolutePaths([uri], shellEscaped: shellEscaped)
+                    },
+                    onOpenInTerminal: { uri in
+                        workspace.openInTerminal(directoryURI: uri, tool: nil)
+                    },
+                    onActivatePane: {
+                        workspace.focusPane(pane)
+                    }
+                )
+            }
         }
     }
 }

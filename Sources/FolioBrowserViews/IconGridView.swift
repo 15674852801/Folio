@@ -274,7 +274,12 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             applySelectionToCollectionView(selectedURIs)
             isSyncingSelection = false
             if dirChanged {
-                scrollToTop()
+                if let firstSelected = selectedURIs.first,
+                   let idx = items.firstIndex(where: { $0.uri == firstSelected }) {
+                    collectionView?.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
+                } else {
+                    scrollToTop()
+                }
             } else if let savedOrigin {
                 restoreScrollOrigin(savedOrigin)
             }
@@ -342,7 +347,15 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             propagateSelection()
         case .expandAll, .collapseAll, .reloadChildren:
             break
+        case .scrollToItem(let uri):
+            scrollToItem(uri)
         }
+    }
+
+    func scrollToItem(_ uri: FileURI) {
+        guard let collectionView,
+              let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
+        collectionView.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
     }
 
     func beginInlineRename(for uri: FileURI) {

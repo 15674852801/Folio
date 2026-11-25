@@ -83,8 +83,15 @@ private final class MillerColumnsStore {
     func handleCommand(_ command: BrowserViewCommand?, selectedURIs: Set<FileURI>) {
         guard let command, command.id != lastCommandID else { return }
         lastCommandID = command.id
-        if case .beginInlineRename(let uri) = command.kind {
+        switch command.kind {
+        case .beginInlineRename(let uri):
             startInlineRename(for: uri)
+        case .scrollToItem(let uri):
+            if !columns.isEmpty, columns[0].items.contains(where: { $0.uri == uri }) {
+                columns[0].selectedURI = uri
+            }
+        default:
+            break
         }
     }
 
