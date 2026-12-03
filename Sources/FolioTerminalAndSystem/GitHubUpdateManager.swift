@@ -1054,9 +1054,10 @@ public final class GitHubUpdateManager {
             in: defaults
         )
 
-        // Give the detached bash helper a brief moment to initialize before terminating Folio.
+        // Give the detached bash helper a brief moment to initialize, then cleanly dismiss
+        // any attached modal sheets (UpdateSheet) and terminate Folio so the updater swaps cleanly.
         try? await Task.sleep(for: .milliseconds(120))
-        NSApp?.terminate(nil)
+        SystemIntegrationManager.terminateApplicationForRelaunch(userDefaults: defaults)
     }
 
     public func cancelDownload() {
@@ -1337,32 +1338,43 @@ public final class GitHubUpdateManager {
         return nil
     }
 
-    private func launchDetachedReplacementScript(
-        targetAppURL: URL,
-        newAppURL: URL,
-        stagingDir: URL
-    ) throws {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let scriptURL = stagingDir.appendingPathComponent("folio-apply-update.sh")
-
-        let script = """
+    internal static func buildReplacementScript(
+        targetPID: Int32,
+        targetAppPath: String,
+        newAppPath: String,
+        stagingDirPath: String
+    ) -> String {
+        """
         #!/bin/bash
         set -u
 
-        TARGET_PID=\(pid)
-        TARGET_APP=\(shellQuote(targetAppURL.path))
-        NEW_APP=\(shellQuote(newAppURL.path))
-        STAGING_DIR=\(shellQuote(stagingDir.path))
+        TARGET_PID=\(targetPID)
+        TARGET_APP=\(shellQuote(targetAppPath))
+        NEW_APP=\(shellQuote(newAppPath))
+        STAGING_DIR=\(shellQuote(stagingDirPath))
         PARENT_DIR="$(dirname "$TARGET_APP")"
         BACKUP_APP="${TARGET_APP}.folio-backup-$$"
 
-        # 1. Wait for current Folio process to exit cleanly (max 30 seconds)
-        for _ in $(seq 1 150); do
-          if ! kill -0 "$TARGET_PID" 2>/dev/null; then
-            break
+        # 1. Wait for current Folio process to exit cleanly (up to 8s), then escalate to SIGTERM/SIGKILL
+        #    so an old instance with an open modal sheet can never linger or leave duplicate Dock icons.
+        wait_for_exit() {
+          local loops="$1"
+          for _ in $(seq 1 "$loops"); do
+            if ! kill -0 "$TARGET_PID" 2>/dev/null; then
+              return 0
+            fi
+            sleep 0.2
+          done
+          return 1
+        }
+
+        if ! wait_for_exit 40; then
+          kill -TERM "$TARGET_PID" 2>/dev/null || true
+          if ! wait_for_exit 15; then
+            kill -KILL "$TARGET_PID" 2>/dev/null || true
+            wait_for_exit 10 || true
           fi
-          sleep 0.2
-        done
+        fi
 
         # 2. Atomic in-place replacement with automatic backup & rollback
         replace_direct() {
@@ -1397,13 +1409,30 @@ public final class GitHubUpdateManager {
           STATUS=$?
         fi
 
-        # 3. Relaunch Folio and clean up temporary staging files
+        # 3. Relaunch Folio cleanly as a single instance and clean up temporary staging files
         if [ "$STATUS" -eq 0 ]; then
-          /usr/bin/open -n "$TARGET_APP"
+          sleep 0.3
+          /usr/bin/open "$TARGET_APP"
         fi
         rm -rf "$STAGING_DIR" 2>/dev/null || true
         exit "$STATUS"
         """
+    }
+
+    private func launchDetachedReplacementScript(
+        targetAppURL: URL,
+        newAppURL: URL,
+        stagingDir: URL
+    ) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let scriptURL = stagingDir.appendingPathComponent("folio-apply-update.sh")
+
+        let script = Self.buildReplacementScript(
+            targetPID: pid,
+            targetAppPath: targetAppURL.path,
+            newAppPath: newAppURL.path,
+            stagingDirPath: stagingDir.path
+        )
 
         do {
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)

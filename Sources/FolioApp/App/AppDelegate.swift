@@ -124,6 +124,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        if !diagnostics.isDiagnosticRun {
+            SystemIntegrationManager.shared.terminateStaleDuplicateInstancesIfNeeded()
+        }
+
         // Style main window chrome seamlessly on launch
         DispatchQueue.main.async {
             Self.configureMainWindowChrome()

@@ -240,6 +240,7 @@ public final class SystemIntegrationManager {
     public private(set) var currentBinaryIdentity: AppBinaryIdentity
     public private(set) var postUpdatePermissionPrompt: PostUpdatePermissionPrompt?
     public private(set) var shouldPresentPostUpdatePermissionSheet: Bool = false
+    public private(set) var didDetectBinaryUpdateOnLaunch: Bool = false
 
     public var hasFullDiskAccess: Bool {
         fullDiskAccessStatus == .granted
@@ -538,6 +539,146 @@ public final class SystemIntegrationManager {
         return path
     }
 
+    /// Value snapshot of a running macOS application used for deterministic stale-instance filtering.
+    internal struct RunningAppSnapshot: Equatable, Sendable {
+        let pid: Int32
+        let launchDate: Date?
+        let bundlePath: String?
+        let executablePath: String?
+        let executableExistsOnDisk: Bool
+    }
+
+    /// Deterministically identifies older duplicate Folio instances left behind by a previous
+    /// version's updater (e.g., when an open modal sheet blocked `NSApp.terminate(nil)`).
+    internal static func selectStaleDuplicatePIDs(
+        currentPID: Int32,
+        currentLaunchDate: Date?,
+        currentBundlePath: String,
+        didDetectBinaryUpdate: Bool,
+        candidates: [RunningAppSnapshot]
+    ) -> [Int32] {
+        candidates.compactMap { app in
+            guard app.pid != currentPID else { return nil }
+            let isGhostDeletedBinary = (app.executablePath != nil && !app.executableExistsOnDisk)
+            let isSameBundlePath = (app.bundlePath == currentBundlePath)
+            let isStrictlyOlder: Bool
+            if let currentLaunchDate, let otherLaunchDate = app.launchDate {
+                isStrictlyOlder = otherLaunchDate < currentLaunchDate
+            } else {
+                isStrictlyOlder = false
+            }
+
+            if isGhostDeletedBinary || ((didDetectBinaryUpdate || isSameBundlePath) && isStrictlyOlder) {
+                return app.pid
+            }
+            return nil
+        }
+    }
+
+    /// Terminates any lingering older duplicate instance of Folio at the same bundle path
+    /// (for instance, when upgrading from v1.1.1 / v1.2.0 whose open update sheet deferred quit).
+    public func terminateStaleDuplicateInstancesIfNeeded() {
+        guard currentBinaryIdentity.isAppBundle else { return }
+
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let currentApp = NSRunningApplication.current
+        let running = NSRunningApplication.runningApplications(
+            withBundleIdentifier: Self.folioBundleIdentifier
+        )
+        let fm = FileManager.default
+        let snapshots = running.map { app in
+            let execPath = app.executableURL?.path
+            let exists = execPath.map { fm.fileExists(atPath: $0) } ?? true
+            return RunningAppSnapshot(
+                pid: app.processIdentifier,
+                launchDate: app.launchDate,
+                bundlePath: app.bundleURL?.path,
+                executablePath: execPath,
+                executableExistsOnDisk: exists
+            )
+        }
+
+        let stalePIDs = Set(
+            Self.selectStaleDuplicatePIDs(
+                currentPID: currentPID,
+                currentLaunchDate: currentApp.launchDate,
+                currentBundlePath: currentBinaryIdentity.bundlePath,
+                didDetectBinaryUpdate: didDetectBinaryUpdateOnLaunch,
+                candidates: snapshots
+            )
+        )
+        guard !stalePIDs.isEmpty else { return }
+
+        let staleApps = running.filter { stalePIDs.contains($0.processIdentifier) }
+        for stale in staleApps {
+            _ = stale.terminate()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            for stale in staleApps where !stale.isTerminated {
+                _ = stale.forceTerminate()
+            }
+            NSApp?.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Cleanly dismisses all attached modal sheets (which otherwise cause AppKit to silently refuse
+    /// `NSApp.terminate(nil)`), flushes preferences, requests normal app termination, and guarantees
+    /// process exit via a brief fallback timer so updater/relaunch helpers never spawn a second icon.
+    public static func terminateApplicationForRelaunch(userDefaults: UserDefaults = .standard) {
+        userDefaults.synchronize()
+
+        if let app = NSApp {
+            for window in app.windows {
+                for sheet in window.sheets {
+                    window.endSheet(sheet)
+                    sheet.orderOut(nil)
+                }
+            }
+            if app.modalWindow != nil {
+                app.abortModal()
+            }
+            app.terminate(nil)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            GlobalHotkeyManager.shared.unregister()
+            Darwin.exit(0)
+        }
+    }
+
+    internal static func buildRelaunchScript(targetPID: Int32, appPath: String) -> String {
+        let quotedPath = "'" + appPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return """
+        #!/bin/bash
+        set -u
+        TARGET_PID=\(targetPID)
+        APP_PATH=\(quotedPath)
+
+        wait_for_exit() {
+          local loops="$1"
+          for _ in $(seq 1 "$loops"); do
+            if ! kill -0 "$TARGET_PID" 2>/dev/null; then
+              return 0
+            fi
+            sleep 0.15
+          done
+          return 1
+        }
+
+        if ! wait_for_exit 20; then
+          kill -TERM "$TARGET_PID" 2>/dev/null || true
+          if ! wait_for_exit 15; then
+            kill -KILL "$TARGET_PID" 2>/dev/null || true
+            wait_for_exit 8 || true
+          fi
+        fi
+
+        sleep 0.25
+        /usr/bin/open "$APP_PATH"
+        """
+    }
+
     /// Relaunches the current `.app` bundle cleanly so newly toggled macOS Full Disk Access takes effect.
     @discardableResult
     public func relaunchCurrentApplication() -> Bool {
@@ -545,13 +686,26 @@ public final class SystemIntegrationManager {
         let appPath = currentBinaryIdentity.bundlePath
         guard FileManager.default.fileExists(atPath: appPath) else { return false }
 
+        let script = Self.buildRelaunchScript(
+            targetPID: ProcessInfo.processInfo.processIdentifier,
+            appPath: appPath
+        )
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folio-relaunch-\(UUID().uuidString).sh")
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        } catch {
+            return false
+        }
+
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
         launcher.arguments = [
             "-c",
-            "/usr/bin/nohup /bin/sh -c 'sleep 0.45; /usr/bin/open -n \"$1\"' _ \"$1\" >/dev/null 2>&1 </dev/null &",
+            "/usr/bin/nohup /bin/bash -c '\"$1\"; rm -f \"$1\"' _ \"$1\" >/dev/null 2>&1 </dev/null &",
             "_",
-            appPath
+            scriptURL.path
         ]
         launcher.standardInput = FileHandle.nullDevice
         launcher.standardOutput = FileHandle.nullDevice
@@ -560,13 +714,17 @@ public final class SystemIntegrationManager {
         do {
             try launcher.run()
             launcher.waitUntilExit()
-            guard launcher.terminationStatus == 0 else { return false }
+            guard launcher.terminationStatus == 0 else {
+                try? FileManager.default.removeItem(at: scriptURL)
+                return false
+            }
         } catch {
+            try? FileManager.default.removeItem(at: scriptURL)
             return false
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            NSApp?.terminate(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [userDefaults] in
+            Self.terminateApplicationForRelaunch(userDefaults: userDefaults)
         }
         return true
     }
@@ -574,6 +732,20 @@ public final class SystemIntegrationManager {
     private func evaluatePostUpdatePermissionState(for status: FullDiskAccessStatus) {
         let current = currentBinaryIdentity
         let currentKey = current.storageKey
+        let lastIdentity = userDefaults.string(forKey: FDADefaultsKey.lastRecordedIdentity)
+        let lastVersion = userDefaults.string(forKey: FDADefaultsKey.lastRecordedVersion)
+        let pendingFrom = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateFromVersion)
+        let pendingTarget = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateTargetVersion)
+
+        let identityChanged = (lastIdentity != nil && lastIdentity != currentKey)
+        let matchedInAppUpdate = pendingFrom != nil && (
+            identityChanged
+                || pendingTarget == current.version
+                || lastIdentity == nil
+        )
+        if identityChanged || matchedInAppUpdate {
+            didDetectBinaryUpdateOnLaunch = true
+        }
 
         if status == .granted {
             userDefaults.set(true, forKey: FDADefaultsKey.wasPreviouslyGranted)
@@ -588,27 +760,16 @@ public final class SystemIntegrationManager {
         }
 
         guard status == .denied else {
-            if userDefaults.string(forKey: FDADefaultsKey.lastRecordedIdentity) == nil {
+            if lastIdentity == nil {
                 userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
                 userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
             }
             return
         }
 
-        let lastIdentity = userDefaults.string(forKey: FDADefaultsKey.lastRecordedIdentity)
-        let lastVersion = userDefaults.string(forKey: FDADefaultsKey.lastRecordedVersion)
         let wasPreviouslyGranted = userDefaults.bool(forKey: FDADefaultsKey.wasPreviouslyGranted)
-        let pendingFrom = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateFromVersion)
-        let pendingTarget = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateTargetVersion)
         let pendingHadFDA = userDefaults.bool(forKey: FDADefaultsKey.pendingUpdateHadFDA)
         let dismissedIdentity = userDefaults.string(forKey: FDADefaultsKey.dismissedPromptIdentity)
-
-        let identityChanged = (lastIdentity != nil && lastIdentity != currentKey)
-        let matchedInAppUpdate = pendingFrom != nil && (
-            identityChanged
-                || pendingTarget == current.version
-                || lastIdentity == nil
-        )
 
         if matchedInAppUpdate {
             clearPendingUpdateMarkers()

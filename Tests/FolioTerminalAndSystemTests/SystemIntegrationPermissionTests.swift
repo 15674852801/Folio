@@ -277,5 +277,70 @@ struct SystemIntegrationPermissionTests {
         )
         #expect(firstV121.shouldPresentPostUpdatePermissionSheet == true)
         #expect(firstV121.postUpdatePermissionPrompt?.currentVersion == "1.2.1")
+        #expect(firstV121.didDetectBinaryUpdateOnLaunch == true)
+    }
+
+    @Test("selectStaleDuplicatePIDs targets older duplicates and deleted-binary ghosts without harming current or unrelated instances")
+    @MainActor
+    func staleDuplicateInstanceFiltering() {
+        let now = Date()
+        let older = now.addingTimeInterval(-3600)
+        let newer = now.addingTimeInterval(10)
+
+        let candidates: [SystemIntegrationManager.RunningAppSnapshot] = [
+            // Self -> never selected
+            .init(pid: 200, launchDate: now, bundlePath: "/Applications/Folio.app", executablePath: "/Applications/Folio.app/Contents/MacOS/Folio", executableExistsOnDisk: true),
+            // Stuck older instance at the same /Applications/Folio.app path -> selected even without update flag
+            .init(pid: 101, launchDate: older, bundlePath: "/Applications/Folio.app", executablePath: "/Applications/Folio.app/Contents/MacOS/Folio", executableExistsOnDisk: true),
+            // Ghost process whose executable was unlinked (.folio-backup-*) -> always selected
+            .init(pid: 102, launchDate: older, bundlePath: "/Applications/Folio.app.folio-backup-999", executablePath: "/Applications/Folio.app.folio-backup-999/Contents/MacOS/Folio", executableExistsOnDisk: false),
+            // Separate dev bundle on disk when no update was detected -> NOT selected
+            .init(pid: 103, launchDate: older, bundlePath: "/tmp/Other/Folio.app", executablePath: "/tmp/Other/Folio.app/Contents/MacOS/Folio", executableExistsOnDisk: true),
+            // Newer instance -> NOT selected
+            .init(pid: 205, launchDate: newer, bundlePath: "/Applications/Folio.app", executablePath: "/Applications/Folio.app/Contents/MacOS/Folio", executableExistsOnDisk: true)
+        ]
+
+        let withoutUpdateFlag = SystemIntegrationManager.selectStaleDuplicatePIDs(
+            currentPID: 200,
+            currentLaunchDate: now,
+            currentBundlePath: "/Applications/Folio.app",
+            didDetectBinaryUpdate: false,
+            candidates: candidates
+        )
+        #expect(Set(withoutUpdateFlag) == Set([101, 102]))
+
+        let withUpdateFlag = SystemIntegrationManager.selectStaleDuplicatePIDs(
+            currentPID: 200,
+            currentLaunchDate: now,
+            currentBundlePath: "/Applications/Folio.app",
+            didDetectBinaryUpdate: true,
+            candidates: candidates
+        )
+        #expect(Set(withUpdateFlag) == Set([101, 102, 103]))
+    }
+
+    @Test("Hardened replacement and relaunch scripts escalate stuck PIDs and launch single instance without open -n")
+    @MainActor
+    func replacementAndRelaunchScriptsPreventDuplicateInstances() {
+        let updateScript = GitHubUpdateManager.buildReplacementScript(
+            targetPID: 98693,
+            targetAppPath: "/Applications/Folio.app",
+            newAppPath: "/tmp/FolioUpdate/Folio.app",
+            stagingDirPath: "/tmp/FolioUpdate"
+        )
+        #expect(updateScript.contains("TARGET_PID=98693"))
+        #expect(updateScript.contains("kill -TERM \"$TARGET_PID\""))
+        #expect(updateScript.contains("kill -KILL \"$TARGET_PID\""))
+        #expect(updateScript.contains("/usr/bin/open \"$TARGET_APP\""))
+        #expect(!updateScript.contains("/usr/bin/open -n"))
+
+        let relaunchScript = SystemIntegrationManager.buildRelaunchScript(
+            targetPID: 32536,
+            appPath: "/Applications/Folio.app"
+        )
+        #expect(relaunchScript.contains("TARGET_PID=32536"))
+        #expect(relaunchScript.contains("kill -TERM \"$TARGET_PID\""))
+        #expect(relaunchScript.contains("/usr/bin/open \"$APP_PATH\""))
+        #expect(!relaunchScript.contains("/usr/bin/open -n"))
     }
 }
