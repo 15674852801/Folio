@@ -1354,6 +1354,8 @@ public final class GitHubUpdateManager {
         STAGING_DIR=\(shellQuote(stagingDirPath))
         PARENT_DIR="$(dirname "$TARGET_APP")"
         BACKUP_APP="${TARGET_APP}.folio-backup-$$"
+        BACKUP_CONTENTS="${TARGET_APP}.folio-contents-backup-$$"
+        LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
         # 1. Wait for current Folio process to exit cleanly (up to 8s), then escalate to SIGTERM/SIGKILL
         #    so an old instance with an open modal sheet can never linger or leave duplicate Dock icons.
@@ -1376,41 +1378,62 @@ public final class GitHubUpdateManager {
           fi
         fi
 
-        # 2. Atomic in-place replacement with automatic backup & rollback
+        # 2. Atomic in-place replacement with automatic backup & rollback.
+        #    When replacing an existing .app bundle, swap only `Contents/` inside the existing
+        #    `.app` wrapper so its APFS inode stays unchanged and macOS Dock's pinned tile keeps
+        #    matching `/Applications/Folio.app` instead of spawning a second tile in recent-apps.
         replace_direct() {
-          if [ -e "$TARGET_APP" ]; then
-            mv "$TARGET_APP" "$BACKUP_APP" || return 1
-          fi
-          if ! mv "$NEW_APP" "$TARGET_APP"; then
-            if [ -e "$BACKUP_APP" ]; then
-              mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+          if [ -d "$TARGET_APP/Contents" ] && [ -d "$NEW_APP/Contents" ]; then
+            mv "$TARGET_APP/Contents" "$BACKUP_CONTENTS" || return 1
+            if ! mv "$NEW_APP/Contents" "$TARGET_APP/Contents"; then
+              if [ -e "$BACKUP_CONTENTS" ]; then
+                mv "$BACKUP_CONTENTS" "$TARGET_APP/Contents" 2>/dev/null || true
+              fi
+              return 1
             fi
-            return 1
+            rm -rf "$BACKUP_CONTENTS" 2>/dev/null || true
+          else
+            if [ -e "$TARGET_APP" ]; then
+              mv "$TARGET_APP" "$BACKUP_APP" || return 1
+            fi
+            if ! mv "$NEW_APP" "$TARGET_APP"; then
+              if [ -e "$BACKUP_APP" ]; then
+                mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+              fi
+              return 1
+            fi
+            rm -rf "$BACKUP_APP" 2>/dev/null || true
           fi
-          rm -rf "$BACKUP_APP" 2>/dev/null || true
+          /usr/bin/touch "$TARGET_APP" 2>/dev/null || true
           /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
           return 0
         }
 
-        if [ -w "$PARENT_DIR" ] && { [ ! -e "$TARGET_APP" ] || [ -w "$TARGET_APP" ]; }; then
+        if [ -w "$PARENT_DIR" ] && { [ ! -e "$TARGET_APP" ] || { [ -w "$TARGET_APP" ] && { [ ! -e "$TARGET_APP/Contents" ] || [ -w "$TARGET_APP/Contents" ]; }; }; }; then
           replace_direct
           STATUS=$?
         else
           # Elevate via native macOS administrator authorization dialog when replacing protected directories (e.g. /Applications)
-          /usr/bin/osascript - "$TARGET_APP" "$NEW_APP" "$BACKUP_APP" <<'APPLESCRIPT'
+          /usr/bin/osascript - "$TARGET_APP" "$NEW_APP" "$BACKUP_APP" "$BACKUP_CONTENTS" <<'APPLESCRIPT'
         on run argv
           set targetApp to quoted form of item 1 of argv
           set newApp to quoted form of item 2 of argv
           set backupApp to quoted form of item 3 of argv
-          set cmd to "if [ -e " & targetApp & " ]; then /bin/mv " & targetApp & " " & backupApp & "; fi && if ! /bin/mv " & newApp & " " & targetApp & "; then [ -e " & backupApp & " ] && /bin/mv " & backupApp & " " & targetApp & "; exit 1; fi && /bin/rm -rf " & backupApp & " && (/usr/bin/xattr -dr com.apple.quarantine " & targetApp & " || true)"
+          set backupContents to quoted form of item 4 of argv
+          set targetContents to quoted form of ((item 1 of argv) & "/Contents")
+          set newContents to quoted form of ((item 2 of argv) & "/Contents")
+          set cmd to "if [ -d " & targetContents & " ] && [ -d " & newContents & " ]; then /bin/mv " & targetContents & " " & backupContents & " && if ! /bin/mv " & newContents & " " & targetContents & "; then [ -e " & backupContents & " ] && /bin/mv " & backupContents & " " & targetContents & "; exit 1; fi && /bin/rm -rf " & backupContents & "; else if [ -e " & targetApp & " ]; then /bin/mv " & targetApp & " " & backupApp & "; fi && if ! /bin/mv " & newApp & " " & targetApp & "; then [ -e " & backupApp & " ] && /bin/mv " & backupApp & " " & targetApp & "; exit 1; fi && /bin/rm -rf " & backupApp & "; fi && (/usr/bin/touch " & targetApp & " || true) && (/usr/bin/xattr -dr com.apple.quarantine " & targetApp & " || true)"
           do shell script cmd with administrator privileges
         end run
         APPLESCRIPT
           STATUS=$?
         fi
 
-        # 3. Relaunch Folio cleanly as a single instance and clean up temporary staging files
+        # 3. Refresh LaunchServices metadata, relaunch Folio as a single instance, and clean staging
         if [ "$STATUS" -eq 0 ]; then
+          if [ -x "$LSREGISTER" ]; then
+            "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
+          fi
           sleep 0.3
           /usr/bin/open "$TARGET_APP"
         fi

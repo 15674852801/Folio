@@ -9,7 +9,7 @@
 *纯 Swift 6 + SwiftUI & AppKit 混合架构 · 零第三方依赖 · 单/双栏 · 树状引导线 · 真正 `⌘X` 剪切 · 统一 VFS · 内嵌双向同步终端*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.1" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2.2-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.2" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.2.1` 现已正式发布！** 彻底修复内置热更新及权限重启时因模态弹窗导致旧版卡住转圈、Dock 出现双图标的问题，同时完整延续 `v1.2.0` 的**多云盘自动发现**、**三视图 Finder 级动态内联重命名**与**升级后完全磁盘访问权限 3 步一键重授引导**。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.2.1-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
+> **🎉 Folio `v1.2.2` 现已正式发布！** 优化原地热更新为**保留 `.app` 外壳 inode 的 `Contents/` 原子替换 + LaunchServices 缓存刷新**，彻底解决热更新重启后 macOS Dock 固定图标分离到右侧最近区的问题（延续 `v1.2.1` 防模态窗拒退与 `v1.2.0` 多云盘/动态内联重命名/权限重授引导）。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.2.2-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
 
 ---
 
@@ -204,7 +204,7 @@ flowchart TB
 ## 📥 下载与安装
 
 ### 1. 下载正式版安装包（推荐）
-1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.2.1-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
+1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.2.2-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
 2. 双击打开 DMG，将 `Folio.app` 拖入右侧的 **`/Applications`（应用程序）** 文件夹。
 3. **首次打开说明（非公证开源版）**：由于本开源发行版暂未使用 Apple Developer ID 公证，若首次启动遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次以下命令解除隔离属性后重新打开：
    ```bash

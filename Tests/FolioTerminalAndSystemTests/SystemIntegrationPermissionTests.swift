@@ -319,9 +319,9 @@ struct SystemIntegrationPermissionTests {
         #expect(Set(withUpdateFlag) == Set([101, 102, 103]))
     }
 
-    @Test("Hardened replacement and relaunch scripts escalate stuck PIDs and launch single instance without open -n")
+    @Test("Hardened replacement and relaunch scripts preserve .app inode, pass bash syntax check, and never use open -n")
     @MainActor
-    func replacementAndRelaunchScriptsPreventDuplicateInstances() {
+    func replacementAndRelaunchScriptsPreventDuplicateInstances() throws {
         let updateScript = GitHubUpdateManager.buildReplacementScript(
             targetPID: 98693,
             targetAppPath: "/Applications/Folio.app",
@@ -331,6 +331,9 @@ struct SystemIntegrationPermissionTests {
         #expect(updateScript.contains("TARGET_PID=98693"))
         #expect(updateScript.contains("kill -TERM \"$TARGET_PID\""))
         #expect(updateScript.contains("kill -KILL \"$TARGET_PID\""))
+        #expect(updateScript.contains("mv \"$TARGET_APP/Contents\" \"$BACKUP_CONTENTS\""))
+        #expect(updateScript.contains("mv \"$NEW_APP/Contents\" \"$TARGET_APP/Contents\""))
+        #expect(updateScript.contains("\"$LSREGISTER\" -f \"$TARGET_APP\""))
         #expect(updateScript.contains("/usr/bin/open \"$TARGET_APP\""))
         #expect(!updateScript.contains("/usr/bin/open -n"))
 
@@ -342,5 +345,63 @@ struct SystemIntegrationPermissionTests {
         #expect(relaunchScript.contains("kill -TERM \"$TARGET_PID\""))
         #expect(relaunchScript.contains("/usr/bin/open \"$APP_PATH\""))
         #expect(!relaunchScript.contains("/usr/bin/open -n"))
+
+        // Verify both generated scripts pass `bash -n` syntax validation cleanly
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FolioScriptCheck-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for (name, script) in [("update.sh", updateScript), ("relaunch.sh", relaunchScript)] {
+            let fileURL = tempDir.appendingPathComponent(name)
+            try script.write(to: fileURL, atomically: true, encoding: .utf8)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = ["-n", fileURL.path]
+            try proc.run()
+            proc.waitUntilExit()
+            #expect(proc.terminationStatus == 0, "Generated \(name) failed bash -n syntax validation")
+        }
+
+        // End-to-end verification that swapping `Contents/` preserves the outer `.app` APFS inode
+        let targetApp = tempDir.appendingPathComponent("Folio.app", isDirectory: true)
+        let targetContents = targetApp.appendingPathComponent("Contents", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("staging", isDirectory: true)
+        let newApp = stagingDir.appendingPathComponent("Folio.app", isDirectory: true)
+        let newContents = newApp.appendingPathComponent("Contents", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: targetContents, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: newContents, withIntermediateDirectories: true)
+        try Data("v1.2.1".utf8).write(to: targetContents.appendingPathComponent("version.txt"))
+        try Data("v1.2.2".utf8).write(to: newContents.appendingPathComponent("version.txt"))
+
+        let inodeBefore = (try FileManager.default.attributesOfItem(atPath: targetApp.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(inodeBefore != nil)
+
+        // Execute generated replacement script with `/usr/bin/open` & `lsregister` replaced by no-op
+        // so we test the real bash replacement block without opening GUI windows or touching LaunchServices.
+        let dryRunScript = GitHubUpdateManager.buildReplacementScript(
+            targetPID: 999_999,
+            targetAppPath: targetApp.path,
+            newAppPath: newApp.path,
+            stagingDirPath: stagingDir.path
+        )
+        .replacingOccurrences(of: "/usr/bin/open \"$TARGET_APP\"", with: "true")
+        .replacingOccurrences(of: "\"$LSREGISTER\" -f \"$TARGET_APP\"", with: "true")
+
+        let dryRunURL = tempDir.appendingPathComponent("run-replace.sh")
+        try dryRunScript.write(to: dryRunURL, atomically: true, encoding: .utf8)
+        let runner = Process()
+        runner.executableURL = URL(fileURLWithPath: "/bin/bash")
+        runner.arguments = [dryRunURL.path]
+        try runner.run()
+        runner.waitUntilExit()
+        #expect(runner.terminationStatus == 0)
+
+        let inodeAfter = (try FileManager.default.attributesOfItem(atPath: targetApp.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        #expect(inodeAfter == inodeBefore)
+        let replacedVersion = try String(contentsOf: targetContents.appendingPathComponent("version.txt"), encoding: .utf8)
+        #expect(replacedVersion == "v1.2.2")
+        #expect(!FileManager.default.fileExists(atPath: stagingDir.path))
     }
 }

@@ -4,6 +4,16 @@
 
 ---
 
+## v1.2.2 (2026-12-03)
+
+**热更新 Dock 固定图标原地保活优化版本！** 彻底解决热更新替换 `/Applications/Folio.app` 后，因外层 `.app` 目录 inode 变更导致 macOS Dock 把新启动的应用放到右侧最近区、出现左右两个图标的问题。
+
+### ⚓ 保留 `.app` 外壳 inode 的原子热替换（`GitHubUpdateManager`）
+- **仅原子替换 `Contents/` 子目录**：替换已有 `Folio.app` 时保留外层 `/Applications/Folio.app` 目录本身（APFS inode 完全不变），普通权限路径与管理员提权路径均同步支持失败自动回滚，使 Dock 左侧固定图标（`persistent-apps`）继续精准匹配运行中进程；
+- **重启前刷新 LaunchServices 元数据**：替换完成后自动 `touch` 更新包时间戳、清理隔离属性并执行 `lsregister -f` 刷新注册缓存，随后以单实例 `/usr/bin/open` 拉起新版，保证 Dock 小黑点稳稳亮在左侧原位置。
+
+---
+
 ## v1.2.1 (2026-12-03)
 
 **热更新平滑重启稳定性专项修复版本！** 彻底解决从更新弹窗执行原地热更新或从权限引导弹窗重启时，因模态 Sheet 阻止旧进程退出而导致的旧窗口卡死转圈与 Dock 出现双 Folio 图标问题。

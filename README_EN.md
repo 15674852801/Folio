@@ -9,7 +9,7 @@
 *Pure Swift 6 · SwiftUI + AppKit Hybrid · Zero Third-Party Dependencies · Dual-Pane · Tree Guides · True `⌘X` Cut · Unified VFS · Synced PTY Terminal*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.1" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2.2-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.2" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.2.1` is out!** Fixes the modal-sheet quit block during in-app hot updates and permission relaunches so old instances exit cleanly with zero duplicate Dock icons, building on `v1.2.0`'s **automatic multi-cloud discovery**, **Finder-style dynamic inline rename**, and **post-update Full Disk Access guidance**. Grab `Folio-v1.2.1-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
+> **🎉 Folio `v1.2.2` is out!** Upgrades the in-app updater to **atomically swap `Contents/` in place while preserving the outer `.app` APFS inode** plus LaunchServices refresh, keeping your pinned Dock icon in place across updates (building on `v1.2.1`'s clean sheet-safe relaunch and `v1.2.0`'s cloud drives, inline rename, and post-update FDA guidance). Grab `Folio-v1.2.2-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
 
 ---
 
@@ -168,7 +168,7 @@ flowchart TB
 ## 📥 Download & Install
 
 ### 1. Download Official Release (Recommended)
-1. Grab `Folio-v1.2.1-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
+1. Grab `Folio-v1.2.2-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
 2. Open the DMG and drag `Folio.app` into **`/Applications`**.
 3. **First-launch note (non-notarized open-source build)**: Because this release is ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may warn on first launch. Clear the quarantine attribute once and open Folio normally:
    ```bash
