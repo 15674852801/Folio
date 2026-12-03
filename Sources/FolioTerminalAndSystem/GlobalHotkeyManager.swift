@@ -286,12 +286,14 @@ public final class GlobalHotkeyManager {
     /// Brings Folio to the foreground and un-minimizes/raises its main window.
     public func summonApplicationToFront() {
         guard let app = NSApp else { return }
+        app.unhide(nil)
         app.activate(ignoringOtherApps: true)
-        if let mainWindow = app.windows.first(where: { $0.canBecomeMain }) {
+        if let mainWindow = MainBrowserWindowMatcher.selectBestWindow(from: app.windows) {
             if mainWindow.isMiniaturized {
                 mainWindow.deminiaturize(nil)
             }
             mainWindow.makeKeyAndOrderFront(nil)
+            mainWindow.orderFrontRegardless()
         }
     }
 }

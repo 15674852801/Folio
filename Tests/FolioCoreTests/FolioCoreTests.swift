@@ -549,6 +549,174 @@ struct FolioCoreTests {
         }
     }
 
+    // MARK: - 6. Cloud Drive Auto-Discovery, Custom Store & Mounted Virtual Volume Helpers
+
+    @Test("CloudDriveManager discovers iCloud, CloudStorage multi-accounts, and deduplicates classic sync folders")
+    func cloudDriveAutoDiscoveryAndDeduplication() throws {
+        try withTempDirectorySync { fakeHome in
+            let fm = FileManager.default
+            let iCloudDir = fakeHome.appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+            let cloudStorage = fakeHome.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+            let gdrivePersonal = cloudStorage.appendingPathComponent("GoogleDrive-alice@gmail.com", isDirectory: true)
+            let gdriveWork = cloudStorage.appendingPathComponent("GoogleDrive-bob@company.com", isDirectory: true)
+            let oneDrivePersonal = cloudStorage.appendingPathComponent("OneDrive-Personal", isDirectory: true)
+            let dropboxCloud = cloudStorage.appendingPathComponent("Dropbox", isDirectory: true)
+            let boxCloud = cloudStorage.appendingPathComponent("Box-Box", isDirectory: true)
+            let nextcloud = cloudStorage.appendingPathComponent("Nextcloud-home", isDirectory: true)
+            let nutstoreClassic = fakeHome.appendingPathComponent("Nutstore Files", isDirectory: true)
+
+            for dir in [iCloudDir, gdrivePersonal, gdriveWork, oneDrivePersonal, dropboxCloud, boxCloud, nextcloud, nutstoreClassic] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            // Symlink classic ~/Dropbox -> ~/Library/CloudStorage/Dropbox (must NOT duplicate)
+            try fm.createSymbolicLink(
+                at: fakeHome.appendingPathComponent("Dropbox"),
+                withDestinationURL: dropboxCloud
+            )
+
+            let discovered = CloudDriveManager.discoverSystemCloudDrives(homeDirectory: fakeHome)
+
+            // iCloud Drive appears first
+            #expect(discovered.first?.kind == .iCloud)
+            #expect(discovered.first?.name == "iCloud Drive")
+
+            // Multi-account Google Drive disambiguated cleanly
+            let gdrives = discovered.filter { $0.kind == .googleDrive }
+            #expect(gdrives.count == 2)
+            #expect(Set(gdrives.map(\.name)) == Set(["Google Drive (alice@gmail.com)", "Google Drive (bob@company.com)"]))
+
+            // Single-account providers & generic CloudStorage providers
+            #expect(discovered.contains(where: { $0.kind == .oneDrive && $0.name == "OneDrive" }))
+            #expect(discovered.filter { $0.kind == .dropbox }.count == 1)
+            #expect(discovered.contains(where: { $0.kind == .box && $0.name == "Box" }))
+            #expect(discovered.contains(where: { $0.name == "Nextcloud" && $0.subtitle == "home" }))
+
+            // Classic fallback folder picked up when not present in CloudStorage
+            #expect(discovered.contains(where: { $0.kind == .jianguoyun && $0.name == "坚果云" }))
+        }
+    }
+
+    @Test("CustomCloudDriveStore CRUD persistence and MountedVolume virtual capacity formatting")
+    func customCloudDriveStoreAndVirtualVolumeCapacity() throws {
+        try withTempDirectorySync { tempRoot in
+            let storeFile = tempRoot.appendingPathComponent("cloud-drives.json")
+            let store = CustomCloudDriveStore(storageURL: storeFile)
+            #expect(store.allDrives().isEmpty)
+
+            let gdriveDir = tempRoot.appendingPathComponent("MyGoogleDrive", isDirectory: true)
+            try FileManager.default.createDirectory(at: gdriveDir, withIntermediateDirectories: true)
+
+            var custom = CloudDriveItem(
+                id: "custom:gdrive",
+                name: "我的 Google 云盘",
+                uri: FileURI.fileURL(gdriveDir),
+                kind: .googleDrive,
+                source: .custom
+            )
+            try store.upsert(custom)
+            #expect(store.allDrives().count == 1)
+            #expect(store.drive(id: custom.id)?.isAvailable == true)
+
+            custom.name = "Google 工作空间"
+            try store.upsert(custom)
+
+            let reloaded = CustomCloudDriveStore(storageURL: storeFile)
+            #expect(reloaded.allDrives().count == 1)
+            #expect(reloaded.drive(id: custom.id)?.name == "Google 工作空间")
+
+            try reloaded.remove(id: custom.id)
+            #expect(CustomCloudDriveStore(storageURL: storeFile).allDrives().isEmpty)
+
+            // Virtual mounted cloud drive (0/0 capacity, e.g. 115Mac) must not show misleading "0 KB"
+            let virtualMount = MountedVolume(
+                id: "/Volumes/115Mac",
+                name: "115Mac",
+                uri: FileURI.file("/Volumes/115Mac"),
+                isInternal: false,
+                isRemovable: false,
+                isEjectable: false,
+                isNetworkVolume: true,
+                totalCapacity: 0,
+                availableCapacity: 0
+            )
+            #expect(virtualMount.formattedAvailableSpace == nil)
+
+            // Real full volume (totalCapacity > 0, availableCapacity == 0) still reports capacity
+            let realFullDisk = MountedVolume(
+                id: "/Volumes/FullSSD",
+                name: "FullSSD",
+                uri: FileURI.file("/Volumes/FullSSD"),
+                isInternal: false,
+                isRemovable: true,
+                isEjectable: true,
+                isNetworkVolume: false,
+                totalCapacity: 500_000_000_000,
+                availableCapacity: 0
+            )
+            #expect(realFullDisk.formattedAvailableSpace != nil)
+
+            // Trash capability detection
+            #expect(VolumeManager.supportsTrash(for: FileURI.fileURL(gdriveDir)))
+            #expect(!VolumeManager.supportsTrash(for: FileURI.remote(scheme: .sftp, host: "srv", path: "/a")))
+
+            // HiddenSystemCloudDriveStore persistence & discovery filtering
+            let hiddenFile = tempRoot.appendingPathComponent("hidden-cloud-drives.json")
+            let hiddenStore = HiddenSystemCloudDriveStore(storageURL: hiddenFile)
+            #expect(hiddenStore.hiddenIDs().isEmpty)
+            try hiddenStore.hide(id: "system:cloudstorage:OneDrive-Personal")
+            #expect(hiddenStore.isHidden(id: "system:cloudstorage:OneDrive-Personal"))
+            let reloadedHidden = HiddenSystemCloudDriveStore(storageURL: hiddenFile)
+            #expect(reloadedHidden.isHidden(id: "system:cloudstorage:OneDrive-Personal"))
+
+            let fakeHome = tempRoot.appendingPathComponent("fake-home", isDirectory: true)
+            let oneDriveDir = fakeHome.appendingPathComponent("Library/CloudStorage/OneDrive-Personal", isDirectory: true)
+            let gdriveDir2 = fakeHome.appendingPathComponent("Library/CloudStorage/GoogleDrive-me@gmail.com", isDirectory: true)
+            try FileManager.default.createDirectory(at: oneDriveDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: gdriveDir2, withIntermediateDirectories: true)
+
+            let filtered = CloudDriveManager.discoverSystemCloudDrives(
+                homeDirectory: fakeHome,
+                excludingIDs: reloadedHidden.hiddenIDs()
+            )
+            #expect(!filtered.contains(where: { $0.kind == .oneDrive }))
+            #expect(filtered.contains(where: { $0.kind == .googleDrive }))
+
+            try reloadedHidden.unhide(id: "system:cloudstorage:OneDrive-Personal")
+            let restored = CloudDriveManager.discoverSystemCloudDrives(
+                homeDirectory: fakeHome,
+                excludingIDs: reloadedHidden.hiddenIDs()
+            )
+            #expect(restored.contains(where: { $0.kind == .oneDrive }))
+        }
+    }
+
+    @Test("RemoteFileProvider disconnect cleans up per-bookmark caches and sessions")
+    func remoteFileProviderDisconnectCleansResources() async throws {
+        let bookmark = RemoteBookmark(
+            name: "Temp SFTP",
+            protocolType: .sftp,
+            host: "127.0.0.1"
+        )
+        let fm = FileManager.default
+        let sftpDir = fm.temporaryDirectory
+            .appendingPathComponent("FolioSFTPCache", isDirectory: true)
+            .appendingPathComponent(bookmark.id.uuidString, isDirectory: true)
+        let previewDir = fm.temporaryDirectory
+            .appendingPathComponent("FolioPreviewCache", isDirectory: true)
+            .appendingPathComponent(bookmark.id.uuidString, isDirectory: true)
+        try fm.createDirectory(at: sftpDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: previewDir, withIntermediateDirectories: true)
+        try Data("cached".utf8).write(to: sftpDir.appendingPathComponent("test.txt"))
+        try Data("preview".utf8).write(to: previewDir.appendingPathComponent("img.png"))
+
+        let provider = RemoteFileProvider(scheme: .sftp)
+        await provider.disconnect(bookmark: bookmark)
+
+        #expect(!fm.fileExists(atPath: sftpDir.path))
+        #expect(!fm.fileExists(atPath: previewDir.path))
+        #expect(!provider.hasActiveSession(for: bookmark.id))
+    }
+
     // MARK: - Helpers
 
     private func runProcess(executable: String, arguments: [String], currentDirectory: URL? = nil) throws -> Int32 {

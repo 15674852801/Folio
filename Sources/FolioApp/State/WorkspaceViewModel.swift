@@ -325,15 +325,26 @@ public final class WorkspaceViewModel {
     public var sidebarTreeRoots: [SidebarTreeNode] = []
     public var favorites: [FavoriteItem] = []
     public var volumes: [MountedVolume] = []
-    public var iCloudURI: FileURI?
+    public var systemCloudDrives: [CloudDriveItem] = []
+    public var hiddenSystemCloudDrives: [CloudDriveItem] = []
+    public var customCloudDrives: [CloudDriveItem] = []
     public var remoteBookmarks: [RemoteBookmark] = []
+    public var connectedRemoteIDs: Set<UUID> = []
+
+    /// Convenience accessor for iCloud Drive URI among detected system cloud drives.
+    public var iCloudURI: FileURI? {
+        systemCloudDrives.first(where: { $0.kind == .iCloud })?.uri
+    }
 
     // Modals, Popovers & Toast
     public var showCommandPalette: Bool = false
     public var showTransferPopover: Bool = false
     public var batchRenameTargetItems: [FileItem]? = nil
+    public var showCloudDriveSheet: Bool = false
+    public var editingCloudDrive: CloudDriveItem? = nil
     public var showRemoteSheet: Bool = false
     public var showUpdateSheet: Bool = false
+    public var showPostUpdatePermissionSheet: Bool = false
     public var editingRemoteBookmark: RemoteBookmark? = nil
     public var toastMessage: String? = nil
 
@@ -342,6 +353,9 @@ public final class WorkspaceViewModel {
 
     @ObservationIgnored
     private var volumeWatchTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var cloudWatchTask: Task<Void, Never>?
 
     @ObservationIgnored
     private var toastDismissTask: Task<Void, Never>?
@@ -396,10 +410,19 @@ public final class WorkspaceViewModel {
         // Kick off initial directory load
         firstTab.leftPane.navigate(to: startURI, recordHistory: false)
 
-        // Silently check GitHub Releases 3s after launch (disabled during headless --snapshot / --dump-tree diagnostics)
+        // Silently check GitHub Releases 3s after launch & present post-update FDA re-auth guidance
+        // when macOS invalidated ad-hoc TCC permissions across an upgrade (disabled during headless diagnostics).
         let launchArgs = ProcessInfo.processInfo.arguments
         let isDiagnosticLaunch = launchArgs.contains("--snapshot") || launchArgs.contains("--dump-tree")
         if !isDiagnosticLaunch {
+            if systemIntegration.shouldPresentPostUpdatePermissionSheet {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 550_000_000)
+                    guard let self, self.systemIntegration.shouldPresentPostUpdatePermissionSheet else { return }
+                    self.showPostUpdatePermissionSheet = true
+                }
+            }
+
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self else { return }
@@ -415,6 +438,31 @@ public final class WorkspaceViewModel {
             Task { [weak self] in
                 guard let self else { return }
                 await self.updateManager.checkForUpdates(userInitiated: true)
+            }
+        }
+    }
+
+    public func openPostUpdatePermissionSheet() {
+        summonOrOpenMainWindow()
+        _ = systemIntegration.refreshFullDiskAccessStatus()
+        showPostUpdatePermissionSheet = true
+    }
+
+    public func dismissPostUpdatePermissionSheet() {
+        systemIntegration.dismissPostUpdatePermissionSheet()
+        showPostUpdatePermissionSheet = false
+    }
+
+    public func handleAppDidBecomeActiveForPermissions() {
+        guard systemIntegration.needsPostUpdatePermissionAttention || showPostUpdatePermissionSheet else {
+            return
+        }
+        let wasAttentionNeeded = systemIntegration.needsPostUpdatePermissionAttention
+        let status = systemIntegration.refreshFullDiskAccessStatus()
+        if status.isGranted {
+            showPostUpdatePermissionSheet = false
+            if wasAttentionNeeded {
+                showToast("完全磁盘访问权限已恢复生效")
             }
         }
     }
@@ -449,8 +497,11 @@ public final class WorkspaceViewModel {
     public var currentVolumeFreeSpaceText: String? {
         let curPath = activePane.currentURI.isLocal ? activePane.currentURI.path : "/"
         let sorted = volumes.sorted { $0.uri.path.count > $1.uri.path.count }
-        if let matched = sorted.first(where: { curPath.hasPrefix($0.uri.path) }),
-           let free = matched.formattedAvailableSpace {
+        if let matched = sorted.first(where: { vol in
+            let vp = vol.uri.path
+            return curPath == vp || curPath.hasPrefix(vp == "/" ? "/" : vp + "/")
+        }) {
+            guard let free = matched.formattedAvailableSpace else { return nil }
             return "\(matched.name) 剩余 \(free)"
         }
         return volumes.first?.formattedAvailableSpace.map { "可用 \($0)" }
@@ -592,36 +643,22 @@ public final class WorkspaceViewModel {
 
     // MARK: - Window Summon & External NSFileViewer Reveal Support
 
-    /// Brings an existing main browser window to front, or recreates the SwiftUI `main-browser`
-    /// WindowGroup scene when the user previously closed all windows while Folio stayed alive in the Dock.
+    /// Brings an existing main browser window (visible or minimized in the Dock) to front,
+    /// or reopens the SwiftUI `main-browser` Window scene when the user previously closed
+    /// the window while Folio stayed alive in the Dock.
     @discardableResult
     public func summonOrOpenMainWindow() -> Bool {
         NSApp.unhide(nil)
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate()
 
-        let isUsableMainBrowserWindow: (NSWindow) -> Bool = { window in
-            guard window.canBecomeMain else { return false }
-            let ident = window.identifier?.rawValue ?? ""
-            if ident.localizedCaseInsensitiveContains("settings")
-                || window.className.localizedCaseInsensitiveContains("settings")
-                || window.className.localizedCaseInsensitiveContains("StatusBar") {
-                return false
-            }
-            guard window.isVisible || window.isMiniaturized else { return false }
-            return ident.contains("main-browser") || window.frame.width >= 400
-        }
-
-        let existingMain = NSApp.windows.first(where: { window in
-            isUsableMainBrowserWindow(window) && (window.identifier?.rawValue.contains("main-browser") == true)
-        }) ?? NSApp.windows.first(where: isUsableMainBrowserWindow)
-
-        if let win = existingMain {
+        if let win = MainBrowserWindowMatcher.selectBestWindow(from: NSApp.windows) {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }
             win.makeKeyAndOrderFront(nil)
             win.orderFrontRegardless()
+            NSApp.activate()
             return true
         }
 
@@ -631,9 +668,13 @@ public final class WorkspaceViewModel {
                 NSApp.unhide(nil)
                 NSRunningApplication.current.activate(options: [.activateAllWindows])
                 NSApp.activate()
-                if let win = NSApp.windows.first(where: isUsableMainBrowserWindow) {
+                if let win = MainBrowserWindowMatcher.selectBestWindow(from: NSApp.windows) {
+                    if win.isMiniaturized {
+                        win.deminiaturize(nil)
+                    }
                     win.makeKeyAndOrderFront(nil)
                     win.orderFrontRegardless()
+                    NSApp.activate()
                 }
             }
             return true
@@ -880,14 +921,55 @@ public final class WorkspaceViewModel {
         guard !items.isEmpty else { return }
         Task {
             do {
-                _ = try await self.undoManager.performTrash(uris: items.map(\.uri))
+                let records = try await self.undoManager.performTrash(uris: items.map(\.uri))
                 await MainActor.run {
                     self.reloadAllVisiblePanes()
-                    self.showToast("已移至废纸篓（\(items.count) 项，按 ⌘Z 可撤销）")
+                    if records.count == items.count {
+                        self.showToast("已移至废纸篓（\(items.count) 项，按 ⌘Z 可撤销）")
+                    } else {
+                        self.showToast("已移至废纸篓（\(items.count) 项）")
+                    }
+                }
+            } catch TransferError.trashNotSupportedOnVolume(let volumeName, let unsupportedURIs) {
+                await MainActor.run {
+                    self.reloadAllVisiblePanes()
+                    self.confirmAndDeleteFromTrashlessVolume(
+                        uris: unsupportedURIs,
+                        volumeName: volumeName
+                    )
                 }
             } catch {
                 await MainActor.run {
                     self.showToast("移至废纸篓失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func confirmAndDeleteFromTrashlessVolume(uris: [FileURI], volumeName: String) {
+        guard !uris.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = uris.count == 1
+            ? "宗卷「\(volumeName)」不支持废纸篓，是否立即删除「\(uris[0].lastPathComponent)」？"
+            : "宗卷「\(volumeName)」不支持废纸篓，是否立即删除这 \(uris.count) 个项目？"
+        alert.informativeText = "该挂载卷宗没有系统废纸篓。选择「立即删除」将直接从挂载盘中删除项目，无法通过 ⌘Z 撤销（部分网盘可在其网页端回收站中找回）。"
+        alert.addButton(withTitle: "立即删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        Task {
+            do {
+                for uri in uris {
+                    try await self.router.deletePermanently(itemAt: uri)
+                }
+                await MainActor.run {
+                    self.reloadAllVisiblePanes()
+                    self.showToast("已从「\(volumeName)」删除 \(uris.count) 项")
+                }
+            } catch {
+                await MainActor.run {
+                    self.showToast("删除失败：\(error.localizedDescription)")
                 }
             }
         }
@@ -992,8 +1074,10 @@ public final class WorkspaceViewModel {
 
     public func toggleTag(_ tag: TagColor, on items: [FileItem]) {
         guard !items.isEmpty else { return }
+        let localItems = items.filter { $0.uri.isLocal }
+        guard !localItems.isEmpty else { return }
         var updatedCount = 0
-        for item in items where item.uri.isLocal {
+        for item in localItems {
             if (try? FinderTagManager.toggleTag(tag, for: item.uri)) != nil {
                 updatedCount += 1
             }
@@ -1001,6 +1085,8 @@ public final class WorkspaceViewModel {
         if updatedCount > 0 {
             reloadAllVisiblePanes()
             showToast("已更新「\(tag.localizedName)」标签")
+        } else {
+            showToast("当前卷宗不支持写入 macOS 原生标签")
         }
     }
 
@@ -1063,7 +1149,85 @@ public final class WorkspaceViewModel {
         terminalSession.syncDirectory(to: activePane.currentURI)
     }
 
-    // MARK: - Volumes, Favorites & Remote Bookmarks
+    // MARK: - Volumes, Cloud Drives, Favorites & Remote Bookmarks
+
+    public func refreshCloudDrives(showFeedback: Bool = false) {
+        let allDetected = CloudDriveManager.discoverSystemCloudDrives()
+        applyDiscoveredSystemCloudDrives(allDetected)
+        customCloudDrives = CustomCloudDriveStore.shared.allDrives()
+        if showFeedback {
+            let count = systemCloudDrives.count + customCloudDrives.count
+            showToast("已刷新云盘列表（显示 \(count) 个云空间）")
+        }
+    }
+
+    private func applyDiscoveredSystemCloudDrives(_ allDetected: [CloudDriveItem]) {
+        let hiddenIDs = HiddenSystemCloudDriveStore.shared.hiddenIDs()
+        let visible = allDetected.filter { !hiddenIDs.contains($0.id) }
+        let hidden = allDetected.filter { hiddenIDs.contains($0.id) }
+        if systemCloudDrives != visible {
+            systemCloudDrives = visible
+        }
+        if hiddenSystemCloudDrives != hidden {
+            hiddenSystemCloudDrives = hidden
+        }
+    }
+
+    public func hideSystemCloudDrive(_ drive: CloudDriveItem) {
+        do {
+            try HiddenSystemCloudDriveStore.shared.hide(id: drive.id)
+            applyDiscoveredSystemCloudDrives(CloudDriveManager.discoverSystemCloudDrives())
+            showToast("已从侧边栏移除「\(drive.name)」（不删除本地文件，可在「+」中恢复）")
+        } catch {
+            showToast("移除云盘失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func restoreSystemCloudDrive(_ drive: CloudDriveItem) {
+        do {
+            try HiddenSystemCloudDriveStore.shared.unhide(id: drive.id)
+            applyDiscoveredSystemCloudDrives(CloudDriveManager.discoverSystemCloudDrives())
+            showToast("已恢复「\(drive.name)」到侧边栏")
+        } catch {
+            showToast("恢复云盘失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func restoreAllHiddenSystemCloudDrives() {
+        do {
+            try HiddenSystemCloudDriveStore.shared.clearAll()
+            applyDiscoveredSystemCloudDrives(CloudDriveManager.discoverSystemCloudDrives())
+            showToast("已恢复全部已隐藏的系统云盘")
+        } catch {
+            showToast("恢复失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func saveCustomCloudDrive(_ drive: CloudDriveItem) {
+        do {
+            try CustomCloudDriveStore.shared.upsert(drive)
+            customCloudDrives = CustomCloudDriveStore.shared.allDrives()
+            if drive.isAvailable {
+                activePane.activeTagFilter = nil
+                activePane.navigate(to: drive.uri, recordHistory: true)
+                showToast("已添加云盘「\(drive.name)」")
+            } else {
+                showToast("已保存云盘「\(drive.name)」（当前路径尚未挂载）")
+            }
+        } catch {
+            showToast("保存自定义云盘失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func deleteCustomCloudDrive(_ drive: CloudDriveItem) {
+        do {
+            try CustomCloudDriveStore.shared.remove(id: drive.id)
+            customCloudDrives = CustomCloudDriveStore.shared.allDrives()
+            showToast("已移除云盘「\(drive.name)」")
+        } catch {
+            showToast("移除云盘失败：\(error.localizedDescription)")
+        }
+    }
 
     public func ejectVolume(_ volume: MountedVolume) {
         Task {
@@ -1071,6 +1235,7 @@ public final class WorkspaceViewModel {
                 try await VolumeManager.eject(volumeURI: volume.uri)
                 await MainActor.run {
                     self.volumes = VolumeManager.mountedVolumes()
+                    self.syncConnectedSMBRemotes()
                     self.showToast("已安全推出「\(volume.name)」")
                 }
             } catch {
@@ -1093,12 +1258,98 @@ public final class WorkspaceViewModel {
     }
 
     public func deleteRemoteBookmark(_ bookmark: RemoteBookmark) {
+        if connectedRemoteIDs.contains(bookmark.id) {
+            disconnectRemoteBookmark(bookmark, silent: true)
+        }
         do {
             try RemoteBookmarkStore.shared.remove(id: bookmark.id)
             remoteBookmarks = RemoteBookmarkStore.shared.allBookmarks()
             showToast("已删除远程连接「\(bookmark.name)」")
         } catch {
             showToast("删除失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Disconnects a remote bookmark: cancels active jobs & pane loads, leaves remote panes cleanly,
+    /// tears down pooled TCP/TLS URLSessions, unmounts SMB shares, and clears temporary caches.
+    public func disconnectRemoteBookmark(_ bookmark: RemoteBookmark, silent: Bool = false) {
+        let hostID = bookmark.id.uuidString
+
+        // 1. Cancel any active/queued transfer jobs referencing this remote bookmark.
+        for job in transferEngine.activeJobs {
+            let matchesSource = job.sourceURIs.contains { $0.isRemote && $0.host == hostID }
+            let matchesDest = job.destinationDirectory.isRemote && job.destinationDirectory.host == hostID
+            if matchesSource || matchesDest {
+                transferEngine.cancel(jobID: job.id)
+            }
+        }
+
+        // 2. Detach all panes across all tabs browsing this remote and free their item buffers.
+        var detachedAny = false
+        for tab in tabs {
+            if tab.leftPane.detachFromRemoteHost(hostID, fallbackURI: .homeDirectory) {
+                detachedAny = true
+            }
+            if tab.rightPane.detachFromRemoteHost(hostID, fallbackURI: .homeDirectory) {
+                detachedAny = true
+            }
+        }
+        if detachedAny && QuickLookController.shared.isPanelVisible {
+            QuickLookController.shared.closePreview()
+        }
+
+        connectedRemoteIDs.remove(bookmark.id)
+
+        // 3. Tear down network sessions, unmount SMB volume, and purge temp caches asynchronously.
+        let router = self.router
+        Task { [weak self] in
+            await router.disconnectRemote(bookmark: bookmark)
+            await MainActor.run {
+                guard let self else { return }
+                self.volumes = VolumeManager.mountedVolumes()
+                self.syncExternalVolumeTreeNodes()
+                if !silent {
+                    self.showToast("已断开「\(bookmark.name)」并释放连接资源")
+                }
+            }
+        }
+    }
+
+    public func disconnectAllRemoteBookmarks() {
+        let targets = remoteBookmarks.filter { connectedRemoteIDs.contains($0.id) }
+        guard !targets.isEmpty else {
+            showToast("当前没有已连接的远程服务器")
+            return
+        }
+        for bookmark in targets {
+            disconnectRemoteBookmark(bookmark, silent: true)
+        }
+        showToast("已断开全部 \(targets.count) 个远程连接并释放资源")
+    }
+
+    private func markRemoteConnected(for uri: FileURI) {
+        guard uri.isRemote, let host = uri.host else { return }
+        if let uuid = UUID(uuidString: host), remoteBookmarks.contains(where: { $0.id == uuid }) {
+            connectedRemoteIDs.insert(uuid)
+        } else if let matched = remoteBookmarks.first(where: { $0.host == host || $0.name == host }) {
+            connectedRemoteIDs.insert(matched.id)
+        }
+    }
+
+    private func syncConnectedSMBRemotes() {
+        for bm in remoteBookmarks where bm.protocolType == .smb {
+            if RemoteFileProvider.mountedSMBVolumeURL(for: bm) != nil {
+                connectedRemoteIDs.insert(bm.id)
+            } else {
+                // Only clear SMB connected bit if no pane is actively viewing it
+                let stillOpen = tabs.contains {
+                    ($0.leftPane.currentURI.isRemote && $0.leftPane.currentURI.host == bm.id.uuidString) ||
+                    ($0.rightPane.currentURI.isRemote && $0.rightPane.currentURI.host == bm.id.uuidString)
+                }
+                if !stillOpen {
+                    connectedRemoteIDs.remove(bm.id)
+                }
+            }
         }
     }
 
@@ -1254,6 +1505,27 @@ public final class WorkspaceViewModel {
             },
 
             PaletteCommand(
+                id: "cmd.addCloudDrive",
+                title: "添加自定义云盘 / 同步目录…",
+                subtitle: "Google Drive、OneDrive、115、rclone 或任意挂载目录",
+                category: "云盘",
+                symbolName: "cloud.fill"
+            ) { [weak self] in
+                self?.editingCloudDrive = nil
+                self?.showCloudDriveSheet = true
+            },
+
+            PaletteCommand(
+                id: "cmd.refreshCloudDrives",
+                title: "重新扫描系统已安装的云盘",
+                subtitle: "检测 iCloud Drive 与 ~/Library/CloudStorage",
+                category: "云盘",
+                symbolName: "arrow.clockwise.icloud"
+            ) { [weak self] in
+                self?.refreshCloudDrives(showFeedback: true)
+            },
+
+            PaletteCommand(
                 id: "cmd.addRemote",
                 title: "添加远程连接 (SFTP / WebDAV / S3 / SMB)…",
                 category: "远程",
@@ -1301,17 +1573,68 @@ public final class WorkspaceViewModel {
             })
         }
 
+        // Quick-jump to Cloud Drives
+        for drive in systemCloudDrives + customCloudDrives {
+            list.append(PaletteCommand(
+                id: "cloud.\(drive.id)",
+                title: "前往云盘：\(drive.name)",
+                subtitle: drive.uri.displayPath,
+                category: "位置与云盘",
+                symbolName: drive.symbolName
+            ) { [weak self] in
+                self?.activePane.activeTagFilter = nil
+                self?.activePane.navigate(to: drive.uri, recordHistory: true)
+            })
+        }
+
+        // Restore hidden system cloud drives if any
+        if !hiddenSystemCloudDrives.isEmpty {
+            list.append(PaletteCommand(
+                id: "cmd.restoreHiddenCloudDrives",
+                title: "恢复已隐藏的系统云盘（\(hiddenSystemCloudDrives.count) 个）",
+                subtitle: hiddenSystemCloudDrives.map(\.name).joined(separator: "、"),
+                category: "云盘",
+                symbolName: "arrow.uturn.backward.circle"
+            ) { [weak self] in
+                self?.restoreAllHiddenSystemCloudDrives()
+            })
+        }
+
+        // Disconnect active remote connections
+        if !connectedRemoteIDs.isEmpty {
+            list.append(PaletteCommand(
+                id: "cmd.disconnectAllRemotes",
+                title: "断开全部远程连接并释放资源（\(connectedRemoteIDs.count) 个）",
+                category: "远程 VFS",
+                symbolName: "eject.circle"
+            ) { [weak self] in
+                self?.disconnectAllRemoteBookmarks()
+            })
+        }
+
         // Quick-jump to Remote Bookmarks
         for bm in remoteBookmarks {
+            let isConnected = connectedRemoteIDs.contains(bm.id)
             list.append(PaletteCommand(
                 id: "remote.\(bm.id.uuidString)",
-                title: "连接远程：\(bm.name)",
+                title: isConnected ? "打开远程：\(bm.name)" : "连接远程：\(bm.name)",
                 subtitle: "\(bm.protocolType.rawValue)://\(bm.host)\(bm.basePath)",
                 category: "远程 VFS",
                 symbolName: FolioIcons.symbolName(for: bm.protocolType.fileScheme)
             ) { [weak self] in
                 self?.activePane.navigate(to: bm.rootURI, recordHistory: true)
             })
+            if isConnected {
+                list.append(PaletteCommand(
+                    id: "remote.disconnect.\(bm.id.uuidString)",
+                    title: "断开远程连接：\(bm.name)",
+                    subtitle: "释放连接池、缓存与挂载资源",
+                    category: "远程 VFS",
+                    symbolName: "eject"
+                ) { [weak self] in
+                    self?.disconnectRemoteBookmark(bm)
+                })
+            }
         }
 
         // External Editors & Terminals
@@ -1377,9 +1700,12 @@ public final class WorkspaceViewModel {
     private func refreshAfterJob(_ jobID: UUID) {
         Task { [weak self] in
             guard let self else { return }
-            _ = await self.transferEngine.waitForJob(jobID)
+            let finished = await self.transferEngine.waitForJob(jobID)
             await MainActor.run {
                 self.reloadAllVisiblePanes()
+                if let finished, case .failed(let msg) = finished.status {
+                    self.showToast("\(finished.kind.localizedTitle)失败：\(msg)")
+                }
             }
         }
     }
@@ -1394,11 +1720,17 @@ public final class WorkspaceViewModel {
                 self.terminalSession.syncDirectory(to: uri)
             }
         }
+        tab.leftPane.onRemoteLoadSucceeded = { [weak self] uri in
+            self?.markRemoteConnected(for: uri)
+        }
         tab.rightPane.onDirectoryNavigated = { [weak self] uri in
             guard let self, self.activePane.id == tab.rightPane.id else { return }
             if self.showTerminal {
                 self.terminalSession.syncDirectory(to: uri)
             }
+        }
+        tab.rightPane.onRemoteLoadSucceeded = { [weak self] uri in
+            self?.markRemoteConnected(for: uri)
         }
     }
 
@@ -1421,8 +1753,10 @@ public final class WorkspaceViewModel {
 
     private func loadSidebarData(initialURI: FileURI) {
         volumes = VolumeManager.mountedVolumes()
-        iCloudURI = ICloudManager.iCloudDriveURI()
+        applyDiscoveredSystemCloudDrives(CloudDriveManager.discoverSystemCloudDrives())
+        customCloudDrives = CustomCloudDriveStore.shared.allDrives()
         remoteBookmarks = RemoteBookmarkStore.shared.allBookmarks()
+        syncConnectedSMBRemotes()
 
         // Load or seed Favorites
         if let data = UserDefaults.standard.data(forKey: PrefKey.favorites),
@@ -1454,6 +1788,18 @@ public final class WorkspaceViewModel {
                         self.volumes = updated
                         self.syncExternalVolumeTreeNodes()
                     }
+                    self.applyDiscoveredSystemCloudDrives(CloudDriveManager.discoverSystemCloudDrives())
+                    self.syncConnectedSMBRemotes()
+                }
+            }
+        }
+
+        cloudWatchTask = Task { [weak self] in
+            for await detected in CloudDriveManager.observeCloudStorageChanges() {
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.applyDiscoveredSystemCloudDrives(detected)
                 }
             }
         }
@@ -1535,10 +1881,10 @@ public final class WorkspaceViewModel {
 
     private static func resolveInitialDirectoryURI() -> FileURI {
         // Honor optional directory path argument passed on launch
-        // (skipping diagnostic flags such as --snapshot, --dump-tree, --view, --select-first, --show-update-sheet)
+        // (skipping diagnostic flags such as --snapshot, --dump-tree, --view, --select-first, --show-update-sheet, --show-permission-sheet)
         let args = Array(ProcessInfo.processInfo.arguments.dropFirst())
         let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree", "--view"]
-        let standaloneFlags: Set<String> = ["--light", "--dark", "--dual", "--select-first", "--show-update-sheet"]
+        let standaloneFlags: Set<String> = ["--light", "--dark", "--dual", "--select-first", "--show-update-sheet", "--show-permission-sheet"]
         var idx = 0
         while idx < args.count {
             let arg = args[idx]

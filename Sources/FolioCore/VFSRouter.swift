@@ -148,16 +148,30 @@ public final class VFSRouter: @unchecked Sendable {
         try await provider(for: uri).materializeToLocalTemp(uri: uri)
     }
 
+    /// Tears down network sessions, unmounts SMB shares, and clears temp caches for a remote bookmark.
+    public func disconnectRemote(bookmark: RemoteBookmark) async {
+        if let remoteProvider = (try? provider(for: bookmark.protocolType.fileScheme)) as? RemoteFileProvider {
+            await remoteProvider.disconnect(bookmark: bookmark)
+        }
+    }
+
     /// Returns true if both URIs are local files residing on the same macOS volume (supports O(1) atomic rename).
+    /// Falls back to POSIX `st_dev` comparison when `volumeIdentifierKey` is unavailable (e.g. FUSE / WebDAV mounts).
     public func isSameVolume(source: FileURI, destination: FileURI) -> Bool {
         guard let srcURL = source.localFileURL, let dstURL = destination.localFileURL else {
             return false
         }
         let dstParent = dstURL.deletingLastPathComponent()
-        guard let srcVol = try? srcURL.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject,
-              let dstVol = try? dstParent.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject else {
-            return false
+        if let srcVol = try? srcURL.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject,
+           let dstVol = try? dstParent.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject {
+            return srcVol.isEqual(dstVol)
         }
-        return srcVol.isEqual(dstVol)
+        var srcStat = stat()
+        var dstStat = stat()
+        if Darwin.lstat(srcURL.path, &srcStat) == 0 &&
+           Darwin.lstat(dstParent.resolvingSymlinksInPath().path, &dstStat) == 0 {
+            return srcStat.st_dev == dstStat.st_dev
+        }
+        return false
     }
 }

@@ -8,15 +8,70 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
     public let scheme: FileScheme
     public let capabilities: ProviderCapabilities = .remoteFull
     private let bookmarkStore: RemoteBookmarkStore
-    private let session: URLSession
+    private let sessionLock = NSLock()
+    private var sessionsByBookmarkID: [UUID: URLSession] = [:]
 
     public init(scheme: FileScheme, bookmarkStore: RemoteBookmarkStore = .shared) {
         self.scheme = scheme
         self.bookmarkStore = bookmarkStore
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        self.session = URLSession(configuration: config)
+    }
+
+    private func urlSession(for bookmark: RemoteBookmark) -> URLSession {
+        sessionLock.withLock {
+            if let existing = sessionsByBookmarkID[bookmark.id] {
+                return existing
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 30
+            config.timeoutIntervalForResource = 300
+            config.httpMaximumConnectionsPerHost = 4
+            let created = URLSession(configuration: config)
+            sessionsByBookmarkID[bookmark.id] = created
+            return created
+        }
+    }
+
+    /// Returns true if an active per-bookmark `URLSession` is currently retained in memory.
+    public func hasActiveSession(for bookmarkID: UUID) -> Bool {
+        sessionLock.withLock { sessionsByBookmarkID[bookmarkID] != nil }
+    }
+
+    /// Returns the local `/Volumes/<shareName>` mount URL if an SMB bookmark is currently mounted.
+    public static func mountedSMBVolumeURL(for bookmark: RemoteBookmark) -> URL? {
+        guard bookmark.protocolType == .smb else { return nil }
+        let shareName = bookmark.shareName?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            ?? bookmark.basePath.split(separator: "/").first.map(String.init)
+            ?? bookmark.name
+        guard !shareName.isEmpty else { return nil }
+        let candidateMount = URL(fileURLWithPath: "/Volumes").appendingPathComponent(shareName)
+        return FileManager.default.fileExists(atPath: candidateMount.path) ? candidateMount : nil
+    }
+
+    /// Tears down pooled TCP/TLS sessions, cancels in-flight HTTP tasks, unmounts SMB shares,
+    /// and purges temporary download/preview caches for `bookmark` to release OS & memory resources.
+    public func disconnect(bookmark: RemoteBookmark) async {
+        // 1. Invalidate & cancel dedicated URLSession (closes idle keep-alive sockets & drops caches).
+        let removedSession: URLSession? = sessionLock.withLock {
+            sessionsByBookmarkID.removeValue(forKey: bookmark.id)
+        }
+        removedSession?.invalidateAndCancel()
+
+        // 2. Unmount macOS NetFS SMB volume if mounted.
+        if scheme == .smb, let mountedURL = Self.mountedSMBVolumeURL(for: bookmark) {
+            try? await VolumeManager.eject(volumeURI: FileURI.fileURL(mountedURL))
+        }
+
+        // 3. Purge per-bookmark temporary SFTP & QuickLook preview caches.
+        let fm = FileManager.default
+        let sftpCache = fm.temporaryDirectory
+            .appendingPathComponent("FolioSFTPCache", isDirectory: true)
+            .appendingPathComponent(bookmark.id.uuidString, isDirectory: true)
+        try? fm.removeItem(at: sftpCache)
+
+        let previewCache = fm.temporaryDirectory
+            .appendingPathComponent("FolioPreviewCache", isDirectory: true)
+            .appendingPathComponent(bookmark.id.uuidString, isDirectory: true)
+        try? fm.removeItem(at: previewCache)
     }
 
     // MARK: - FileSystemProvider
@@ -390,7 +445,9 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
     }
 
     private func sftpDownloadToTemp(bookmark: RemoteBookmark, uri: FileURI) async throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FolioSFTPCache", isDirectory: true)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FolioSFTPCache", isDirectory: true)
+            .appendingPathComponent(bookmark.id.uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let localURL = dir.appendingPathComponent("\(UUID().uuidString)-\(uri.lastPathComponent)")
         _ = try await sftpBatchCommand(bookmark: bookmark, commands: [
@@ -517,7 +574,7 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
         """.utf8)
         applyWebDAVAuth(to: &req, bookmark: bookmark)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200, 207])
         return WebDAVResponseParser.parse(data: data, parentURI: uri)
     }
@@ -527,7 +584,7 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         applyWebDAVAuth(to: &req, bookmark: bookmark)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200])
         return data
     }
@@ -537,7 +594,7 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         applyWebDAVAuth(to: &req, bookmark: bookmark)
-        let (_, response) = try await session.upload(for: req, from: data)
+        let (_, response) = try await urlSession(for: bookmark).upload(for: req, from: data)
         try validateHTTP(response, allowed: [200, 201, 204])
     }
 
@@ -554,7 +611,7 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
             req.setValue(v, forHTTPHeaderField: k)
         }
         applyWebDAVAuth(to: &req, bookmark: bookmark)
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200, 201, 204, 207])
     }
 
@@ -641,28 +698,28 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
             query.append(URLQueryItem(name: "prefix", value: prefix))
         }
         let req = try s3SignedRequest(bookmark: bookmark, method: "GET", objectKey: "", queryItems: query)
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200])
         return S3ListResponseParser.parse(data: data, parentURI: uri, prefix: prefix)
     }
 
     private func s3GetObject(bookmark: RemoteBookmark, uri: FileURI) async throws -> Data {
         let req = try s3SignedRequest(bookmark: bookmark, method: "GET", objectKey: s3Key(from: uri))
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200])
         return data
     }
 
     private func s3PutObject(bookmark: RemoteBookmark, data: Data, remoteURI: FileURI) async throws {
         let req = try s3SignedRequest(bookmark: bookmark, method: "PUT", objectKey: s3Key(from: remoteURI), body: data)
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200, 201, 204])
     }
 
     private func s3CreateFolder(bookmark: RemoteBookmark, uri: FileURI) async throws {
         let key = s3Key(from: uri) + "/"
         let req = try s3SignedRequest(bookmark: bookmark, method: "PUT", objectKey: key, body: Data())
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200, 201, 204])
     }
 
@@ -677,13 +734,13 @@ public final class RemoteFileProvider: FileSystemProvider, @unchecked Sendable {
             objectKey: s3Key(from: destination),
             extraHeaders: ["x-amz-copy-source": encodedCopy]
         )
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200])
     }
 
     private func s3DeleteObject(bookmark: RemoteBookmark, uri: FileURI) async throws {
         let req = try s3SignedRequest(bookmark: bookmark, method: "DELETE", objectKey: s3Key(from: uri))
-        let (_, response) = try await session.data(for: req)
+        let (_, response) = try await urlSession(for: bookmark).data(for: req)
         try validateHTTP(response, allowed: [200, 204])
     }
 

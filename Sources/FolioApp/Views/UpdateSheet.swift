@@ -298,6 +298,31 @@ public struct UpdateSheet: View {
             .padding(12)
             .background(bannerCardBackground(borderColor: FolioColors.gitDeleted.opacity(0.35)))
 
+        case .updateAvailable:
+            if SystemIntegrationManager.shared.hasFullDiskAccess
+                && SystemIntegrationManager.shared.isCurrentBundleAdHocSigned {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(FolioColors.gitModified)
+                    Text("开源未公证版更新重启后，需在「完全磁盘访问权限」中先点「−」移除旧项再点「+」添加新版，重启后将自动引导。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(FolioColors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(FolioColors.gitModified.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(FolioColors.gitModified.opacity(0.28), lineWidth: 0.7)
+                        )
+                )
+            }
+
         default:
             EmptyView()
         }

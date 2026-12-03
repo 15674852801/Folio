@@ -223,6 +223,9 @@ public final class LocalFileReadStream: FileReadStream, @unchecked Sendable {
 }
 
 /// Thread-safe local file write stream backed by `FileHandle`.
+/// Uses a single POSIX `open(O_WRONLY | O_CREAT | O_TRUNC)` and best-effort `fsync` on close so
+/// mounted cloud / WebDAV / macFUSE volumes (e.g. 115Mac, CloudDrive2, rclone) do not fail on
+/// redundant `ftruncate(0)` / `fsync` syscalls or emit spurious 0-byte placeholder uploads.
 public final class LocalFileWriteStream: FileWriteStream, @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
@@ -230,12 +233,19 @@ public final class LocalFileWriteStream: FileWriteStream, @unchecked Sendable {
 
     public init(url: URL) throws {
         let parent = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
-        self.handle = try FileHandle(forWritingTo: url)
-        try self.handle.truncate(atOffset: 0)
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard fd >= 0 else {
+            let err = errno
+            if err == EACCES || err == EPERM || err == EROFS {
+                throw VFSError.permissionDenied(FileURI.fileURL(url))
+            }
+            let reason = String(cString: strerror(err))
+            throw VFSError.ioError("无法写入文件「\(url.lastPathComponent)」：\(reason)")
+        }
+        self.handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     public func write(_ data: Data) async throws {
@@ -251,7 +261,9 @@ public final class LocalFileWriteStream: FileWriteStream, @unchecked Sendable {
         try lock.withLock {
             guard !isClosed else { return }
             isClosed = true
-            try handle.synchronize()
+            // Best-effort fsync: WebDAV / FUSE / virtual cloud mounts often return ENOTSUP/EINVAL
+            // on fsync(2) even though close(2) flushes and commits cleanly.
+            try? handle.synchronize()
             try handle.close()
         }
     }
@@ -392,8 +404,15 @@ public extension FileSystemProvider {
         if let local = uri.localFileURL {
             return local
         }
-        let cacheDir = FileManager.default.temporaryDirectory
+        let baseCacheDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FolioPreviewCache", isDirectory: true)
+        let cacheDir: URL
+        if uri.isRemote, let host = uri.host, !host.isEmpty {
+            let safeHost = host.replacingOccurrences(of: "/", with: "_")
+            cacheDir = baseCacheDir.appendingPathComponent(safeHost, isDirectory: true)
+        } else {
+            cacheDir = baseCacheDir
+        }
         try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let hash = String(abs(uri.rawValue.hashValue))
         let safeName = uri.lastPathComponent.isEmpty ? "item" : uri.lastPathComponent

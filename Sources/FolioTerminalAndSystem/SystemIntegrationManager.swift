@@ -3,6 +3,7 @@ import Darwin
 import FolioCore
 import Foundation
 import Observation
+import Security
 
 /// Current macOS Full Disk Access (FDA) permission state detected via non-destructive TCC probing.
 public enum FullDiskAccessStatus: String, Sendable {
@@ -18,6 +19,140 @@ public enum FullDiskAccessStatus: String, Sendable {
         case .denied: return "未授权"
         case .unknown: return "待检测"
         }
+    }
+}
+
+/// Snapshot of the running Folio bundle's version, code-signing fingerprint, and location.
+/// Used to detect ad-hoc binary replacement / updates across launches without spawning subprocesses.
+public struct AppBinaryIdentity: Equatable, Sendable {
+    public let version: String
+    public let build: String
+    public let fingerprint: String
+    public let isAdHocSigned: Bool
+    public let bundlePath: String
+    public let isAppBundle: Bool
+
+    public init(
+        version: String,
+        build: String,
+        fingerprint: String,
+        isAdHocSigned: Bool = true,
+        bundlePath: String = "/Applications/Folio.app",
+        isAppBundle: Bool = true
+    ) {
+        self.version = version
+        self.build = build
+        self.fingerprint = fingerprint
+        self.isAdHocSigned = isAdHocSigned
+        self.bundlePath = bundlePath
+        self.isAppBundle = isAppBundle
+    }
+
+    /// Stable composite key that changes whenever version, build, or binary CDHash/fingerprint changes.
+    public var storageKey: String {
+        "\(version)|\(build)|\(fingerprint)"
+    }
+
+    /// Resolves the live binary identity of `bundle` via Security.framework code signing metadata
+    /// (falling back to executable file attributes when running unsigned or inside `swift test`).
+    public static func resolve(for bundle: Bundle = .main) -> AppBinaryIdentity {
+        let info = bundle.infoDictionary
+        let shortVersion = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (shortVersion?.isEmpty == false) ? shortVersion! : "1.0.0"
+
+        let buildNum = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (buildNum?.isEmpty == false) ? buildNum! : "1"
+
+        let bundleURL = bundle.bundleURL
+        let isAppBundle = bundleURL.pathExtension.lowercased() == "app"
+            && FileManager.default.fileExists(
+                atPath: bundleURL.appendingPathComponent("Contents/Info.plist").path
+            )
+
+        let signing = inspectCodeSigning(for: bundleURL)
+        let fingerprint: String
+        if let cdHash = signing.cdHashHex, !cdHash.isEmpty {
+            fingerprint = "cdhash:\(cdHash)"
+        } else if let execURL = bundle.executableURL,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: execURL.path) {
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000)
+            fingerprint = "file:\(size)-\(mtime)"
+        } else {
+            fingerprint = "bundle:\(bundleURL.path)"
+        }
+
+        return AppBinaryIdentity(
+            version: version,
+            build: build,
+            fingerprint: fingerprint,
+            isAdHocSigned: signing.isAdHocSigned,
+            bundlePath: bundleURL.path,
+            isAppBundle: isAppBundle
+        )
+    }
+
+    private static func inspectCodeSigning(for bundleURL: URL) -> (cdHashHex: String?, isAdHocSigned: Bool) {
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode)
+        guard createStatus == errSecSuccess, let staticCode else {
+            return (nil, true)
+        }
+
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        let copyStatus = SecCodeCopySigningInformation(staticCode, flags, &infoCF)
+        guard copyStatus == errSecSuccess, let info = infoCF as? [String: Any] else {
+            return (nil, true)
+        }
+
+        let cdHashHex: String?
+        if let uniqueData = info[kSecCodeInfoUnique as String] as? Data, !uniqueData.isEmpty {
+            cdHashHex = uniqueData.map { String(format: "%02x", $0) }.joined()
+        } else {
+            cdHashHex = nil
+        }
+
+        let teamID = (info[kSecCodeInfoTeamIdentifier as String] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let sigFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let hasAdHocFlag = (sigFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        let isAdHoc = hasAdHocFlag || (teamID == nil || teamID?.isEmpty == true)
+
+        return (cdHashHex, isAdHoc)
+    }
+}
+
+/// Guidance context displayed when macOS invalidates Full Disk Access after an ad-hoc signed update.
+public struct PostUpdatePermissionPrompt: Equatable, Sendable {
+    public let previousVersion: String?
+    public let currentVersion: String
+    public let currentBuild: String
+    public let appBundlePath: String
+    public let isAppBundle: Bool
+    public let triggeredByInAppUpdate: Bool
+
+    public init(
+        previousVersion: String?,
+        currentVersion: String,
+        currentBuild: String,
+        appBundlePath: String,
+        isAppBundle: Bool = true,
+        triggeredByInAppUpdate: Bool
+    ) {
+        self.previousVersion = previousVersion
+        self.currentVersion = currentVersion
+        self.currentBuild = currentBuild
+        self.appBundlePath = appBundlePath
+        self.isAppBundle = isAppBundle
+        self.triggeredByInAppUpdate = triggeredByInAppUpdate
+    }
+
+    /// Path shown to the user for adding Folio in System Settings.
+    public var displayAppPath: String {
+        isAppBundle ? appBundlePath : "/Applications/Folio.app"
     }
 }
 
@@ -85,17 +220,52 @@ public final class SystemIntegrationManager {
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
     )!
 
+    private enum FDADefaultsKey {
+        static let wasPreviouslyGranted = "folio.fda.wasPreviouslyGranted"
+        static let lastRecordedIdentity = "folio.fda.lastRecordedIdentity"
+        static let lastRecordedVersion = "folio.fda.lastRecordedVersion"
+        static let pendingUpdateFromVersion = "folio.fda.pendingUpdateFromVersion"
+        static let pendingUpdateTargetVersion = "folio.fda.pendingUpdateTargetVersion"
+        static let pendingUpdateHadFDA = "folio.fda.pendingUpdateHadFDA"
+        static let activeReauthIdentity = "folio.fda.activeReauthIdentity"
+        static let activeReauthFromVersion = "folio.fda.activeReauthFromVersion"
+        static let activeReauthTriggeredByInAppUpdate = "folio.fda.activeReauthTriggeredByInAppUpdate"
+        static let dismissedPromptIdentity = "folio.fda.dismissedPromptIdentity"
+    }
+
     public private(set) var isDefaultFileViewer: Bool = false
     public private(set) var currentFileViewerBundleID: String?
     public private(set) var fullDiskAccessStatus: FullDiskAccessStatus = .unknown
     public private(set) var templates: [FileTemplate] = []
+    public private(set) var currentBinaryIdentity: AppBinaryIdentity
+    public private(set) var postUpdatePermissionPrompt: PostUpdatePermissionPrompt?
+    public private(set) var shouldPresentPostUpdatePermissionSheet: Bool = false
 
     public var hasFullDiskAccess: Bool {
         fullDiskAccessStatus == .granted
     }
 
+    /// True while a post-update Full Disk Access invalidation has been detected and permission is not yet restored.
+    public var needsPostUpdatePermissionAttention: Bool {
+        postUpdatePermissionPrompt != nil && !hasFullDiskAccess
+    }
+
+    /// True when the running bundle uses ad-hoc / unnotarized signing (no Apple Developer Team ID).
+    public var isCurrentBundleAdHocSigned: Bool {
+        currentBinaryIdentity.isAdHocSigned
+    }
+
     /// Directory where users can place arbitrary files to appear in the New File template menu.
     public let customTemplatesDirectory: URL
+
+    @ObservationIgnored
+    private let userDefaults: UserDefaults
+
+    @ObservationIgnored
+    private let bundle: Bundle
+
+    @ObservationIgnored
+    private let fullDiskAccessProbe: (@Sendable () -> FullDiskAccessStatus)?
 
     public static let builtInTemplates: [FileTemplate] = [
         FileTemplate(
@@ -141,7 +311,18 @@ public final class SystemIntegrationManager {
         )
     ]
 
-    public init(customTemplatesDirectory: URL? = nil) {
+    public init(
+        customTemplatesDirectory: URL? = nil,
+        userDefaults: UserDefaults = .standard,
+        bundle: Bundle = .main,
+        fullDiskAccessProbe: (@Sendable () -> FullDiskAccessStatus)? = nil,
+        currentIdentity: AppBinaryIdentity? = nil
+    ) {
+        self.userDefaults = userDefaults
+        self.bundle = bundle
+        self.fullDiskAccessProbe = fullDiskAccessProbe
+        self.currentBinaryIdentity = currentIdentity ?? AppBinaryIdentity.resolve(for: bundle)
+
         if let customTemplatesDirectory {
             self.customTemplatesDirectory = customTemplatesDirectory
         } else {
@@ -211,11 +392,19 @@ public final class SystemIntegrationManager {
         refreshDefaultFileViewerStatus()
     }
 
-    // MARK: - Full Disk Access (FDA) Detection
+    // MARK: - Full Disk Access (FDA) Detection & Post-Update Re-Authorization Guidance
 
-    /// Performs a non-destructive read-only probe of TCC-protected paths without prompting or crashing.
+    /// Performs a non-destructive read-only probe of TCC-protected paths without prompting or crashing,
+    /// and updates post-update permission re-authorization state when an ad-hoc binary change invalidates FDA.
     @discardableResult
     public func refreshFullDiskAccessStatus() -> FullDiskAccessStatus {
+        let status = fullDiskAccessProbe?() ?? Self.probeSystemFullDiskAccess()
+        fullDiskAccessStatus = status
+        evaluatePostUpdatePermissionState(for: status)
+        return status
+    }
+
+    nonisolated private static func probeSystemFullDiskAccess() -> FullDiskAccessStatus {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let protectedDirectories = [
             "\(home)/Library/Safari",
@@ -230,7 +419,6 @@ public final class SystemIntegrationManager {
             guard stat(dirPath, &st) == 0 else { continue }
             if let dir = opendir(dirPath) {
                 closedir(dir)
-                fullDiskAccessStatus = .granted
                 return .granted
             } else if errno == EPERM || errno == EACCES {
                 sawDenied = true
@@ -242,21 +430,272 @@ public final class SystemIntegrationManager {
         let fd = Darwin.open(tccPath, O_RDONLY)
         if fd >= 0 {
             Darwin.close(fd)
-            fullDiskAccessStatus = .granted
             return .granted
         } else if errno == EPERM || errno == EACCES {
             sawDenied = true
         }
 
-        let status: FullDiskAccessStatus = sawDenied ? .denied : .unknown
-        fullDiskAccessStatus = status
-        return status
+        return sawDenied ? .denied : .unknown
+    }
+
+    /// Records that Folio is about to replace itself and restart via the built-in GitHub updater,
+    /// so the relaunched version can guide the user if macOS invalidated ad-hoc TCC permissions.
+    public func recordPendingInAppUpdate(fromVersion: String, targetVersion: String) {
+        let hadFDA = refreshFullDiskAccessStatus().isGranted
+            || userDefaults.bool(forKey: FDADefaultsKey.wasPreviouslyGranted)
+        Self.recordPendingInAppUpdate(
+            fromVersion: fromVersion,
+            targetVersion: targetVersion,
+            hadFullDiskAccess: hadFDA,
+            in: userDefaults
+        )
+    }
+
+    public static func recordPendingInAppUpdate(
+        fromVersion: String,
+        targetVersion: String,
+        hadFullDiskAccess: Bool,
+        in userDefaults: UserDefaults = .standard
+    ) {
+        userDefaults.set(fromVersion, forKey: FDADefaultsKey.pendingUpdateFromVersion)
+        userDefaults.set(targetVersion, forKey: FDADefaultsKey.pendingUpdateTargetVersion)
+        userDefaults.set(hadFullDiskAccess, forKey: FDADefaultsKey.pendingUpdateHadFDA)
+        if hadFullDiskAccess {
+            userDefaults.set(true, forKey: FDADefaultsKey.wasPreviouslyGranted)
+        }
+    }
+
+    /// Suppresses automatic presentation of the post-update permission sheet for the current app build,
+    /// while preserving `postUpdatePermissionPrompt` for Settings and the subtle toolbar indicator.
+    public func dismissPostUpdatePermissionSheet() {
+        userDefaults.set(currentBinaryIdentity.storageKey, forKey: FDADefaultsKey.dismissedPromptIdentity)
+        shouldPresentPostUpdatePermissionSheet = false
+    }
+
+    /// Returns the active post-update prompt, or builds a generic guidance context for the running version
+    /// when invoked manually from Settings or diagnostic flags.
+    public func makeCurrentPermissionGuidePrompt() -> PostUpdatePermissionPrompt {
+        if let existing = postUpdatePermissionPrompt {
+            return existing
+        }
+        return PostUpdatePermissionPrompt(
+            previousVersion: nil,
+            currentVersion: currentBinaryIdentity.version,
+            currentBuild: currentBinaryIdentity.build,
+            appBundlePath: currentBinaryIdentity.bundlePath,
+            isAppBundle: currentBinaryIdentity.isAppBundle,
+            triggeredByInAppUpdate: false
+        )
     }
 
     /// Opens macOS System Settings directly to Privacy & Security -> Full Disk Access.
     @discardableResult
     public func openFullDiskAccessSettings() -> Bool {
         NSWorkspace.shared.open(Self.fullDiskAccessSettingsURL)
+    }
+
+    /// Reveals the running `Folio.app` (or `/Applications`) directly in Apple Finder so the user
+    /// can drag or select it in System Settings even when Folio is set as `NSFileViewer`.
+    @discardableResult
+    public func revealCurrentAppInFinder() -> Bool {
+        let fm = FileManager.default
+        let targetURL: URL
+        if currentBinaryIdentity.isAppBundle, fm.fileExists(atPath: currentBinaryIdentity.bundlePath) {
+            targetURL = URL(fileURLWithPath: currentBinaryIdentity.bundlePath)
+        } else {
+            let standardApp = URL(fileURLWithPath: "/Applications/Folio.app")
+            targetURL = fm.fileExists(atPath: standardApp.path)
+                ? standardApp
+                : URL(fileURLWithPath: "/Applications", isDirectory: true)
+        }
+
+        if !isDefaultFileViewer {
+            NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+            return true
+        }
+
+        if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
+            let folderToOpen = targetURL.pathExtension.lowercased() == "app"
+                ? targetURL.deletingLastPathComponent()
+                : targetURL
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.open([folderToOpen], withApplicationAt: finderURL, configuration: config)
+            return true
+        }
+
+        NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+        return true
+    }
+
+    /// Copies the running app path (e.g. `/Applications/Folio.app`) to the clipboard for quick ⌘⇧G selection.
+    @discardableResult
+    public func copyCurrentAppPathToPasteboard() -> String {
+        let path = currentBinaryIdentity.isAppBundle ? currentBinaryIdentity.bundlePath : "/Applications/Folio.app"
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(path, forType: .string)
+        return path
+    }
+
+    /// Relaunches the current `.app` bundle cleanly so newly toggled macOS Full Disk Access takes effect.
+    @discardableResult
+    public func relaunchCurrentApplication() -> Bool {
+        guard currentBinaryIdentity.isAppBundle else { return false }
+        let appPath = currentBinaryIdentity.bundlePath
+        guard FileManager.default.fileExists(atPath: appPath) else { return false }
+
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = [
+            "-c",
+            "/usr/bin/nohup /bin/sh -c 'sleep 0.45; /usr/bin/open -n \"$1\"' _ \"$1\" >/dev/null 2>&1 </dev/null &",
+            "_",
+            appPath
+        ]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+
+        do {
+            try launcher.run()
+            launcher.waitUntilExit()
+            guard launcher.terminationStatus == 0 else { return false }
+        } catch {
+            return false
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            NSApp?.terminate(nil)
+        }
+        return true
+    }
+
+    private func evaluatePostUpdatePermissionState(for status: FullDiskAccessStatus) {
+        let current = currentBinaryIdentity
+        let currentKey = current.storageKey
+
+        if status == .granted {
+            userDefaults.set(true, forKey: FDADefaultsKey.wasPreviouslyGranted)
+            userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
+            userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
+            clearPendingUpdateMarkers()
+            clearActiveReauthMarkers()
+            userDefaults.removeObject(forKey: FDADefaultsKey.dismissedPromptIdentity)
+            postUpdatePermissionPrompt = nil
+            shouldPresentPostUpdatePermissionSheet = false
+            return
+        }
+
+        guard status == .denied else {
+            if userDefaults.string(forKey: FDADefaultsKey.lastRecordedIdentity) == nil {
+                userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
+                userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
+            }
+            return
+        }
+
+        let lastIdentity = userDefaults.string(forKey: FDADefaultsKey.lastRecordedIdentity)
+        let lastVersion = userDefaults.string(forKey: FDADefaultsKey.lastRecordedVersion)
+        let wasPreviouslyGranted = userDefaults.bool(forKey: FDADefaultsKey.wasPreviouslyGranted)
+        let pendingFrom = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateFromVersion)
+        let pendingTarget = userDefaults.string(forKey: FDADefaultsKey.pendingUpdateTargetVersion)
+        let pendingHadFDA = userDefaults.bool(forKey: FDADefaultsKey.pendingUpdateHadFDA)
+        let dismissedIdentity = userDefaults.string(forKey: FDADefaultsKey.dismissedPromptIdentity)
+
+        let identityChanged = (lastIdentity != nil && lastIdentity != currentKey)
+        let matchedInAppUpdate = pendingFrom != nil && (
+            identityChanged
+                || pendingTarget == current.version
+                || lastIdentity == nil
+        )
+
+        if matchedInAppUpdate {
+            clearPendingUpdateMarkers()
+            userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
+            userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
+
+            if pendingHadFDA || wasPreviouslyGranted {
+                userDefaults.set(true, forKey: FDADefaultsKey.wasPreviouslyGranted)
+                persistActiveReauth(identityKey: currentKey, fromVersion: pendingFrom, triggeredByInAppUpdate: true)
+                postUpdatePermissionPrompt = PostUpdatePermissionPrompt(
+                    previousVersion: pendingFrom,
+                    currentVersion: current.version,
+                    currentBuild: current.build,
+                    appBundlePath: current.bundlePath,
+                    isAppBundle: current.isAppBundle,
+                    triggeredByInAppUpdate: true
+                )
+                shouldPresentPostUpdatePermissionSheet = (dismissedIdentity != currentKey)
+            } else {
+                clearActiveReauthMarkers()
+                postUpdatePermissionPrompt = nil
+                shouldPresentPostUpdatePermissionSheet = false
+            }
+            return
+        }
+
+        if identityChanged && wasPreviouslyGranted {
+            userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
+            userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
+            persistActiveReauth(identityKey: currentKey, fromVersion: lastVersion, triggeredByInAppUpdate: false)
+            postUpdatePermissionPrompt = PostUpdatePermissionPrompt(
+                previousVersion: lastVersion,
+                currentVersion: current.version,
+                currentBuild: current.build,
+                appBundlePath: current.bundlePath,
+                isAppBundle: current.isAppBundle,
+                triggeredByInAppUpdate: false
+            )
+            shouldPresentPostUpdatePermissionSheet = (dismissedIdentity != currentKey)
+            return
+        }
+
+        let activeReauthIdentity = userDefaults.string(forKey: FDADefaultsKey.activeReauthIdentity)
+        if activeReauthIdentity == currentKey && wasPreviouslyGranted {
+            let activeFrom = userDefaults.string(forKey: FDADefaultsKey.activeReauthFromVersion)
+            let fromInApp = userDefaults.bool(forKey: FDADefaultsKey.activeReauthTriggeredByInAppUpdate)
+            postUpdatePermissionPrompt = PostUpdatePermissionPrompt(
+                previousVersion: activeFrom,
+                currentVersion: current.version,
+                currentBuild: current.build,
+                appBundlePath: current.bundlePath,
+                isAppBundle: current.isAppBundle,
+                triggeredByInAppUpdate: fromInApp
+            )
+            shouldPresentPostUpdatePermissionSheet = (dismissedIdentity != currentKey)
+            return
+        }
+
+        if lastIdentity != currentKey {
+            userDefaults.set(currentKey, forKey: FDADefaultsKey.lastRecordedIdentity)
+            userDefaults.set(current.version, forKey: FDADefaultsKey.lastRecordedVersion)
+            clearActiveReauthMarkers()
+        }
+        postUpdatePermissionPrompt = nil
+        shouldPresentPostUpdatePermissionSheet = false
+    }
+
+    private func persistActiveReauth(identityKey: String, fromVersion: String?, triggeredByInAppUpdate: Bool) {
+        userDefaults.set(identityKey, forKey: FDADefaultsKey.activeReauthIdentity)
+        if let fromVersion, !fromVersion.isEmpty {
+            userDefaults.set(fromVersion, forKey: FDADefaultsKey.activeReauthFromVersion)
+        } else {
+            userDefaults.removeObject(forKey: FDADefaultsKey.activeReauthFromVersion)
+        }
+        userDefaults.set(triggeredByInAppUpdate, forKey: FDADefaultsKey.activeReauthTriggeredByInAppUpdate)
+    }
+
+    private func clearPendingUpdateMarkers() {
+        userDefaults.removeObject(forKey: FDADefaultsKey.pendingUpdateFromVersion)
+        userDefaults.removeObject(forKey: FDADefaultsKey.pendingUpdateTargetVersion)
+        userDefaults.removeObject(forKey: FDADefaultsKey.pendingUpdateHadFDA)
+    }
+
+    private func clearActiveReauthMarkers() {
+        userDefaults.removeObject(forKey: FDADefaultsKey.activeReauthIdentity)
+        userDefaults.removeObject(forKey: FDADefaultsKey.activeReauthFromVersion)
+        userDefaults.removeObject(forKey: FDADefaultsKey.activeReauthTriggeredByInAppUpdate)
     }
 
     // MARK: - New File Templates

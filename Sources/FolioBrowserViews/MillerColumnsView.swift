@@ -377,6 +377,7 @@ public struct MillerColumnsView: View {
             store.handleCommand(newCommand, selectedURIs: selectedURIs)
         }
         .onKeyPress(.space) {
+            guard store.editingURI == nil else { return .ignored }
             let current = currentSelectedItems()
             if !current.isEmpty {
                 delegate?.browserQuickLook(items: current)
@@ -385,22 +386,27 @@ public struct MillerColumnsView: View {
             return .ignored
         }
         .onKeyPress(.downArrow) {
+            guard store.editingURI == nil else { return .ignored }
             stepVertical(delta: 1)
             return .handled
         }
         .onKeyPress(.upArrow) {
+            guard store.editingURI == nil else { return .ignored }
             stepVertical(delta: -1)
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            guard store.editingURI == nil else { return .ignored }
             stepHorizontal(delta: 1)
             return .handled
         }
         .onKeyPress(.leftArrow) {
+            guard store.editingURI == nil else { return .ignored }
             stepHorizontal(delta: -1)
             return .handled
         }
         .onKeyPress(.return) {
+            guard store.editingURI == nil else { return .ignored }
             let current = currentSelectedItems()
             guard let first = current.first else { return .ignored }
             if options.enterOpensItem {
@@ -569,6 +575,7 @@ private struct MillerColumnPane: View {
                             let isInTrail = !selectedURIs.contains(item.uri) && column.selectedURI == item.uri
                             MillerRowView(
                                 item: item,
+                                columnWidth: column.width,
                                 isSelected: isRowSelected,
                                 isTrailHighlight: isInTrail,
                                 isPaneActive: isPaneActive && (isActiveColumn || !isInTrail),
@@ -662,6 +669,7 @@ private struct MillerColumnPane: View {
 
 private struct MillerRowView: View {
     let item: FileItem
+    let columnWidth: CGFloat
     let isSelected: Bool
     let isTrailHighlight: Bool
     let isPaneActive: Bool
@@ -678,11 +686,15 @@ private struct MillerRowView: View {
     let onContextMenu: () -> NSMenu
 
     @State private var isHovered = false
-    @FocusState private var renameFieldFocused: Bool
 
     private var metrics: DensityMetrics { options.density.metrics }
     private var rowCornerRadius: CGFloat { min(max(metrics.rowCornerRadius + 1, 7), 8) }
     private var isSolidActiveSelected: Bool { isSelected && isPaneActive && !isTrailHighlight }
+    private var availableRenameMaxWidth: CGFloat {
+        let outerHorizontalInsets = metrics.rowHorizontalInset * 2 + 16
+        let iconAndSpacing = metrics.listIconSize + 6
+        return max(InlineRenameSizing.defaultMinWidth, columnWidth - outerHorizontalInsets - iconAndSpacing - 4)
+    }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -692,43 +704,47 @@ private struct MillerRowView: View {
                 .frame(width: metrics.listIconSize, height: metrics.listIconSize)
 
             if isEditing {
-                TextField("", text: $editingText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(FolioTypography.itemName(options.density))
-                    .focused($renameFieldFocused)
-                    .onSubmit { onCommitRename(editingText) }
-                    .onExitCommand { onCancelRename() }
-                    .onAppear { renameFieldFocused = true }
+                FolioInlineRenameSwiftUIField(
+                    text: $editingText,
+                    selectionLength: (item.baseName as NSString).length,
+                    font: FolioTypography.nsItemFont(options.density, medium: item.isDirectory),
+                    density: options.density,
+                    maxWidth: availableRenameMaxWidth,
+                    onCommit: onCommitRename,
+                    onCancel: onCancelRename
+                )
             } else {
                 filenameText
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            Spacer(minLength: 4)
+            Spacer(minLength: isEditing ? 0 : 4)
 
-            if item.iCloudStatus != .notApplicable && item.iCloudStatus != .current {
-                FolioICloudBadge(status: item.iCloudStatus)
-                    .foregroundStyle(isSolidActiveSelected ? Color.white : FolioColors.textSecondary)
-            }
+            if !isEditing {
+                if item.iCloudStatus != .notApplicable && item.iCloudStatus != .current {
+                    FolioICloudBadge(status: item.iCloudStatus)
+                        .foregroundStyle(isSolidActiveSelected ? Color.white : FolioColors.textSecondary)
+                }
 
-            if options.showColorTags && !item.tags.isEmpty {
-                FolioTagDotsView(tags: item.tags, size: 6.5)
-            }
+                if options.showColorTags && !item.tags.isEmpty {
+                    FolioTagDotsView(tags: item.tags, size: 6.5)
+                }
 
-            if options.showGitStatus, let git = item.gitStatus, git != .clean {
-                FolioGitBadge(status: git)
-            }
+                if options.showGitStatus, let git = item.gitStatus, git != .clean {
+                    FolioGitBadge(status: git)
+                }
 
-            if item.isDirectory || item.isArchive {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(
-                        isSolidActiveSelected
-                            ? Color.white
-                            : (isHovered || isSelected ? FolioColors.textSecondary : FolioColors.textTertiary)
-                    )
-                    .offset(x: isHovered ? 1 : 0)
+                if item.isDirectory || item.isArchive {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(
+                            isSolidActiveSelected
+                                ? Color.white
+                                : (isHovered || isSelected ? FolioColors.textSecondary : FolioColors.textTertiary)
+                        )
+                        .offset(x: isHovered ? 1 : 0)
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -741,11 +757,15 @@ private struct MillerRowView: View {
         .animation(FolioMotion.snappySpring, value: isSelected)
         .onHover { isHovered = $0 }
         .onTapGesture(count: 2) {
-            onDoubleClick()
+            if !isEditing {
+                onDoubleClick()
+            }
         }
         .onTapGesture(count: 1) {
-            let extend = NSEvent.modifierFlags.contains(.command)
-            onSingleClick(extend)
+            if !isEditing {
+                let extend = NSEvent.modifierFlags.contains(.command)
+                onSingleClick(extend)
+            }
         }
         .overlay(NativeRightClickHost { onContextMenu() })
     }

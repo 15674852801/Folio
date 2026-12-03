@@ -104,17 +104,27 @@ public struct SidebarView: View {
     public let treeRoots: [SidebarTreeNode]
     public let favorites: [FavoriteItem]
     public let volumes: [MountedVolume]
-    public let iCloudURI: FileURI?
+    public let systemCloudDrives: [CloudDriveItem]
+    public let hiddenSystemCloudDrives: [CloudDriveItem]
+    public let customCloudDrives: [CloudDriveItem]
     public let remoteBookmarks: [RemoteBookmark]
+    public let connectedRemoteIDs: Set<UUID>
 
     public let onNavigate: (FileURI) -> Void
     public let onOpenInNewTab: (FileURI) -> Void
     public let onOpenInOtherPane: (FileURI) -> Void
     public let onEjectVolume: (MountedVolume) -> Void
     public let onToggleTagFilter: (TagColor) -> Void
+    public let onAddCloudDrive: () -> Void
+    public let onEditCloudDrive: (CloudDriveItem) -> Void
+    public let onDeleteCloudDrive: (CloudDriveItem) -> Void
+    public let onHideSystemCloudDrive: (CloudDriveItem) -> Void
+    public let onRestoreAllHiddenCloudDrives: () -> Void
+    public let onRefreshCloudDrives: () -> Void
     public let onAddRemote: () -> Void
     public let onEditRemote: (RemoteBookmark) -> Void
     public let onDeleteRemote: (RemoteBookmark) -> Void
+    public let onDisconnectRemote: (RemoteBookmark) -> Void
     public let onRemoveFavorite: (FavoriteItem) -> Void
 
     @State private var isTreeSectionExpanded = true
@@ -130,16 +140,26 @@ public struct SidebarView: View {
         treeRoots: [SidebarTreeNode],
         favorites: [FavoriteItem],
         volumes: [MountedVolume],
-        iCloudURI: FileURI?,
+        systemCloudDrives: [CloudDriveItem],
+        hiddenSystemCloudDrives: [CloudDriveItem] = [],
+        customCloudDrives: [CloudDriveItem],
         remoteBookmarks: [RemoteBookmark],
+        connectedRemoteIDs: Set<UUID> = [],
         onNavigate: @escaping (FileURI) -> Void,
         onOpenInNewTab: @escaping (FileURI) -> Void,
         onOpenInOtherPane: @escaping (FileURI) -> Void,
         onEjectVolume: @escaping (MountedVolume) -> Void,
         onToggleTagFilter: @escaping (TagColor) -> Void,
+        onAddCloudDrive: @escaping () -> Void,
+        onEditCloudDrive: @escaping (CloudDriveItem) -> Void,
+        onDeleteCloudDrive: @escaping (CloudDriveItem) -> Void,
+        onHideSystemCloudDrive: @escaping (CloudDriveItem) -> Void = { _ in },
+        onRestoreAllHiddenCloudDrives: @escaping () -> Void = {},
+        onRefreshCloudDrives: @escaping () -> Void,
         onAddRemote: @escaping () -> Void,
         onEditRemote: @escaping (RemoteBookmark) -> Void,
         onDeleteRemote: @escaping (RemoteBookmark) -> Void,
+        onDisconnectRemote: @escaping (RemoteBookmark) -> Void = { _ in },
         onRemoveFavorite: @escaping (FavoriteItem) -> Void
     ) {
         self.currentURI = currentURI
@@ -148,16 +168,26 @@ public struct SidebarView: View {
         self.treeRoots = treeRoots
         self.favorites = favorites
         self.volumes = volumes
-        self.iCloudURI = iCloudURI
+        self.systemCloudDrives = systemCloudDrives
+        self.hiddenSystemCloudDrives = hiddenSystemCloudDrives
+        self.customCloudDrives = customCloudDrives
         self.remoteBookmarks = remoteBookmarks
+        self.connectedRemoteIDs = connectedRemoteIDs
         self.onNavigate = onNavigate
         self.onOpenInNewTab = onOpenInNewTab
         self.onOpenInOtherPane = onOpenInOtherPane
         self.onEjectVolume = onEjectVolume
         self.onToggleTagFilter = onToggleTagFilter
+        self.onAddCloudDrive = onAddCloudDrive
+        self.onEditCloudDrive = onEditCloudDrive
+        self.onDeleteCloudDrive = onDeleteCloudDrive
+        self.onHideSystemCloudDrive = onHideSystemCloudDrive
+        self.onRestoreAllHiddenCloudDrives = onRestoreAllHiddenCloudDrives
+        self.onRefreshCloudDrives = onRefreshCloudDrives
         self.onAddRemote = onAddRemote
         self.onEditRemote = onEditRemote
         self.onDeleteRemote = onDeleteRemote
+        self.onDisconnectRemote = onDisconnectRemote
         self.onRemoveFavorite = onRemoveFavorite
     }
 
@@ -239,7 +269,21 @@ public struct SidebarView: View {
 
     private var volumesSection: some View {
         VStack(alignment: .leading, spacing: 3) {
-            SidebarSectionHeader(title: "位置与云盘", isExpanded: $isVolumesExpanded)
+            HStack(spacing: 4) {
+                SidebarSectionHeader(title: "位置与云盘", isExpanded: $isVolumesExpanded)
+
+                Button {
+                    onAddCloudDrive()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 3, verticalPadding: 2))
+                .help("添加自定义云盘 / 同步目录（如 Google Drive、OneDrive、115、rclone 等）")
+                .padding(.trailing, 4)
+            }
+
             if isVolumesExpanded {
                 ForEach(volumes) { vol in
                     let isActive = currentURI == vol.uri && activeTagFilter == nil
@@ -276,6 +320,14 @@ public struct SidebarView: View {
                     .contextMenu {
                         Button("在新标签页中打开") { onOpenInNewTab(vol.uri) }
                         Button("在双栏另一侧打开") { onOpenInOtherPane(vol.uri) }
+                        Divider()
+                        Button("复制绝对路径") { copyToPasteboard(vol.uri.displayPath) }
+                        if !hiddenSystemCloudDrives.isEmpty {
+                            Divider()
+                            Button("恢复已隐藏的系统云盘（\(hiddenSystemCloudDrives.count)）") {
+                                onRestoreAllHiddenCloudDrives()
+                            }
+                        }
                         if vol.isEjectable || vol.isRemovable {
                             Divider()
                             Button("安全推出「\(vol.name)」") { onEjectVolume(vol) }
@@ -283,23 +335,96 @@ public struct SidebarView: View {
                     }
                 }
 
-                if let cloudURI = iCloudURI {
-                    let isActive = currentURI == cloudURI && activeTagFilter == nil
+                // System Auto-Detected Cloud Drives (iCloud Drive + ~/Library/CloudStorage + classic sync folders)
+                ForEach(systemCloudDrives) { drive in
+                    let isActive = currentURI == drive.uri && activeTagFilter == nil
                     SidebarRowButton(
-                        title: "iCloud Drive",
-                        symbolName: "icloud.fill",
-                        symbolColor: Color(nsColor: .systemCyan),
+                        title: drive.name,
+                        symbolName: drive.symbolName,
+                        symbolColor: cloudDriveColor(for: drive.kind),
                         isActive: isActive,
-                        onTap: { handleSidebarNavigation(cloudURI) },
+                        onTap: { handleSidebarNavigation(drive.uri) },
                         trailing: { EmptyView() }
                     )
+                    .help(cloudDriveTooltip(drive))
                     .contextMenu {
-                        Button("在新标签页中打开") { onOpenInNewTab(cloudURI) }
-                        Button("在双栏另一侧打开") { onOpenInOtherPane(cloudURI) }
+                        Button("在新标签页中打开") { onOpenInNewTab(drive.uri) }
+                        Button("在双栏另一侧打开") { onOpenInOtherPane(drive.uri) }
+                        Divider()
+                        Button("复制绝对路径") { copyToPasteboard(drive.uri.displayPath) }
+                        Button("重新扫描系统云盘") { onRefreshCloudDrives() }
+                        if !hiddenSystemCloudDrives.isEmpty {
+                            Button("恢复已隐藏的系统云盘（\(hiddenSystemCloudDrives.count)）") {
+                                onRestoreAllHiddenCloudDrives()
+                            }
+                        }
+                        Divider()
+                        Button("从侧边栏移除", role: .destructive) { onHideSystemCloudDrive(drive) }
+                    }
+                }
+
+                // User-Added Custom Cloud Drives / Sync Directories
+                ForEach(customCloudDrives) { drive in
+                    let isActive = currentURI == drive.uri && activeTagFilter == nil
+                    let available = drive.isAvailable
+                    SidebarRowButton(
+                        title: drive.name,
+                        symbolName: drive.symbolName,
+                        symbolColor: available ? cloudDriveColor(for: drive.kind) : FolioColors.textTertiary,
+                        isActive: isActive,
+                        onTap: { handleSidebarNavigation(drive.uri) },
+                        trailing: {
+                            if !available {
+                                Text("未挂载")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(isActive ? Color.white.opacity(0.9) : FolioColors.textTertiary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule().fill(
+                                            isActive ? Color.white.opacity(0.2) : FolioColors.hover
+                                        )
+                                    )
+                            }
+                        }
+                    )
+                    .help(available ? drive.uri.displayPath : "\(drive.uri.displayPath)（当前未挂载或路径不存在）")
+                    .contextMenu {
+                        Button("在新标签页中打开") { onOpenInNewTab(drive.uri) }
+                        Button("在双栏另一侧打开") { onOpenInOtherPane(drive.uri) }
+                        Divider()
+                        Button("复制绝对路径") { copyToPasteboard(drive.uri.displayPath) }
+                        Divider()
+                        Button("编辑云盘…") { onEditCloudDrive(drive) }
+                        Button("移除云盘", role: .destructive) { onDeleteCloudDrive(drive) }
                     }
                 }
             }
         }
+    }
+
+    private func cloudDriveColor(for kind: CloudDriveKind) -> Color {
+        switch kind {
+        case .iCloud: return Color(nsColor: .systemCyan)
+        case .googleDrive: return Color(nsColor: .systemGreen)
+        case .oneDrive: return Color(nsColor: .systemBlue)
+        case .dropbox: return Color(nsColor: .systemIndigo)
+        case .box: return Color(nsColor: .systemBlue)
+        case .pCloud: return Color(nsColor: .systemTeal)
+        case .jianguoyun: return Color(nsColor: .systemOrange)
+        case .baiduNetdisk: return Color(nsColor: .systemBlue)
+        case .aliyunDrive: return Color(nsColor: .systemIndigo)
+        case .cloud115: return Color(nsColor: .systemBlue)
+        case .quark: return Color(nsColor: .systemPurple)
+        case .custom: return Color(nsColor: .systemTeal)
+        }
+    }
+
+    private func cloudDriveTooltip(_ drive: CloudDriveItem) -> String {
+        if let sub = drive.subtitle, !sub.isEmpty {
+            return "\(drive.name) (\(sub))\n\(drive.uri.displayPath)"
+        }
+        return drive.uri.displayPath
     }
 
     // MARK: - Section 4: Remote Connections (VFS)
@@ -347,6 +472,7 @@ public struct SidebarView: View {
                 } else {
                     ForEach(remoteBookmarks) { bookmark in
                         let isActive = currentURI.isRemote && currentURI.host == bookmark.id.uuidString && activeTagFilter == nil
+                        let isConnected = connectedRemoteIDs.contains(bookmark.id) || isActive
                         SidebarRowButton(
                             title: bookmark.name,
                             symbolName: FolioIcons.symbolName(for: bookmark.protocolType.fileScheme),
@@ -354,24 +480,48 @@ public struct SidebarView: View {
                             isActive: isActive,
                             onTap: { handleSidebarNavigation(bookmark.rootURI) },
                             trailing: {
-                                Text(bookmark.protocolType.rawValue.uppercased())
-                                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(isActive ? Color.white : FolioColors.remoteBadge)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(
-                                        Capsule().fill(
-                                            isActive
-                                                ? Color.white.opacity(0.22)
-                                                : FolioColors.remoteBadge.opacity(0.14)
+                                HStack(spacing: 5) {
+                                    if isConnected {
+                                        Circle()
+                                            .fill(isActive ? Color.white : FolioColors.gitAdded)
+                                            .frame(width: 6, height: 6)
+                                            .help("已连接")
+                                    }
+                                    Text(bookmark.protocolType.rawValue.uppercased())
+                                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(isActive ? Color.white : FolioColors.remoteBadge)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule().fill(
+                                                isActive
+                                                    ? Color.white.opacity(0.22)
+                                                    : FolioColors.remoteBadge.opacity(0.14)
+                                            )
                                         )
-                                    )
+                                    if isConnected {
+                                        Button {
+                                            onDisconnectRemote(bookmark)
+                                        } label: {
+                                            Image(systemName: "eject.fill")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(isActive ? Color.white.opacity(0.92) : FolioColors.textSecondary)
+                                                .frame(width: 18, height: 18)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("断开「\(bookmark.name)」连接并释放资源")
+                                    }
+                                }
                             }
                         )
                         .contextMenu {
-                            Button("连接") { onNavigate(bookmark.rootURI) }
-                            Button("在新标签页中连接") { onOpenInNewTab(bookmark.rootURI) }
-                            Button("在双栏另一侧连接") { onOpenInOtherPane(bookmark.rootURI) }
+                            Button(isConnected ? "打开" : "连接") { onNavigate(bookmark.rootURI) }
+                            Button(isConnected ? "在新标签页中打开" : "在新标签页中连接") { onOpenInNewTab(bookmark.rootURI) }
+                            Button(isConnected ? "在双栏另一侧打开" : "在双栏另一侧连接") { onOpenInOtherPane(bookmark.rootURI) }
+                            if isConnected {
+                                Divider()
+                                Button("断开连接（释放资源）") { onDisconnectRemote(bookmark) }
+                            }
                             Divider()
                             Button("编辑连接…") { onEditRemote(bookmark) }
                             Button("删除连接", role: .destructive) { onDeleteRemote(bookmark) }

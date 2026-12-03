@@ -13,6 +13,7 @@ public enum TransferError: Error, LocalizedError, Sendable, Equatable {
     case invalidFilename(String)
     case undoUnavailable(String)
     case undoConflict(String)
+    case trashNotSupportedOnVolume(volumeName: String, uris: [FileURI])
     case cancelled
     case ioFailure(String)
 
@@ -34,6 +35,8 @@ public enum TransferError: Error, LocalizedError, Sendable, Equatable {
             return "无法撤销：\(msg)"
         case .undoConflict(let msg):
             return "撤销冲突：\(msg)"
+        case .trashNotSupportedOnVolume(let volumeName, _):
+            return "宗卷「\(volumeName)」没有废纸篓，无法移至废纸篓"
         case .cancelled:
             return "传输任务已取消"
         case .ioFailure(let msg):
@@ -411,20 +414,37 @@ public final class UndoTransactionManager {
     }
 
     /// Moves local items to macOS Trash while capturing exact recovery URLs for Cmd+Z restore.
-    /// Non-local VFS items fall back to `router.trash(itemAt:)`.
+    /// - On File Provider cloud drives where macOS moves an item to cloud trash without returning a
+    ///   local `~/.Trash` recovery path, succeeds cleanly without recording a local undo entry.
+    /// - On mounted volumes that have no Trash (e.g. WebDAV, 115Mac, macFUSE, rclone), throws
+    ///   `TransferError.trashNotSupportedOnVolume` so callers can prompt for immediate deletion.
+    /// - Non-local VFS items fall back to `router.trash(itemAt:)`.
     @discardableResult
     public func performTrash(uris: [FileURI]) async throws -> [TrashRecord] {
         guard !uris.isEmpty else { return [] }
         var records: [TrashRecord] = []
         records.reserveCapacity(uris.count)
 
-        for uri in uris {
+        for (index, uri) in uris.enumerated() {
             if let localURL = uri.localFileURL {
                 guard FileManager.default.fileExists(atPath: localURL.path) else {
                     throw TransferError.sourceNotFound(uri)
                 }
-                let trashedURL = try Self.trashLocalItem(at: localURL)
-                records.append(TrashRecord(originalURI: uri, trashedURI: FileURI.fileURL(trashedURL)))
+                do {
+                    if let trashedURL = try Self.trashLocalItem(at: localURL) {
+                        records.append(TrashRecord(originalURI: uri, trashedURI: FileURI.fileURL(trashedURL)))
+                    }
+                } catch {
+                    if Self.isTrashUnsupportedError(error) {
+                        if !records.isEmpty {
+                            record(.moveToTrash(records: records))
+                        }
+                        let volumeName = VolumeManager.volumeName(for: uri) ?? "当前挂载卷宗"
+                        let remaining = Array(uris[index...])
+                        throw TransferError.trashNotSupportedOnVolume(volumeName: volumeName, uris: remaining)
+                    }
+                    throw error
+                }
             } else {
                 try await router.trash(itemAt: uri)
             }
@@ -525,19 +545,41 @@ public final class UndoTransactionManager {
                 guard FileManager.default.fileExists(atPath: localURL.path) else {
                     throw TransferError.sourceNotFound(record.originalURI)
                 }
-                let newTrashedURL = try Self.trashLocalItem(at: localURL)
-                updatedRecords.append(TrashRecord(originalURI: record.originalURI, trashedURI: FileURI.fileURL(newTrashedURL)))
+                if let newTrashedURL = try Self.trashLocalItem(at: localURL) {
+                    updatedRecords.append(TrashRecord(originalURI: record.originalURI, trashedURI: FileURI.fileURL(newTrashedURL)))
+                }
             }
             transaction.operation = .moveToTrash(records: updatedRecords)
         }
     }
 
-    private static func trashLocalItem(at url: URL) throws -> URL {
+    /// Detects macOS Foundation / POSIX errors indicating the target volume has no Trash
+    /// (e.g. `NSFeatureUnsupportedError` 3328 on WebDAV / 115Mac / FUSE / SMB mounts).
+    public nonisolated static func isTrashUnsupportedError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFeatureUnsupportedError {
+            return true
+        }
+        if nsErr.domain == NSPOSIXErrorDomain && [Int(ENOTSUP), Int(EOPNOTSUPP), Int(EXDEV)].contains(nsErr.code) {
+            return true
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error,
+           isTrashUnsupportedError(underlying) {
+            return true
+        }
+        let desc = nsErr.localizedDescription.lowercased()
+        if desc.contains("没有废纸篓")
+            || desc.contains("doesn't have a trash")
+            || desc.contains("doesn’t have a trash")
+            || (desc.contains("trash") && (desc.contains("doesn't have one") || desc.contains("doesn’t have one") || desc.contains("not supported"))) {
+            return true
+        }
+        return false
+    }
+
+    private static func trashLocalItem(at url: URL) throws -> URL? {
         var resultingNSURL: NSURL?
         try FileManager.default.trashItem(at: url, resultingItemURL: &resultingNSURL)
-        guard let trashedURL = resultingNSURL as URL? else {
-            throw TransferError.ioFailure("系统未返回废纸篓路径，无法记录撤销信息")
-        }
-        return trashedURL
+        return resultingNSURL as URL?
     }
 }

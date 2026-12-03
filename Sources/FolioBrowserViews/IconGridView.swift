@@ -363,7 +363,9 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
               let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
         let ip = IndexPath(item: idx, section: 0)
         collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
+        collectionView.layoutSubtreeIfNeeded()
         if let cell = collectionView.item(at: ip) as? IconGridCollectionItem {
+            cell.view.layoutSubtreeIfNeeded()
             cell.beginInlineRename()
         }
     }
@@ -755,7 +757,7 @@ final class FolioCollectionView: NSCollectionView {
 // MARK: - Grid Card CollectionViewItem
 
 @MainActor
-private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDelegate {
+private final class IconGridCollectionItem: NSCollectionViewItem {
     static let reuseID = NSUserInterfaceItemIdentifier("folio.grid.item")
 
     private let cardView = IconGridCardView()
@@ -771,6 +773,9 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
 
     private var thumbWidthConstraint: NSLayoutConstraint!
     private var thumbHeightConstraint: NSLayoutConstraint!
+
+    private var inlineRenameField: FolioInlineRenameField?
+    private var renameFieldConstraints: [NSLayoutConstraint] = []
 
     private var thumbnailToken: ThumbnailRequestToken?
     private var currentItem: FileItem?
@@ -789,13 +794,18 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
 
     private func setupLayout() {
         cardView.onDoubleClick = { [weak self] mods in
-            self?.onDoubleClick?(mods)
+            guard let self, !self.isInlineEditing else { return }
+            self.onDoubleClick?(mods)
         }
         cardView.onHoverChanged = { [weak self] hovering in
             self?.animateThumbHoverLift(hovering)
         }
         cardView.onAppearanceChanged = { [weak self] in
             self?.updateSelectionStyling()
+        }
+        cardView.onLayoutChanged = { [weak self] in
+            guard let self, self.isInlineEditing else { return }
+            self.inlineRenameField?.updateMaxWidth(self.availableRenameMaxWidth())
         }
 
         thumbContainer.wantsLayer = true
@@ -824,7 +834,6 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         nameField.maximumNumberOfLines = 2
         nameField.lineBreakMode = .byTruncatingMiddle
         nameField.cell?.wraps = true
-        nameField.delegate = self
 
         sizeLabel.alignment = .center
         sizeLabel.maximumNumberOfLines = 1
@@ -895,11 +904,11 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        teardownInlineRename(restoreFocus: false)
         thumbnailToken?.cancel()
         thumbnailToken = nil
         currentItem = nil
         lastThumbnailKey = nil
-        isInlineEditing = false
         thumbImageView.image = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -934,12 +943,23 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         isDropHighlighted: Bool,
         options: BrowserDisplayOptions
     ) {
+        let sameItem = (currentItem?.uri == item.uri)
+        if !sameItem && isInlineEditing {
+            teardownInlineRename(restoreFocus: false)
+        }
         self.currentItem = item
         self.currentOptions = options
         self.currentIsPaneActive = isPaneActive
 
         thumbWidthConstraint.constant = iconSize
         thumbHeightConstraint.constant = iconSize
+
+        if isInlineEditing {
+            titlePillView.isHidden = true
+            inlineRenameField?.updateMaxWidth(availableRenameMaxWidth())
+        } else {
+            titlePillView.isHidden = false
+        }
 
         cardView.isPaneActive = isPaneActive
         cardView.isCardSelected = isSelected
@@ -1057,54 +1077,71 @@ private final class IconGridCollectionItem: NSCollectionViewItem, NSTextFieldDel
         }
     }
 
+    private func availableRenameMaxWidth() -> CGFloat {
+        max(InlineRenameSizing.defaultMinWidth, cardView.bounds.width - 8.0)
+    }
+
     func beginInlineRename() {
         guard let item = currentItem, !isInlineEditing else { return }
         isInlineEditing = true
-        titlePillView.layer?.backgroundColor = NSColor.clear.cgColor
-        nameField.isEditable = true
-        nameField.isSelectable = true
-        nameField.isBordered = true
-        nameField.bezelStyle = .roundedBezel
-        nameField.drawsBackground = true
-        nameField.backgroundColor = FolioColors.nsCanvas
-        nameField.font = FolioTypography.nsItemFont(currentOptions.density, medium: item.isDirectory)
-        nameField.textColor = FolioColors.nsTextPrimary
-        nameField.stringValue = item.name
+        titlePillView.isHidden = true
 
-        view.window?.makeFirstResponder(nameField)
-        if let editor = nameField.currentEditor() {
-            editor.selectedRange = NSRange(location: 0, length: (item.baseName as NSString).length)
+        let renameField = FolioInlineRenameField()
+        cardView.addSubview(renameField)
+        let constraints = [
+            renameField.centerXAnchor.constraint(equalTo: cardView.centerXAnchor),
+            renameField.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 3.0),
+            renameField.leadingAnchor.constraint(greaterThanOrEqualTo: cardView.leadingAnchor, constant: 4.0),
+            renameField.trailingAnchor.constraint(lessThanOrEqualTo: cardView.trailingAnchor, constant: -4.0)
+        ]
+        NSLayoutConstraint.activate(constraints)
+        self.inlineRenameField = renameField
+        self.renameFieldConstraints = constraints
+
+        cardView.layoutSubtreeIfNeeded()
+        renameField.configureStyle(
+            font: FolioTypography.nsItemFont(currentOptions.density, medium: item.isDirectory),
+            density: currentOptions.density,
+            alignment: .center,
+            maxWidth: availableRenameMaxWidth()
+        )
+        renameField.onFinishEditing = { [weak self] committed, restoreFocus in
+            self?.finishInlineRename(committed: committed, restoreFocus: restoreFocus)
         }
+        renameField.beginEditing(
+            text: item.name,
+            selectionLength: (item.baseName as NSString).length
+        )
     }
 
-    private func endInlineRename(commit: Bool) {
+    private func finishInlineRename(committed: String?, restoreFocus: Bool) {
         guard isInlineEditing else { return }
-        let proposed = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        isInlineEditing = false
-        nameField.isEditable = false
-        nameField.isSelectable = false
-        nameField.isBordered = false
-        nameField.drawsBackground = false
+        let item = currentItem
+        teardownInlineRename(restoreFocus: restoreFocus)
 
-        if let item = currentItem {
-            if commit && !proposed.isEmpty && proposed != item.name {
+        if let item {
+            if let proposed = committed, !proposed.isEmpty, proposed != item.name {
                 onCommitRename?(proposed)
             }
             updateSelectionStyling()
         }
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) {
-        let movement = (obj.userInfo?["NSTextMovement"] as? Int) ?? 0
-        endInlineRename(commit: movement != NSTextMovement.cancel.rawValue)
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            endInlineRename(commit: false)
-            return true
+    private func teardownInlineRename(restoreFocus: Bool) {
+        isInlineEditing = false
+        if let field = inlineRenameField {
+            field.onFinishEditing = nil
+            field.cancelWithoutNotifying()
+            NSLayoutConstraint.deactivate(renameFieldConstraints)
+            renameFieldConstraints.removeAll()
+            field.removeFromSuperview()
+            inlineRenameField = nil
         }
-        return false
+        titlePillView.isHidden = false
+
+        if restoreFocus, let collectionView {
+            view.window?.makeFirstResponder(collectionView)
+        }
     }
 }
 
@@ -1133,7 +1170,13 @@ private final class IconGridCardView: NSView {
     var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
     var onAppearanceChanged: (() -> Void)?
+    var onLayoutChanged: (() -> Void)?
     private var trackingArea: NSTrackingArea?
+
+    override func layout() {
+        super.layout()
+        onLayoutChanged?()
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

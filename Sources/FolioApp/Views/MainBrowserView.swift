@@ -93,6 +93,21 @@ public struct MainBrowserView: View {
                 )
             }
         }
+        .sheet(isPresented: $workspace.showCloudDriveSheet) {
+            CloudDriveSheet(
+                drive: workspace.editingCloudDrive,
+                hiddenSystemDrives: workspace.hiddenSystemCloudDrives,
+                onRestoreSystemDrive: { drive in
+                    workspace.restoreSystemCloudDrive(drive)
+                },
+                onSave: { drive in
+                    workspace.saveCustomCloudDrive(drive)
+                },
+                onDelete: { drive in
+                    workspace.deleteCustomCloudDrive(drive)
+                }
+            )
+        }
         .sheet(isPresented: $workspace.showRemoteSheet) {
             RemoteConnectionSheet(
                 bookmark: workspace.editingRemoteBookmark,
@@ -106,6 +121,19 @@ public struct MainBrowserView: View {
         }
         .sheet(isPresented: $workspace.showUpdateSheet) {
             UpdateSheet(updateManager: workspace.updateManager)
+        }
+        .sheet(isPresented: $workspace.showPostUpdatePermissionSheet) {
+            PostUpdatePermissionSheet(
+                systemIntegration: workspace.systemIntegration,
+                prompt: workspace.systemIntegration.makeCurrentPermissionGuidePrompt(),
+                onDismissForThisVersion: {
+                    workspace.dismissPostUpdatePermissionSheet()
+                },
+                onPermissionRestored: {
+                    workspace.showPostUpdatePermissionSheet = false
+                    workspace.showToast("完全磁盘访问权限已恢复生效")
+                }
+            )
         }
         .sheet(item: Binding(
             get: { workspace.conflictResolver.activePrompt },
@@ -136,6 +164,9 @@ public struct MainBrowserView: View {
         }
         .onDisappear {
             removeKeyboardMonitor()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            workspace.handleAppDidBecomeActiveForPermissions()
         }
     }
 
@@ -195,6 +226,12 @@ public struct MainBrowserView: View {
 
             // Island 3: Fluid Spring-Sliding 3-View Segmented Switcher
             viewModeIsland
+
+            // Subtle Post-Update Permission Pill (0pt footprint unless FDA was lost after update)
+            if workspace.systemIntegration.needsPostUpdatePermissionAttention {
+                postUpdatePermissionBadgeButton
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
 
             // Subtle Unread Update Badge Pill (0pt footprint when up-to-date)
             if workspace.updateManager.hasUnreadAvailableUpdate {
@@ -314,6 +351,32 @@ public struct MainBrowserView: View {
                 .help("切换\(mode.localizedTitle)视图")
             }
         }
+    }
+
+    private var postUpdatePermissionBadgeButton: some View {
+        Button {
+            workspace.openPostUpdatePermissionSheet()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("权限待重授")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(FolioColors.gitModified)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(FolioColors.gitModified.opacity(0.14))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(FolioColors.gitModified.opacity(0.36), lineWidth: 0.7)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help("检测到更新后完全磁盘访问权限失效，点击查看 3 步快速重新授权引导")
     }
 
     private var updateAvailableBadgeButton: some View {
@@ -460,8 +523,11 @@ public struct MainBrowserView: View {
                     treeRoots: workspace.sidebarTreeRoots,
                     favorites: workspace.favorites,
                     volumes: workspace.volumes,
-                    iCloudURI: workspace.iCloudURI,
+                    systemCloudDrives: workspace.systemCloudDrives,
+                    hiddenSystemCloudDrives: workspace.hiddenSystemCloudDrives,
+                    customCloudDrives: workspace.customCloudDrives,
                     remoteBookmarks: workspace.remoteBookmarks,
+                    connectedRemoteIDs: workspace.connectedRemoteIDs,
                     onNavigate: { uri in
                         workspace.activePane.activeTagFilter = nil
                         workspace.activePane.navigate(to: uri, recordHistory: true)
@@ -482,6 +548,26 @@ public struct MainBrowserView: View {
                             workspace.activePane.activeTagFilter = tag
                         }
                     },
+                    onAddCloudDrive: {
+                        workspace.editingCloudDrive = nil
+                        workspace.showCloudDriveSheet = true
+                    },
+                    onEditCloudDrive: { drive in
+                        workspace.editingCloudDrive = drive
+                        workspace.showCloudDriveSheet = true
+                    },
+                    onDeleteCloudDrive: { drive in
+                        workspace.deleteCustomCloudDrive(drive)
+                    },
+                    onHideSystemCloudDrive: { drive in
+                        workspace.hideSystemCloudDrive(drive)
+                    },
+                    onRestoreAllHiddenCloudDrives: {
+                        workspace.restoreAllHiddenSystemCloudDrives()
+                    },
+                    onRefreshCloudDrives: {
+                        workspace.refreshCloudDrives(showFeedback: true)
+                    },
                     onAddRemote: {
                         workspace.editingRemoteBookmark = nil
                         workspace.showRemoteSheet = true
@@ -492,6 +578,9 @@ public struct MainBrowserView: View {
                     },
                     onDeleteRemote: { bookmark in
                         workspace.deleteRemoteBookmark(bookmark)
+                    },
+                    onDisconnectRemote: { bookmark in
+                        workspace.disconnectRemoteBookmark(bookmark)
                     },
                     onRemoveFavorite: { fav in
                         workspace.removeFavorite(fav)

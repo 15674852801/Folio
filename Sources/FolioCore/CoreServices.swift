@@ -136,7 +136,13 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
 
     public func createDirectory(at uri: FileURI) async throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return
+        }
+        let parent = url.deletingLastPathComponent()
+        let parentExists = FileManager.default.fileExists(atPath: parent.path)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: !parentExists)
     }
 
     public func move(from source: FileURI, to destination: FileURI) async throws {
@@ -146,7 +152,39 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: src.path) else {
             throw VFSError.notFound(source)
         }
-        try FileManager.default.moveItem(at: src, to: dst)
+        let dstExistedBefore = FileManager.default.fileExists(atPath: dst.path)
+        do {
+            try FileManager.default.moveItem(at: src, to: dst)
+        } catch let originalError {
+            guard !dstExistedBefore else { throw originalError }
+
+            let sameDev = Self.isSameDevice(src, dst.deletingLastPathComponent())
+            if sameDev {
+                // Mounted FUSE / WebDAV / cloud volumes occasionally fail Foundation move preflight
+                // checks even when POSIX rename(2) succeeds cleanly.
+                if Darwin.rename(src.path, dst.path) == 0 {
+                    return
+                }
+                let renameErr = errno
+                guard renameErr == EXDEV || renameErr == ENOTSUP || renameErr == EOPNOTSUPP else {
+                    throw originalError
+                }
+            }
+
+            // Cross-volume or metadata-restricted mount (e.g. local disk <-> 115Mac / WebDAV / FUSE):
+            // fall back to pure data-stream copy (skipping unsupported xattrs/ACLs) + source removal.
+            var copiedCleanly = false
+            do {
+                try await Self.streamCopyLocal(from: src, to: dst)
+                copiedCleanly = true
+                try await deletePermanently(itemAt: source)
+            } catch {
+                if !copiedCleanly {
+                    try? FileManager.default.removeItem(at: dst)
+                }
+                throw originalError
+            }
+        }
     }
 
     public func copy(from source: FileURI, to destination: FileURI) async throws {
@@ -156,7 +194,21 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: src.path) else {
             throw VFSError.notFound(source)
         }
-        try FileManager.default.copyItem(at: src, to: dst)
+        let dstExistedBefore = FileManager.default.fileExists(atPath: dst.path)
+        do {
+            try FileManager.default.copyItem(at: src, to: dst)
+        } catch let originalError {
+            guard !dstExistedBefore else { throw originalError }
+            // Mounted cloud / WebDAV / FUSE / exFAT volumes often reject macOS xattrs, ACLs, or
+            // Finder flags copied by `FileManager.copyItem`. Retry with pure data-stream copy.
+            try? FileManager.default.removeItem(at: dst)
+            do {
+                try await Self.streamCopyLocal(from: src, to: dst)
+            } catch {
+                try? FileManager.default.removeItem(at: dst)
+                throw originalError
+            }
+        }
     }
 
     public func trash(itemAt uri: FileURI) async throws {
@@ -167,8 +219,91 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
 
     public func deletePermanently(itemAt uri: FileURI) async throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
-        guard FileManager.default.fileExists(atPath: url.path) else { throw VFSError.notFound(uri) }
-        try FileManager.default.removeItem(at: url)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            throw VFSError.notFound(uri)
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch let originalError {
+            if isDir.boolValue {
+                do {
+                    try Self.removeDirectoryBottomUp(at: url)
+                    return
+                } catch {
+                    throw originalError
+                }
+            }
+            throw originalError
+        }
+    }
+
+    private static func isSameDevice(_ a: URL, _ b: URL) -> Bool {
+        var sa = stat()
+        var sb = stat()
+        guard Darwin.lstat(a.path, &sa) == 0,
+              Darwin.lstat(b.resolvingSymlinksInPath().path, &sb) == 0 else {
+            return false
+        }
+        return sa.st_dev == sb.st_dev
+    }
+
+    private static func streamCopyLocal(from src: URL, to dst: URL) async throws {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+
+        var st = stat()
+        if Darwin.lstat(src.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            if let target = try? fm.destinationOfSymbolicLink(atPath: src.path) {
+                try fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)
+                return
+            }
+        }
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: src.path, isDirectory: &isDir) else {
+            throw VFSError.notFound(FileURI.fileURL(src))
+        }
+
+        if isDir.boolValue {
+            let parentExists = fm.fileExists(atPath: dst.deletingLastPathComponent().path)
+            try fm.createDirectory(at: dst, withIntermediateDirectories: !parentExists)
+            let children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
+            for child in children {
+                try await streamCopyLocal(from: child, to: dst.appendingPathComponent(child.lastPathComponent))
+            }
+        } else {
+            let reader = try LocalFileReadStream(url: src)
+            let writer = try LocalFileWriteStream(url: dst)
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    let chunk = try await reader.read(maxLength: 256 * 1024)
+                    if chunk.isEmpty { break }
+                    try await writer.write(chunk)
+                }
+                try await writer.close()
+                try await reader.close()
+            } catch {
+                try? await reader.close()
+                try? await writer.close()
+                throw error
+            }
+        }
+    }
+
+    private static func removeDirectoryBottomUp(at directoryURL: URL) throws {
+        let fm = FileManager.default
+        let children = try fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [])
+        for child in children {
+            let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isDirectory == true && vals?.isSymbolicLink != true {
+                try removeDirectoryBottomUp(at: child)
+            } else {
+                try fm.removeItem(at: child)
+            }
+        }
+        try fm.removeItem(at: directoryURL)
     }
 
     public func materializeToLocalTemp(uri: FileURI) async throws -> URL {
@@ -549,6 +684,38 @@ public enum VolumeManager {
     public static func observeVolumeChanges() -> AsyncStream<[MountedVolume]> {
         VolumeEjectBridge.observe()
     }
+
+    /// Returns `true` if macOS exposes a Trash directory for the volume hosting `uri`.
+    /// Mounted WebDAV / FUSE / virtual cloud drives (such as 115Mac, rclone, CloudDrive2)
+    /// and remote VFS schemes return `false`.
+    public static func supportsTrash(for uri: FileURI) -> Bool {
+        guard let url = uri.localFileURL else { return false }
+        let probeURL: URL = FileManager.default.fileExists(atPath: url.path)
+            ? url
+            : url.deletingLastPathComponent()
+        return (try? FileManager.default.url(
+            for: .trashDirectory,
+            in: .userDomainMask,
+            appropriateFor: probeURL,
+            create: false
+        )) != nil
+    }
+
+    /// Returns the human-readable volume name hosting a local `FileURI` (e.g. `"115Mac"` or `"Macintosh HD"`).
+    public static func volumeName(for uri: FileURI) -> String? {
+        guard let url = uri.localFileURL else { return nil }
+        if let name = try? url.resourceValues(forKeys: [.volumeNameKey]).volumeName, !name.isEmpty {
+            return name
+        }
+        let path = uri.path
+        if path.hasPrefix("/Volumes/") {
+            let remainder = path.dropFirst("/Volumes/".count)
+            if let firstSeg = remainder.split(separator: "/").first, !firstSeg.isEmpty {
+                return String(firstSeg)
+            }
+        }
+        return nil
+    }
 }
 
 public enum ICloudManager {
@@ -587,6 +754,391 @@ public enum ICloudManager {
     public static func evictLocalCopy(uri: FileURI) throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
         try FileManager.default.evictUbiquitousItem(at: url)
+    }
+}
+
+// MARK: - System Cloud Drive Auto-Discovery & Custom Cloud Drive Persistence
+
+public enum CloudDriveManager {
+    /// Standard macOS File Provider cloud storage directory (`~/Library/CloudStorage`).
+    public static func cloudStorageDirectoryURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory.appendingPathComponent("Library/CloudStorage", isDirectory: true)
+    }
+
+    /// Discovers installed system cloud drives:
+    /// 1. iCloud Drive (`~/Library/Mobile Documents/com~apple~CloudDocs`)
+    /// 2. macOS File Provider mounts inside `~/Library/CloudStorage/*` (Google Drive, OneDrive, Dropbox, Box, pCloud, etc.)
+    /// 3. Classic desktop sync folders (`~/Google Drive`, `~/Dropbox`, `~/OneDrive`, `~/Box`, `~/Nutstore Files`, `~/坚果云`)
+    public static func discoverSystemCloudDrives(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        excludingIDs: Set<String> = []
+    ) -> [CloudDriveItem] {
+        let fm = FileManager.default
+        var results: [CloudDriveItem] = []
+        var seenCanonicalPaths: Set<String> = []
+        var detectedKindsInCloudStorage: Set<CloudDriveKind> = []
+
+        // 1. iCloud Drive
+        let iCloudURL = homeDirectory
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        var isICloudDir: ObjCBool = false
+        if fm.fileExists(atPath: iCloudURL.path, isDirectory: &isICloudDir), isICloudDir.boolValue {
+            let canonical = iCloudURL.resolvingSymlinksInPath().standardizedFileURL.path
+            seenCanonicalPaths.insert(canonical)
+            results.append(CloudDriveItem(
+                id: "system:icloud",
+                name: "iCloud Drive",
+                uri: FileURI.fileURL(iCloudURL),
+                kind: .iCloud,
+                source: .iCloud,
+                symbolName: "icloud.fill"
+            ))
+        }
+
+        // 2. macOS File Provider CloudStorage (`~/Library/CloudStorage/*`)
+        struct ParsedEntry {
+            let url: URL
+            let rawName: String
+            let kind: CloudDriveKind
+            let baseName: String
+            let account: String?
+        }
+
+        var cloudEntries: [ParsedEntry] = []
+        let cloudStorageURL = cloudStorageDirectoryURL(homeDirectory: homeDirectory)
+        if let children = try? fm.contentsOfDirectory(
+            at: cloudStorageURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                let rawName = child.lastPathComponent
+                if rawName.hasPrefix(".") { continue }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue else {
+                    continue
+                }
+                let canonical = child.resolvingSymlinksInPath().standardizedFileURL.path
+                guard seenCanonicalPaths.insert(canonical).inserted else { continue }
+
+                let parsed = parseCloudStorageFolderName(rawName)
+                if parsed.kind != .custom {
+                    detectedKindsInCloudStorage.insert(parsed.kind)
+                }
+                cloudEntries.append(ParsedEntry(
+                    url: child,
+                    rawName: rawName,
+                    kind: parsed.kind,
+                    baseName: parsed.baseName,
+                    account: parsed.account
+                ))
+            }
+        }
+
+        let baseNameCounts = Dictionary(grouping: cloudEntries, by: \.baseName).mapValues(\.count)
+        var detectedCloudItems: [CloudDriveItem] = cloudEntries.map { entry in
+            let displayName: String
+            if let account = entry.account, !account.isEmpty {
+                let isDuplicateBase = (baseNameCounts[entry.baseName] ?? 0) > 1
+                if isDuplicateBase {
+                    displayName = "\(entry.baseName) (\(account))"
+                } else if entry.kind == .oneDrive && account.lowercased() != "personal" {
+                    displayName = "\(entry.baseName) - \(account)"
+                } else {
+                    displayName = entry.baseName
+                }
+            } else {
+                displayName = entry.baseName
+            }
+
+            return CloudDriveItem(
+                id: "system:cloudstorage:\(entry.rawName)",
+                name: displayName,
+                uri: FileURI.fileURL(entry.url),
+                kind: entry.kind,
+                source: .systemDetected,
+                symbolName: entry.kind.defaultSymbolName,
+                subtitle: entry.account
+            )
+        }
+
+        // 3. Classic desktop sync folder fallback (skip if same canonical path or same provider already detected)
+        let classicCandidates: [(relativePath: String, kind: CloudDriveKind, title: String)] = [
+            ("Google Drive", .googleDrive, "Google Drive"),
+            ("Dropbox", .dropbox, "Dropbox"),
+            ("OneDrive", .oneDrive, "OneDrive"),
+            ("Box", .box, "Box"),
+            ("Box Sync", .box, "Box Sync"),
+            ("pCloud Drive", .pCloud, "pCloud"),
+            ("Nutstore Files", .jianguoyun, "坚果云"),
+            ("坚果云", .jianguoyun, "坚果云")
+        ]
+        for candidate in classicCandidates {
+            if detectedKindsInCloudStorage.contains(candidate.kind) { continue }
+            let candidateURL = homeDirectory.appendingPathComponent(candidate.relativePath, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: candidateURL.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            let canonical = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenCanonicalPaths.insert(canonical).inserted else { continue }
+            detectedKindsInCloudStorage.insert(candidate.kind)
+            detectedCloudItems.append(CloudDriveItem(
+                id: "system:classic:\(candidate.relativePath)",
+                name: candidate.title,
+                uri: FileURI.fileURL(candidateURL),
+                kind: candidate.kind,
+                source: .systemDetected,
+                symbolName: candidate.kind.defaultSymbolName
+            ))
+        }
+
+        detectedCloudItems.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        results.append(contentsOf: detectedCloudItems)
+        if excludingIDs.isEmpty {
+            return results
+        }
+        return results.filter { !excludingIDs.contains($0.id) }
+    }
+
+    /// Infers a `CloudDriveKind` from a display name or folder name.
+    public static func inferCloudDriveKind(from name: String) -> CloudDriveKind {
+        parseCloudStorageFolderName(name).kind
+    }
+
+    /// Parses macOS `~/Library/CloudStorage` directory names (e.g. `GoogleDrive-alice@gmail.com`,
+    /// `OneDrive-Personal`, `Box-Box`, `Dropbox`, `Nutstore-...`) into structured provider info.
+    public static func parseCloudStorageFolderName(
+        _ rawName: String
+    ) -> (kind: CloudDriveKind, baseName: String, account: String?) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        func splitSuffix(after prefix: String) -> String? {
+            guard lower.hasPrefix(prefix) else { return nil }
+            let remainder = String(trimmed.dropFirst(prefix.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-_ ()"))
+            return remainder.isEmpty ? nil : remainder
+        }
+
+        if lower.hasPrefix("googledrive") || lower.hasPrefix("google drive") {
+            let suffix = splitSuffix(after: "googledrive") ?? splitSuffix(after: "google drive")
+            return (.googleDrive, "Google Drive", suffix)
+        }
+        if lower.hasPrefix("onedrive") {
+            let suffix = splitSuffix(after: "onedrive")
+            return (.oneDrive, "OneDrive", suffix)
+        }
+        if lower.hasPrefix("dropbox") {
+            let suffix = splitSuffix(after: "dropbox")
+            return (.dropbox, "Dropbox", suffix)
+        }
+        if lower == "box" || lower.hasPrefix("box-") || lower.hasPrefix("box ") {
+            let suffix = splitSuffix(after: "box")
+            let cleaned = (suffix?.lowercased() == "box") ? nil : suffix
+            return (.box, "Box", cleaned)
+        }
+        if lower.hasPrefix("pcloud") {
+            let suffix = splitSuffix(after: "pcloud drive") ?? splitSuffix(after: "pcloud")
+            return (.pCloud, "pCloud", suffix)
+        }
+        if lower.hasPrefix("nutstore") || trimmed.hasPrefix("坚果云") {
+            let suffix = splitSuffix(after: "nutstore") ?? splitSuffix(after: "坚果云")
+            return (.jianguoyun, "坚果云", suffix)
+        }
+        if lower.hasPrefix("baidunetdisk") || lower.hasPrefix("baidu") || trimmed.hasPrefix("百度网盘") {
+            let suffix = splitSuffix(after: "baidunetdisk") ?? splitSuffix(after: "百度网盘")
+            return (.baiduNetdisk, "百度网盘", suffix)
+        }
+        if lower.hasPrefix("aliyun") || lower.hasPrefix("alidrive") || trimmed.hasPrefix("阿里云盘") {
+            let suffix = splitSuffix(after: "aliyundrive") ?? splitSuffix(after: "aliyun") ?? splitSuffix(after: "阿里云盘")
+            return (.aliyunDrive, "阿里云盘", suffix)
+        }
+        if lower.hasPrefix("115") {
+            let suffix = splitSuffix(after: "115网盘") ?? splitSuffix(after: "115mac") ?? splitSuffix(after: "115")
+            return (.cloud115, "115网盘", suffix)
+        }
+        if lower.hasPrefix("quark") || trimmed.hasPrefix("夸克") {
+            let suffix = splitSuffix(after: "quark") ?? splitSuffix(after: "夸克网盘") ?? splitSuffix(after: "夸克")
+            return (.quark, "夸克网盘", suffix)
+        }
+        if lower.hasPrefix("icloud") {
+            return (.iCloud, "iCloud Drive", nil)
+        }
+        if lower.hasPrefix("protondrive") {
+            let suffix = splitSuffix(after: "protondrive")
+            return (.custom, "Proton Drive", suffix)
+        }
+
+        // Generic provider inside ~/Library/CloudStorage (e.g. Nextcloud, SynologyDrive, MEGA)
+        if let dashIdx = trimmed.firstIndex(of: "-") {
+            let prefix = String(trimmed[..<dashIdx]).trimmingCharacters(in: .whitespaces)
+            let suffix = String(trimmed[trimmed.index(after: dashIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty && !suffix.isEmpty {
+                return (.custom, prefix, suffix)
+            }
+        }
+        return (.custom, trimmed, nil)
+    }
+
+    /// Watches `~/Library/CloudStorage` for newly added or removed macOS File Provider cloud drives.
+    public static func observeCloudStorageChanges(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AsyncStream<[CloudDriveItem]> {
+        let cloudDir = cloudStorageDirectoryURL(homeDirectory: homeDirectory)
+        return AsyncStream { continuation in
+            continuation.yield(discoverSystemCloudDrives(homeDirectory: homeDirectory))
+            guard FileManager.default.fileExists(atPath: cloudDir.path) else {
+                continuation.finish()
+                return
+            }
+            let watchStream = DirectoryWatcher.watch(uri: FileURI.fileURL(cloudDir))
+            let task = Task {
+                for await _ in watchStream {
+                    if Task.isCancelled { break }
+                    continuation.yield(discoverSystemCloudDrives(homeDirectory: homeDirectory))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+}
+
+public final class CustomCloudDriveStore: @unchecked Sendable {
+    public static let shared = CustomCloudDriveStore()
+
+    private let lock = NSLock()
+    private let storageURL: URL
+    private var drives: [CloudDriveItem] = []
+
+    public init(storageURL: URL? = nil) {
+        if let custom = storageURL {
+            self.storageURL = custom
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            self.storageURL = appSupport
+                .appendingPathComponent("Folio", isDirectory: true)
+                .appendingPathComponent("cloud-drives.json")
+        }
+        self.drives = Self.loadFromDisk(url: self.storageURL)
+    }
+
+    public func allDrives() -> [CloudDriveItem] {
+        lock.withLock { drives }
+    }
+
+    public func drive(id: String) -> CloudDriveItem? {
+        lock.withLock { drives.first { $0.id == id } }
+    }
+
+    public func upsert(_ drive: CloudDriveItem) throws {
+        var normalized = drive
+        normalized.source = .custom
+        try lock.withLock {
+            if let idx = drives.firstIndex(where: { $0.id == normalized.id }) {
+                drives[idx] = normalized
+            } else {
+                drives.append(normalized)
+            }
+            try Self.saveToDisk(drives, url: storageURL)
+        }
+    }
+
+    public func remove(id: String) throws {
+        try lock.withLock {
+            guard let idx = drives.firstIndex(where: { $0.id == id }) else { return }
+            drives.remove(at: idx)
+            try Self.saveToDisk(drives, url: storageURL)
+        }
+    }
+
+    private static func loadFromDisk(url: URL) -> [CloudDriveItem] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([CloudDriveItem].self, from: data)) ?? []
+    }
+
+    private static func saveToDisk(_ items: [CloudDriveItem], url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(items)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+/// Persists IDs of auto-detected system cloud drives (e.g. OneDrive, iCloud) that the user chose to hide from the sidebar.
+public final class HiddenSystemCloudDriveStore: @unchecked Sendable {
+    public static let shared = HiddenSystemCloudDriveStore()
+
+    private let lock = NSLock()
+    private let storageURL: URL
+    private var hiddenSet: Set<String> = []
+
+    public init(storageURL: URL? = nil) {
+        if let custom = storageURL {
+            self.storageURL = custom
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+            self.storageURL = appSupport
+                .appendingPathComponent("Folio", isDirectory: true)
+                .appendingPathComponent("hidden-cloud-drives.json")
+        }
+        self.hiddenSet = Self.loadFromDisk(url: self.storageURL)
+    }
+
+    public func hiddenIDs() -> Set<String> {
+        lock.withLock { hiddenSet }
+    }
+
+    public func isHidden(id: String) -> Bool {
+        lock.withLock { hiddenSet.contains(id) }
+    }
+
+    public func hide(id: String) throws {
+        try lock.withLock {
+            if hiddenSet.insert(id).inserted {
+                try Self.saveToDisk(hiddenSet, url: storageURL)
+            }
+        }
+    }
+
+    public func unhide(id: String) throws {
+        try lock.withLock {
+            if hiddenSet.remove(id) != nil {
+                try Self.saveToDisk(hiddenSet, url: storageURL)
+            }
+        }
+    }
+
+    public func clearAll() throws {
+        try lock.withLock {
+            guard !hiddenSet.isEmpty else { return }
+            hiddenSet.removeAll()
+            try Self.saveToDisk(hiddenSet, url: storageURL)
+        }
+    }
+
+    private static func loadFromDisk(url: URL) -> Set<String> {
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(list)
+    }
+
+    private static func saveToDisk(_ ids: Set<String>, url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(Array(ids).sorted())
+        try data.write(to: url, options: .atomic)
     }
 }
 

@@ -85,6 +85,9 @@ public final class PaneViewModel: Identifiable {
     public var onDirectoryNavigated: ((FileURI) -> Void)?
 
     @ObservationIgnored
+    public var onRemoteLoadSucceeded: ((FileURI) -> Void)?
+
+    @ObservationIgnored
     public var onSelectionChanged: (([FileItem]) -> Void)?
 
     @ObservationIgnored
@@ -280,6 +283,38 @@ public final class PaneViewModel: Identifiable {
         pendingCommand = BrowserViewCommand(kind)
     }
 
+    /// Detaches this pane from a disconnected remote bookmark: cancels in-flight loads,
+    /// strips stale remote history entries for that host, frees cached items, and navigates
+    /// back to a safe local folder if currently browsing that remote.
+    @discardableResult
+    public func detachFromRemoteHost(_ hostID: String, fallbackURI: FileURI = .homeDirectory) -> Bool {
+        backStack.removeAll { $0.isRemote && $0.host == hostID }
+        forwardStack.removeAll { $0.isRemote && $0.host == hostID }
+
+        guard currentURI.isRemote && currentURI.host == hostID else {
+            return false
+        }
+
+        loadTask?.cancel()
+        watchTask?.cancel()
+        watchDebounceTask?.cancel()
+        gitTask?.cancel()
+        spotlightTask?.cancel()
+
+        rawItems = []
+        displayedItems = []
+        displayedFolderCount = 0
+        displayedFileCount = 0
+        selectedURIs = []
+        cachedSelectedItemsByURI.removeAll()
+        errorMessage = nil
+        isLoading = false
+
+        let destination = backStack.popLast() ?? fallbackURI
+        navigate(to: destination, recordHistory: false)
+        return true
+    }
+
     // MARK: - Directory Loading & Live Watching
 
     public func reload(preserveSelection: Bool = true, isNavigation: Bool = false) {
@@ -327,6 +362,9 @@ public final class PaneViewModel: Identifiable {
                     self.applyLoadedItems(finalItems, isQuietRefresh: !isNavigation)
                     if self.isLoading { self.isLoading = false }
                     if self.errorMessage != nil { self.errorMessage = nil }
+                    if targetURI.isRemote {
+                        self.onRemoteLoadSucceeded?(targetURI)
+                    }
 
                     if !highlights.isEmpty {
                         self.selectedURIs = Set(highlights)

@@ -314,6 +314,7 @@ private struct SystemIntegrationSettingsTab: View {
     @Bindable var globalHotkey: GlobalHotkeyManager
 
     @State private var statusAlertMessage: String?
+    @State private var showLocalPermissionGuide = false
 
     var body: some View {
         Form {
@@ -391,6 +392,47 @@ private struct SystemIntegrationSettingsTab: View {
                         .controlSize(.small)
                     }
                 }
+
+                if systemIntegration.needsPostUpdatePermissionAttention {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(FolioColors.gitModified)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("检测到更新后旧权限已失效")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(FolioColors.textPrimary)
+                            Text("开源未公证版升级后，请在系统设置中先选中旧 Folio 点「−」删除，再点「+」重新添加当前应用。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(FolioColors.textSecondary)
+                        }
+                        Spacer()
+                        Button("查看 3 步引导") {
+                            showLocalPermissionGuide = true
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(FolioColors.gitModified.opacity(0.09))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(FolioColors.gitModified.opacity(0.32), lineWidth: 0.75)
+                            )
+                    )
+                } else if !systemIntegration.hasFullDiskAccess {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("提示：若系统设置中 Folio 开关已开启但此处仍显示未授权（常见于更新版本后），请先选中 Folio 点「−」移除，再点「+」重新添加。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(FolioColors.textSecondary)
+                        Spacer(minLength: 6)
+                        Button("定位 Folio.app") {
+                            _ = systemIntegration.revealCurrentAppInFinder()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
 
             Section("全局呼出热键") {
@@ -419,6 +461,23 @@ private struct SystemIntegrationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            _ = systemIntegration.refreshFullDiskAccessStatus()
+        }
+        .sheet(isPresented: $showLocalPermissionGuide) {
+            PostUpdatePermissionSheet(
+                systemIntegration: systemIntegration,
+                prompt: systemIntegration.makeCurrentPermissionGuidePrompt(),
+                onDismissForThisVersion: {
+                    systemIntegration.dismissPostUpdatePermissionSheet()
+                    showLocalPermissionGuide = false
+                },
+                onPermissionRestored: {
+                    showLocalPermissionGuide = false
+                    workspace.showToast("完全磁盘访问权限已恢复生效")
+                }
+            )
+        }
     }
 }
 

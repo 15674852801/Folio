@@ -855,7 +855,9 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         let row = outlineView.row(forItem: node)
         guard row >= 0 else { return }
         outlineView.scrollRowToVisible(row)
-        if let nameCell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HierarchicalNameCellView {
+        outlineView.layoutSubtreeIfNeeded()
+        if let nameCell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: true) as? HierarchicalNameCellView {
+            nameCell.layoutSubtreeIfNeeded()
             nameCell.beginInlineRename()
         }
     }
@@ -2069,7 +2071,7 @@ private final class FolioDisclosureButton: NSView {
 // MARK: - Name Cell View (Indent + Disclosure + Icon + Editable Dimmed Name + iCloud + Tags + Git)
 
 @MainActor
-private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelegate {
+private final class HierarchicalNameCellView: NSTableCellView {
     private let indentSpacer = NSView()
     private let disclosureButton = FolioDisclosureButton()
     private let loadingSpinner = NSProgressIndicator()
@@ -2084,6 +2086,9 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
     private var indentWidthConstraint: NSLayoutConstraint!
     private var iconWidthConstraint: NSLayoutConstraint!
     private var iconHeightConstraint: NSLayoutConstraint!
+
+    private var inlineRenameField: FolioInlineRenameField?
+    private var renameFieldConstraints: [NSLayoutConstraint] = []
 
     private var currentItem: FileItem?
     private var currentOptions: BrowserDisplayOptions = BrowserDisplayOptions()
@@ -2104,8 +2109,23 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        teardownInlineRename(restoreFocus: false)
+        currentItem = nil
+        isActiveSelectedState = false
+    }
+
+    override func layout() {
+        super.layout()
+        if isInlineEditing {
+            inlineRenameField?.updateMaxWidth(availableRenameMaxWidth())
+        }
+    }
+
     private func setupViews() {
         wantsLayer = true
+        clipsToBounds = false
 
         indentSpacer.translatesAutoresizingMaskIntoConstraints = false
         indentWidthConstraint = indentSpacer.widthAnchor.constraint(equalToConstant: 0)
@@ -2144,7 +2164,6 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         nameField.cell?.usesSingleLineMode = true
         nameField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         nameField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        nameField.delegate = self
 
         iCloudIcon.imageScaling = .scaleProportionallyDown
         iCloudIcon.translatesAutoresizingMaskIntoConstraints = false
@@ -2188,6 +2207,9 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         options: BrowserDisplayOptions
     ) {
         let sameItem = (currentItem?.uri == item.uri)
+        if !sameItem && isInlineEditing {
+            teardownInlineRename(restoreFocus: false)
+        }
         self.currentItem = item
         self.currentOptions = options
         self.isActiveSelectedState = isActiveSelected
@@ -2217,12 +2239,22 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         iconImageView.image = FolioIcons.nsIcon(for: item, size: metrics.listIconSize)
 
         if !isInlineEditing {
+            nameField.alphaValue = 1
+            iCloudIcon.alphaValue = 1
+            tagDotsView.alphaValue = 1
+            gitPillView.alphaValue = 1
             nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
                 for: item,
                 density: options.density,
                 dimExtension: options.dimFileExtension,
                 isActiveSelected: isActiveSelected
             )
+        } else {
+            nameField.alphaValue = 0
+            iCloudIcon.alphaValue = 0
+            tagDotsView.alphaValue = 0
+            gitPillView.alphaValue = 0
+            inlineRenameField?.updateMaxWidth(availableRenameMaxWidth())
         }
 
         // iCloud badge
@@ -2264,37 +2296,56 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         }
     }
 
+    private func availableRenameMaxWidth() -> CGFloat {
+        let iconMaxX = iconImageView.convert(iconImageView.bounds, to: self).maxX
+        let trailingMargin: CGFloat = 8.0
+        let leadingGap: CGFloat = 2.0
+        return max(InlineRenameSizing.defaultMinWidth, bounds.width - iconMaxX - leadingGap - trailingMargin)
+    }
+
     func beginInlineRename() {
         guard let item = currentItem, !isInlineEditing else { return }
         isInlineEditing = true
-        nameField.isEditable = true
-        nameField.isSelectable = true
-        nameField.isBordered = true
-        nameField.bezelStyle = .roundedBezel
-        nameField.drawsBackground = true
-        nameField.backgroundColor = FolioColors.nsCanvas
-        nameField.font = FolioTypography.nsItemFont(currentOptions.density, medium: item.isDirectory)
-        nameField.textColor = FolioColors.nsTextPrimary
-        nameField.stringValue = item.name
 
-        window?.makeFirstResponder(nameField)
-        if let editor = nameField.currentEditor() {
-            let stemLength = (item.baseName as NSString).length
-            editor.selectedRange = NSRange(location: 0, length: stemLength)
+        nameField.alphaValue = 0
+        iCloudIcon.alphaValue = 0
+        tagDotsView.alphaValue = 0
+        gitPillView.alphaValue = 0
+
+        let renameField = FolioInlineRenameField()
+        addSubview(renameField)
+        let constraints = [
+            renameField.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 2.0),
+            renameField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            renameField.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8.0)
+        ]
+        NSLayoutConstraint.activate(constraints)
+        self.inlineRenameField = renameField
+        self.renameFieldConstraints = constraints
+
+        layoutSubtreeIfNeeded()
+        renameField.configureStyle(
+            font: FolioTypography.nsItemFont(currentOptions.density, medium: item.isDirectory),
+            density: currentOptions.density,
+            alignment: .left,
+            maxWidth: availableRenameMaxWidth()
+        )
+        renameField.onFinishEditing = { [weak self] committed, restoreFocus in
+            self?.finishInlineRename(committed: committed, restoreFocus: restoreFocus)
         }
+        renameField.beginEditing(
+            text: item.name,
+            selectionLength: (item.baseName as NSString).length
+        )
     }
 
-    private func endInlineRename(commit: Bool) {
+    private func finishInlineRename(committed: String?, restoreFocus: Bool) {
         guard isInlineEditing else { return }
-        let proposed = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        isInlineEditing = false
-        nameField.isEditable = false
-        nameField.isSelectable = false
-        nameField.isBordered = false
-        nameField.drawsBackground = false
+        let item = currentItem
+        teardownInlineRename(restoreFocus: restoreFocus)
 
-        if let item = currentItem {
-            if commit && !proposed.isEmpty && proposed != item.name {
+        if let item {
+            if let proposed = committed, !proposed.isEmpty, proposed != item.name {
                 onCommitRename?(proposed)
             }
             nameField.attributedStringValue = BrowserFormatters.makeFilenameAttributedString(
@@ -2306,19 +2357,24 @@ private final class HierarchicalNameCellView: NSTableCellView, NSTextFieldDelega
         }
     }
 
-    func controlTextDidEndEditing(_ obj: Notification) {
-        let movement = (obj.userInfo?["NSTextMovement"] as? Int) ?? 0
-        let cancelled = (movement == NSTextMovement.cancel.rawValue)
-        endInlineRename(commit: !cancelled)
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            endInlineRename(commit: false)
-            window?.makeFirstResponder(superview?.superview)
-            return true
+    private func teardownInlineRename(restoreFocus: Bool) {
+        isInlineEditing = false
+        if let field = inlineRenameField {
+            field.onFinishEditing = nil
+            field.cancelWithoutNotifying()
+            NSLayoutConstraint.deactivate(renameFieldConstraints)
+            renameFieldConstraints.removeAll()
+            field.removeFromSuperview()
+            inlineRenameField = nil
         }
-        return false
+        nameField.alphaValue = 1
+        iCloudIcon.alphaValue = 1
+        tagDotsView.alphaValue = 1
+        gitPillView.alphaValue = 1
+
+        if restoreFocus {
+            window?.makeFirstResponder(superview?.superview)
+        }
     }
 }
 

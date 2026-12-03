@@ -14,12 +14,13 @@ public struct FolioApp: App {
     public init() {}
 
     public var body: some Scene {
-        WindowGroup("Folio", id: "main-browser") {
+        Window("Folio", id: "main-browser") {
             MainBrowserView(workspace: workspace)
                 .frame(minWidth: 880, minHeight: 560)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 800)
+        .defaultLaunchBehavior(.presented)
         .handlesExternalEvents(matching: [])
         .commands {
             FolioMenuCommands(workspace: workspace)

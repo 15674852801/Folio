@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.1.1}"
-BUILD_NUM="${2:-3}"
+VERSION="${1:-1.2.0}"
+BUILD_NUM="${2:-4}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 ARCH="$(uname -m)"
 
@@ -19,6 +19,7 @@ echo "==> Packaging Folio v${VERSION} (build ${BUILD_NUM}, arch=${ARCH})..."
 FOLIO_VERSION="$VERSION" \
 FOLIO_BUILD="$BUILD_NUM" \
 FOLIO_GITHUB_REPO="$FOLIO_GITHUB_REPO" \
+FOLIO_SKIP_LSREGISTER=1 \
   "$ROOT_DIR/scripts/build-app.sh" release
 
 if [[ ! -d "$APP_BUNDLE" ]]; then

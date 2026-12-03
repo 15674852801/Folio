@@ -13,8 +13,8 @@ SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
 
 APP_NAME="Folio"
 BUNDLE_ID="com.folio.filemanager"
-FOLIO_VERSION="${FOLIO_VERSION:-1.1.1}"
-FOLIO_BUILD="${FOLIO_BUILD:-3}"
+FOLIO_VERSION="${FOLIO_VERSION:-1.2.0}"
+FOLIO_BUILD="${FOLIO_BUILD:-4}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
@@ -277,7 +277,7 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [[ -x "$LSREGISTER" ]]; then
+if [[ "${FOLIO_SKIP_LSREGISTER:-0}" != "1" && -x "$LSREGISTER" ]]; then
   echo "==> Registering app bundle with LaunchServices..."
   "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi

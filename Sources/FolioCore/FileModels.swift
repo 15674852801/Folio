@@ -378,6 +378,10 @@ public struct MountedVolume: Identifiable, Hashable, Codable, Sendable {
 
     public var formattedAvailableSpace: String? {
         guard let avail = availableCapacity else { return nil }
+        // Virtual / FUSE / WebDAV cloud mounts often report 0/0 capacity; avoid misleading "0 KB".
+        if avail <= 0 && (totalCapacity == nil || totalCapacity == 0) {
+            return nil
+        }
         return ByteCountFormatter.string(fromByteCount: avail, countStyle: .file)
     }
 
@@ -401,6 +405,99 @@ public struct MountedVolume: Identifiable, Hashable, Codable, Sendable {
         self.isNetworkVolume = isNetworkVolume
         self.totalCapacity = totalCapacity
         self.availableCapacity = availableCapacity
+    }
+}
+
+// MARK: - Cloud Drives (System Auto-Detected & Custom User Cloud Spaces)
+
+public enum CloudDriveKind: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
+    case iCloud
+    case googleDrive
+    case oneDrive
+    case dropbox
+    case box
+    case pCloud
+    case jianguoyun
+    case baiduNetdisk
+    case aliyunDrive
+    case cloud115
+    case quark
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .iCloud: return "iCloud Drive"
+        case .googleDrive: return "Google Drive"
+        case .oneDrive: return "OneDrive"
+        case .dropbox: return "Dropbox"
+        case .box: return "Box"
+        case .pCloud: return "pCloud"
+        case .jianguoyun: return "坚果云"
+        case .baiduNetdisk: return "百度网盘"
+        case .aliyunDrive: return "阿里云盘"
+        case .cloud115: return "115网盘"
+        case .quark: return "夸克网盘"
+        case .custom: return "自定义云盘"
+        }
+    }
+
+    public var defaultSymbolName: String {
+        switch self {
+        case .iCloud: return "icloud.fill"
+        case .googleDrive: return "cloud.fill"
+        case .oneDrive: return "cloud.fill"
+        case .dropbox: return "shippingbox.fill"
+        case .box: return "cube.box.fill"
+        case .pCloud: return "cloud.fill"
+        case .jianguoyun: return "cloud.fill"
+        case .baiduNetdisk: return "cloud.fill"
+        case .aliyunDrive: return "cloud.fill"
+        case .cloud115: return "externaldrive.connected.to.line.below.fill"
+        case .quark: return "cloud.fill"
+        case .custom: return "cloud.fill"
+        }
+    }
+}
+
+public enum CloudDriveSource: String, Codable, Sendable, Hashable {
+    case iCloud
+    case systemDetected
+    case custom
+}
+
+public struct CloudDriveItem: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public var name: String
+    public var uri: FileURI
+    public var kind: CloudDriveKind
+    public var source: CloudDriveSource
+    public var symbolName: String
+    public var subtitle: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        uri: FileURI,
+        kind: CloudDriveKind = .custom,
+        source: CloudDriveSource = .custom,
+        symbolName: String? = nil,
+        subtitle: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.uri = uri
+        self.kind = kind
+        self.source = source
+        self.symbolName = symbolName ?? kind.defaultSymbolName
+        self.subtitle = subtitle
+    }
+
+    /// True when the underlying local directory or mount point currently exists.
+    public var isAvailable: Bool {
+        guard let url = uri.localFileURL else { return true }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 }
 

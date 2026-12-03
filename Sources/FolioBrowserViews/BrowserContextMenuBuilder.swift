@@ -412,30 +412,47 @@ public enum BrowserContextMenuBuilder {
 
             menu.addItem(.separator())
 
-            let trashItem = makeItem(
-                title: "移至废纸篓",
-                symbol: "trash",
-                keyEquivalent: String(UnicodeScalar(NSBackspaceCharacter)!),
-                modifiers: [.command],
-                isEnabled: !isReadOnly,
-                trampoline: trampoline
-            ) { [weak delegate] in
-                delegate?.browserTrash(items: items)
-            }
-            menu.addItem(trashItem)
+            let supportsTrash = items.allSatisfy { VolumeManager.supportsTrash(for: $0.uri) }
 
-            let permDeleteItem = makeItem(
-                title: "立即永久删除…",
-                symbol: "trash.slash",
-                keyEquivalent: String(UnicodeScalar(NSBackspaceCharacter)!),
-                modifiers: [.command, .option],
-                isEnabled: !isReadOnly,
-                trampoline: trampoline
-            ) { [weak delegate] in
-                delegate?.browserDeletePermanently(items: items)
+            if supportsTrash {
+                let trashItem = makeItem(
+                    title: "移至废纸篓",
+                    symbol: "trash",
+                    keyEquivalent: String(UnicodeScalar(NSBackspaceCharacter)!),
+                    modifiers: [.command],
+                    isEnabled: !isReadOnly,
+                    trampoline: trampoline
+                ) { [weak delegate] in
+                    delegate?.browserTrash(items: items)
+                }
+                menu.addItem(trashItem)
+
+                let permDeleteItem = makeItem(
+                    title: "立即永久删除…",
+                    symbol: "trash.slash",
+                    keyEquivalent: String(UnicodeScalar(NSBackspaceCharacter)!),
+                    modifiers: [.command, .option],
+                    isEnabled: !isReadOnly,
+                    trampoline: trampoline
+                ) { [weak delegate] in
+                    delegate?.browserDeletePermanently(items: items)
+                }
+                permDeleteItem.isAlternate = true
+                menu.addItem(permDeleteItem)
+            } else {
+                // Volumes without a Trash (e.g. 115Mac, WebDAV, FUSE, remote VFS) surface direct delete cleanly.
+                let directDeleteItem = makeItem(
+                    title: "立即删除…",
+                    symbol: "trash.slash",
+                    keyEquivalent: String(UnicodeScalar(NSBackspaceCharacter)!),
+                    modifiers: [.command],
+                    isEnabled: !isReadOnly,
+                    trampoline: trampoline
+                ) { [weak delegate] in
+                    delegate?.browserDeletePermanently(items: items)
+                }
+                menu.addItem(directDeleteItem)
             }
-            permDeleteItem.isAlternate = true
-            menu.addItem(permDeleteItem)
         }
 
         return menu

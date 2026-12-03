@@ -179,4 +179,34 @@ final class UndoTransactionManagerTests {
         try await manager.performCreateFile(at: uri("f4.txt"))
         #expect(!manager.canRedo)
     }
+
+    @Test("Detects macOS volume-without-trash errors for mounted cloud drives")
+    func detectsTrashUnsupportedErrors() {
+        let cocoaUnsupported = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFeatureUnsupportedError,
+            userInfo: [NSLocalizedDescriptionKey: "未能将“新建文件夹”移到废纸篓，因为宗卷“115Mac”没有废纸篓。"]
+        )
+        #expect(UndoTransactionManager.isTrashUnsupportedError(cocoaUnsupported))
+
+        let posixNotSup = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP))
+        #expect(UndoTransactionManager.isTrashUnsupportedError(posixNotSup))
+
+        let wrapped = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileWriteUnknownError,
+            userInfo: [NSUnderlyingErrorKey: posixNotSup]
+        )
+        #expect(UndoTransactionManager.isTrashUnsupportedError(wrapped))
+
+        let chineseOnly = NSError(
+            domain: "com.thirdparty.fuse",
+            code: 99,
+            userInfo: [NSLocalizedDescriptionKey: "因为宗卷“115Mac”没有废纸篓。"]
+        )
+        #expect(UndoTransactionManager.isTrashUnsupportedError(chineseOnly))
+
+        let normalError = NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError)
+        #expect(!UndoTransactionManager.isTrashUnsupportedError(normalError))
+    }
 }

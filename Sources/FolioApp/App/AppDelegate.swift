@@ -14,6 +14,7 @@ private struct LaunchDiagnosticOptions {
     var forceDualPane: Bool = false
     var selectFirst: Bool = false
     var showUpdateSheet: Bool = false
+    var showPermissionSheet: Bool = false
     var waitSeconds: Double = 1.6
 
     var isDiagnosticRun: Bool {
@@ -57,6 +58,9 @@ private struct LaunchDiagnosticOptions {
                 idx += 1
             case "--show-update-sheet":
                 opts.showUpdateSheet = true
+                idx += 1
+            case "--show-permission-sheet":
+                opts.showPermissionSheet = true
                 idx += 1
             case "--light":
                 opts.forcedAppearance = .light
@@ -168,14 +172,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public static func configureMainWindowChrome() {
-        for window in NSApp.windows where window.canBecomeMain {
-            let ident = window.identifier?.rawValue ?? ""
-            if ident.localizedCaseInsensitiveContains("settings")
-                || window.className.localizedCaseInsensitiveContains("settings")
-                || window.className.localizedCaseInsensitiveContains("StatusBar") {
-                continue
+        for window in NSApp.windows {
+            let descriptor = MainBrowserWindowDescriptor(window: window)
+            if descriptor.isUsableMainBrowserWindow
+                || (descriptor.isMainBrowserCandidate && descriptor.isTaggedMainBrowser) {
+                applyMainWindowChrome(to: window)
             }
-            applyMainWindowChrome(to: window)
         }
     }
 
@@ -198,7 +200,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             self.ensureDiagnosticWindowExists()
             let preActionWait = max(0.95, self.diagnostics.waitSeconds - 0.55)
-            if self.diagnostics.selectFirst || self.diagnostics.showUpdateSheet {
+            if self.diagnostics.selectFirst || self.diagnostics.showUpdateSheet || self.diagnostics.showPermissionSheet {
                 DispatchQueue.main.asyncAfter(deadline: .now() + preActionWait) {
                     if self.diagnostics.selectFirst {
                         let pane = WorkspaceViewModel.shared.activePane
@@ -210,6 +212,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     if self.diagnostics.showUpdateSheet {
                         // Open UpdateSheet directly without hitting external GitHub network during offline/diagnostic capture
                         WorkspaceViewModel.shared.showUpdateSheet = true
+                    }
+                    if self.diagnostics.showPermissionSheet {
+                        WorkspaceViewModel.shared.showPostUpdatePermissionSheet = true
                     }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
                         self.performDiagnosticCapture()

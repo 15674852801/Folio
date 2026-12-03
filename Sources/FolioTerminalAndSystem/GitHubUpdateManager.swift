@@ -1043,6 +1043,17 @@ public final class GitHubUpdateManager {
             return
         }
 
+        // Record pre-update version & Full Disk Access state so the relaunched version
+        // can proactively guide the user if macOS invalidates ad-hoc TCC permissions.
+        let hadFullDiskAccess = SystemIntegrationManager.shared.refreshFullDiskAccessStatus().isGranted
+            || defaults.bool(forKey: "folio.fda.wasPreviouslyGranted")
+        SystemIntegrationManager.recordPendingInAppUpdate(
+            fromVersion: currentVersionString,
+            targetVersion: release.version.description,
+            hadFullDiskAccess: hadFullDiskAccess,
+            in: defaults
+        )
+
         // Give the detached bash helper a brief moment to initialize before terminating Folio.
         try? await Task.sleep(for: .milliseconds(120))
         NSApp?.terminate(nil)
