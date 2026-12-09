@@ -40,7 +40,6 @@ public final class PaneViewModel: Identifiable {
         }
     }
 
-    public var isEditingPath: Bool = false
     public var filterFocusTrigger: Int = 0
 
     public var filterQuery: String = "" {
@@ -215,8 +214,26 @@ public final class PaneViewModel: Identifiable {
 
         // Avoid pointless reload / scroll disturbance when re-clicking the already active folder.
         if !changed && !hasHighlights && !rawItems.isEmpty && errorMessage == nil {
-            isEditingPath = false
             return
+        }
+
+        // Fast-path: already in target folder and locating specific item(s) that are already loaded.
+        // Clear any active filter/tag/Spotlight mode so the item is guaranteed visible, then locate immediately.
+        if !changed && hasHighlights {
+            if isSpotlightMode { isSpotlightMode = false }
+            if !filterQuery.isEmpty { filterQuery = "" }
+            if activeTagFilter != nil { activeTagFilter = nil }
+
+            if errorMessage == nil && !rawItems.isEmpty {
+                let loadedURIs = Set(rawItems.map(\.uri))
+                if highlightURIs.allSatisfy({ loadedURIs.contains($0) }) {
+                    selectedURIs = Set(highlightURIs)
+                    if let firstHighlight = highlightURIs.first {
+                        sendCommand(.locateItem(firstHighlight))
+                    }
+                    return
+                }
+            }
         }
 
         if recordHistory && changed {
@@ -228,7 +245,6 @@ public final class PaneViewModel: Identifiable {
         }
 
         currentURI = uri
-        isEditingPath = false
         pendingHighlightURIs = highlightURIs
 
         if changed {
@@ -237,6 +253,7 @@ public final class PaneViewModel: Identifiable {
             gitSummary = nil
             if !filterQuery.isEmpty { filterQuery = "" }
             if isSpotlightMode { isSpotlightMode = false }
+            if hasHighlights && activeTagFilter != nil { activeTagFilter = nil }
             selectedURIs = Set(highlightURIs)
         } else if hasHighlights {
             selectedURIs = Set(highlightURIs)
@@ -369,7 +386,7 @@ public final class PaneViewModel: Identifiable {
                     if !highlights.isEmpty {
                         self.selectedURIs = Set(highlights)
                         if let firstHighlight = highlights.first {
-                            self.sendCommand(.scrollToItem(firstHighlight))
+                            self.sendCommand(.locateItem(firstHighlight))
                         }
                     } else if preserveSelection {
                         // Never overwrite user's latest selection with a stale snapshot, and never wipe

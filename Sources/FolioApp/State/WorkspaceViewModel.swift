@@ -338,6 +338,9 @@ public final class WorkspaceViewModel {
 
     // Modals, Popovers & Toast
     public var showCommandPalette: Bool = false
+    public var showGoToPath: Bool = false
+    public var goToPathPaneID: UUID? = nil
+    public var goToPathSessionID: UUID = UUID()
     public var showTransferPopover: Bool = false
     public var batchRenameTargetItems: [FileItem]? = nil
     public var showCloudDriveSheet: Bool = false
@@ -475,6 +478,180 @@ public final class WorkspaceViewModel {
 
     public var activePane: PaneViewModel {
         activeTab.activePane
+    }
+
+    public var goToPathTargetPane: PaneViewModel {
+        if let id = goToPathPaneID {
+            for tab in tabs {
+                if tab.leftPane.id == id { return tab.leftPane }
+                if tab.isDualPane && tab.rightPane.id == id { return tab.rightPane }
+            }
+        }
+        return activePane
+    }
+
+    // MARK: - Go To Path & File Locate
+
+    private func resignTextFirstResponderIfNeeded() {
+        guard let keyWindow = NSApp.keyWindow,
+              let responder = keyWindow.firstResponder,
+              (responder is NSTextView) || (responder is NSTextField) else {
+            return
+        }
+        keyWindow.makeFirstResponder(nil)
+    }
+
+    public func openGoToPath(for pane: PaneViewModel? = nil) {
+        if showCommandPalette {
+            resignTextFirstResponderIfNeeded()
+        }
+        withAnimation(FolioMotion.panelSpring) {
+            if showCommandPalette {
+                showCommandPalette = false
+            }
+            if let pane {
+                focusPane(pane)
+                goToPathPaneID = pane.id
+            } else {
+                goToPathPaneID = activePane.id
+            }
+            goToPathSessionID = UUID()
+            showGoToPath = true
+        }
+    }
+
+    public func closeGoToPath() {
+        resignTextFirstResponderIfNeeded()
+        withAnimation(FolioMotion.panelSpring) {
+            showGoToPath = false
+            goToPathPaneID = nil
+        }
+    }
+
+    public func closeCommandPalette() {
+        resignTextFirstResponderIfNeeded()
+        withAnimation(FolioMotion.panelSpring) {
+            showCommandPalette = false
+        }
+    }
+
+    public func toggleCommandPalette() {
+        if showCommandPalette || showGoToPath {
+            resignTextFirstResponderIfNeeded()
+        }
+        withAnimation(FolioMotion.panelSpring) {
+            if !showCommandPalette && showGoToPath {
+                showGoToPath = false
+                goToPathPaneID = nil
+            }
+            showCommandPalette.toggle()
+        }
+    }
+
+    @discardableResult
+    public func performPathJump(
+        rawInput: String,
+        targetPane: PaneViewModel? = nil,
+        allowFallbackToAncestor: Bool = false
+    ) -> Bool {
+        let pane = targetPane ?? goToPathTargetPane
+        focusPane(pane)
+        let resolution = PathJumpResolver.resolve(rawInput, baseDirectoryURI: pane.currentURI)
+
+        switch resolution.kind {
+        case .directory:
+            guard let dest = resolution.destinationDirectoryURI ?? resolution.targetURI else {
+                return false
+            }
+            if pane.isSpotlightMode { pane.isSpotlightMode = false }
+            if !pane.filterQuery.isEmpty { pane.filterQuery = "" }
+            if pane.activeTagFilter != nil { pane.activeTagFilter = nil }
+            pane.navigate(to: dest, recordHistory: true)
+            let name = Self.displayNameForPathJump(resolution: resolution, fallbackURI: dest)
+            showToast("已前往目录「\(name)」")
+            return true
+
+        case .file:
+            guard let dest = resolution.destinationDirectoryURI,
+                  let highlight = resolution.highlightItemURI ?? resolution.targetURI else {
+                return false
+            }
+            var enabledHidden = false
+            if resolution.requiresShowingHiddenFiles && !showHiddenFiles {
+                showHiddenFiles = true
+                enabledHidden = true
+            }
+            pane.navigate(to: dest, recordHistory: true, highlightURI: highlight)
+            let name = Self.displayNameForPathJump(resolution: resolution, fallbackURI: highlight)
+            if enabledHidden {
+                showToast("已开启显示隐藏文件，并定位高亮「\(name)」")
+            } else {
+                showToast("已定位并高亮「\(name)」")
+            }
+            return true
+
+        case .remote:
+            guard let uri = resolution.targetURI ?? resolution.destinationDirectoryURI else {
+                return false
+            }
+            showToast("正在连接远程路径「\(uri.displayPath)」…")
+            let router = self.router
+            Task { [weak self, weak pane] in
+                do {
+                    let meta = try await router.metadata(for: uri)
+                    guard let self, let pane else { return }
+                    if meta.isDirectory {
+                        pane.navigate(to: uri, recordHistory: true)
+                        self.showToast("已前往远程目录「\(meta.name)」")
+                    } else {
+                        var enabledHidden = false
+                        if (meta.isHidden || meta.name.hasPrefix(".")) && !self.showHiddenFiles {
+                            self.showHiddenFiles = true
+                            enabledHidden = true
+                        }
+                        let parent = uri.deletingLastPathComponent
+                        pane.navigate(to: parent, recordHistory: true, highlightURI: uri)
+                        if enabledHidden {
+                            self.showToast("已开启显示隐藏文件，并定位远程文件「\(meta.name)」")
+                        } else {
+                            self.showToast("已定位远程文件「\(meta.name)」")
+                        }
+                    }
+                } catch {
+                    guard let pane else { return }
+                    pane.navigate(to: uri, recordHistory: true)
+                }
+            }
+            return true
+
+        case .notFound:
+            if allowFallbackToAncestor, let ancestor = resolution.destinationDirectoryURI {
+                if pane.isSpotlightMode { pane.isSpotlightMode = false }
+                if !pane.filterQuery.isEmpty { pane.filterQuery = "" }
+                if pane.activeTagFilter != nil { pane.activeTagFilter = nil }
+                pane.navigate(to: ancestor, recordHistory: true)
+                let ancestorName = Self.displayNameForDirectory(ancestor)
+                showToast("目标不存在，已前往最近上级目录「\(ancestorName)」")
+                return true
+            }
+            return false
+        }
+    }
+
+    private static func displayNameForPathJump(resolution: PathJumpResolution, fallbackURI: FileURI) -> String {
+        if !resolution.displayName.isEmpty {
+            return resolution.displayName
+        }
+        return displayNameForDirectory(fallbackURI)
+    }
+
+    private static func displayNameForDirectory(_ uri: FileURI) -> String {
+        if uri.isLocal && uri.path == "/" {
+            let rootName = FileManager.default.displayName(atPath: "/")
+            return rootName.isEmpty ? "Macintosh HD" : rootName
+        }
+        let last = uri.lastPathComponent
+        return last == "/" ? "Macintosh HD" : last
     }
 
     public var displayOptions: BrowserDisplayOptions {
@@ -1470,6 +1647,17 @@ public final class WorkspaceViewModel {
 
     public func buildPaletteCommands() -> [PaletteCommand] {
         var list: [PaletteCommand] = [
+            PaletteCommand(
+                id: "cmd.goToPath",
+                title: "前往路径 / 定位文件…",
+                subtitle: "输入或粘贴任意本地/远程路径，文件自动打开上级并高亮定位",
+                category: "路径",
+                symbolName: "location.circle",
+                shortcutHint: "⌘⇧G"
+            ) { [weak self] in
+                self?.openGoToPath()
+            },
+
             PaletteCommand(
                 id: "cmd.dualPane",
                 title: activeTab.isDualPane ? "切换回单栏布局" : "一键开启左右双栏布局",

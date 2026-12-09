@@ -11,11 +11,11 @@ import FolioDesignSystem
 /// - Appends the single selected file/folder at the tail with its real native macOS icon
 /// - Renders real `NSWorkspace` native icons on every segment (volumes, Home, Desktop, Downloads, custom folders, files)
 /// - Horizontally scrollable with automatic scroll-to-tail on navigation/selection change
-/// - Interactive sibling-folder dropdown chevrons (`›`), right-click Finder context menu, and `⌘L` / click-empty-space `SF Mono` inline path editing
+/// - Interactive sibling-folder dropdown chevrons (`›`), right-click Finder context menu,
+///   click-empty-space trigger, and an always-visible trailing Go-To-Path button (`⌘⇧G` / `⌘L`)
 public struct FinderPathBarView: View {
     public let currentURI: FileURI
     public let selectedItem: FileItem?
-    @Binding public var isEditingPath: Bool
     public let showHiddenFiles: Bool
     public let isActivePane: Bool
     public let isDualPane: Bool
@@ -27,10 +27,8 @@ public struct FinderPathBarView: View {
     public let onOpenInOtherPane: (FileURI) -> Void
     public let onCopyPath: (FileURI, Bool) -> Void
     public let onOpenInTerminal: (FileURI) -> Void
+    public let onOpenGoToPath: () -> Void
     public let onActivatePane: () -> Void
-
-    @State private var pathDraft: String = ""
-    @FocusState private var isPathInputFocused: Bool
 
     private static let rootVolumeDisplayName: String = {
         let name = FileManager.default.displayName(atPath: "/")
@@ -40,7 +38,6 @@ public struct FinderPathBarView: View {
     public init(
         currentURI: FileURI,
         selectedItem: FileItem?,
-        isEditingPath: Binding<Bool>,
         showHiddenFiles: Bool,
         isActivePane: Bool,
         isDualPane: Bool = false,
@@ -51,11 +48,11 @@ public struct FinderPathBarView: View {
         onOpenInOtherPane: @escaping (FileURI) -> Void = { _ in },
         onCopyPath: @escaping (FileURI, Bool) -> Void = { _, _ in },
         onOpenInTerminal: @escaping (FileURI) -> Void = { _ in },
+        onOpenGoToPath: @escaping () -> Void = {},
         onActivatePane: @escaping () -> Void
     ) {
         self.currentURI = currentURI
         self.selectedItem = selectedItem
-        self._isEditingPath = isEditingPath
         self.showHiddenFiles = showHiddenFiles
         self.isActivePane = isActivePane
         self.isDualPane = isDualPane
@@ -66,6 +63,7 @@ public struct FinderPathBarView: View {
         self.onOpenInOtherPane = onOpenInOtherPane
         self.onCopyPath = onCopyPath
         self.onOpenInTerminal = onOpenInTerminal
+        self.onOpenGoToPath = onOpenGoToPath
         self.onActivatePane = onActivatePane
     }
 
@@ -92,34 +90,16 @@ public struct FinderPathBarView: View {
     }
 
     public var body: some View {
-        Group {
-            if isEditingPath {
-                editablePathField
-                    .padding(.horizontal, isDualPane ? 8 : 10)
-                    .transition(.opacity.combined(with: .scale(scale: 0.995)))
-            } else {
-                finderPathStrip
-                    .transition(.opacity)
+        finderPathStrip
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .background(FolioColors.canvas)
+            .clipped()
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(FolioColors.borderSubtle)
+                    .frame(height: 0.5)
             }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: 28)
-        .background(FolioColors.canvas)
-        .clipped()
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(FolioColors.borderSubtle)
-                .frame(height: 0.5)
-        }
-        .animation(FolioMotion.snappySpring, value: isEditingPath)
-        .onChange(of: isEditingPath) { _, editing in
-            if editing {
-                pathDraft = currentURI.isLocal ? currentURI.path : currentURI.rawValue
-                DispatchQueue.main.async {
-                    isPathInputFocused = true
-                }
-            }
-        }
     }
 
     // MARK: - Complete Un-truncated Finder Path Strip
@@ -219,9 +199,9 @@ public struct FinderPathBarView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 onActivatePane()
-                                isEditingPath = true
+                                onOpenGoToPath()
                             }
-                            .help("点击空白处或按 ⌘L 直接编辑完整路径")
+                            .help("点击空白处或按 ⌘⇧G / ⌘L 前往路径或定位文件")
                             .id("finder-path-tail-spacer")
                     }
                     .padding(.leading, displayScheme == .file ? (isDualPane ? 8 : 10) : 2)
@@ -231,14 +211,14 @@ public struct FinderPathBarView: View {
                 .folioScrollEdgeSafe()
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background(
-                    // Clicking remaining trailing empty area beyond scroll content also edits path
+                    // Clicking or double-clicking remaining trailing empty area opens Go-To-Path overlay
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture {
                             onActivatePane()
-                            isEditingPath = true
+                            onOpenGoToPath()
                         }
-                        .help("点击空白处或按 ⌘L 直接编辑完整路径")
+                        .help("点击空白处或按 ⌘⇧G / ⌘L 前往路径或定位文件")
                 )
                 .onAppear {
                     scrollToTail(proxy: proxy, animated: false)
@@ -250,6 +230,17 @@ public struct FinderPathBarView: View {
                     scrollToTail(proxy: proxy, animated: false)
                 }
             }
+
+            // Always-visible trailing Go-To-Path trigger (outside horizontal scroll so long paths never hide it)
+            Rectangle()
+                .fill(FolioColors.borderSubtle)
+                .frame(width: 0.5, height: 14)
+
+            PathBarGoToButton {
+                onActivatePane()
+                onOpenGoToPath()
+            }
+            .padding(.trailing, isDualPane ? 5 : 7)
         }
     }
 
@@ -268,91 +259,30 @@ public struct FinderPathBarView: View {
             perform()
         }
     }
+}
 
-    // MARK: - Inline Editable SF Mono Path Input (Cmd+L / Click Empty Area)
+// MARK: - Always-Visible Trailing Go-To-Path Icon Button
 
-    private var editablePathField: some View {
-        HStack(spacing: 6) {
-            FolioVFSBadge(scheme: currentURI.scheme)
+private struct PathBarGoToButton: View {
+    let action: () -> Void
+    @State private var isHovering = false
 
-            TextField("输入路径，支持 ~/ 展开、archive://、sftp://、s3://…", text: $pathDraft)
-                .textFieldStyle(.plain)
-                .font(FolioTypography.monoPath(11.5))
-                .foregroundStyle(FolioColors.textPrimary)
-                .focused($isPathInputFocused)
-                .onSubmit {
-                    commitPathEdit()
-                }
-                .onKeyPress(.escape) {
-                    isEditingPath = false
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    autocompletePathDraft()
-                    return .handled
-                }
-
-            Button {
-                commitPathEdit()
-            } label: {
-                Image(systemName: "return")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(FolioColors.accent)
-            }
-            .buttonStyle(.plain)
-            .help("前往路径 (Return)")
-
-            Button {
-                isEditingPath = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(FolioColors.textTertiary)
-            }
-            .buttonStyle(.plain)
-            .help("取消编辑 (Esc)")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2.5)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(FolioColors.canvas)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(FolioColors.accent.opacity(0.85), lineWidth: 1.0)
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "location.circle")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(isHovering ? FolioColors.accent : FolioColors.textSecondary)
+                .frame(width: 22, height: 20)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isHovering ? FolioColors.hover : Color.clear)
                 )
-        )
-        .frame(maxWidth: .infinity)
-    }
-
-    private func commitPathEdit() {
-        let trimmed = pathDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        isEditingPath = false
-        guard !trimmed.isEmpty else { return }
-
-        if let parsed = FileURI(trimmed) {
-            var isDir: ObjCBool = false
-            if parsed.isLocal,
-               let local = parsed.localFileURL,
-               FileURI.isArchiveFilename(local.lastPathComponent),
-               FileManager.default.fileExists(atPath: local.path, isDirectory: &isDir),
-               !isDir.boolValue {
-                onNavigate(FileURI.archive(filePath: local.path, innerPath: ""))
-            } else {
-                onNavigate(parsed)
-            }
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .animation(FolioMotion.microSpring, value: isHovering)
         }
-    }
-
-    private func autocompletePathDraft() {
-        let expanded = (pathDraft as NSString).expandingTildeInPath
-        guard expanded.hasPrefix("/") else { return }
-        let parentDir = (expanded as NSString).deletingLastPathComponent
-        let prefix = (expanded as NSString).lastPathComponent.lowercased()
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parentDir) else { return }
-        if let match = names.sorted().first(where: { $0.lowercased().hasPrefix(prefix) }) {
-            pathDraft = (parentDir as NSString).appendingPathComponent(match)
-        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help("前往路径 / 定位文件 (⌘⇧G / ⌘L)")
     }
 }
 
@@ -641,6 +571,44 @@ final class PathBarIconCache {
             return genericFolderIcon
         }
         return genericFolderIcon
+    }
+
+    func icon(forLocalPath path: String, isDirectory: Bool) -> NSImage {
+        if FileManager.default.fileExists(atPath: path) {
+            return cachedFileIcon(atPath: path)
+        }
+        if isDirectory {
+            return genericFolderIcon
+        }
+        let ext = (path as NSString).pathExtension
+        if !ext.isEmpty, let utType = UTType(filenameExtension: ext) {
+            let icon = NSWorkspace.shared.icon(for: utType)
+            icon.size = NSSize(width: 16, height: 16)
+            return icon
+        }
+        let fallback = NSWorkspace.shared.icon(for: .data)
+        fallback.size = NSSize(width: 16, height: 16)
+        return fallback
+    }
+
+    func icon(forURI uri: FileURI, isDirectory: Bool) -> NSImage {
+        if uri.isLocal, let path = uri.localFileURL?.path {
+            return icon(forLocalPath: path, isDirectory: isDirectory)
+        }
+        if uri.isRemote {
+            return FolioIcons.nsSymbolIcon(
+                named: FolioIcons.symbolName(for: uri.scheme),
+                paletteColors: [FolioColors.nsRemoteBadge, FolioColors.nsRemoteBadge.withAlphaComponent(0.62)],
+                size: 16,
+                weight: .medium
+            )
+        }
+        if isDirectory {
+            return icon(forDirectoryURI: uri)
+        }
+        let fallback = NSWorkspace.shared.icon(for: .data)
+        fallback.size = NSSize(width: 16, height: 16)
+        return fallback
     }
 
     private func cachedLocalOrFallback(uri: FileURI, fallback: () -> NSImage) -> NSImage {

@@ -9,7 +9,7 @@
 *Pure Swift 6 · SwiftUI + AppKit Hybrid · Zero Third-Party Dependencies · Dual-Pane · Tree Guides · True `⌘X` Cut · Unified VFS · Synced PTY Terminal*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.3.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.3.0" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.0" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.3.0` is out!** Overhauls the top tab bar with a **persistent slim horizontal scrollbar on overflow (hover-thickening, draggable thumb & track click)**, **soft overflow edge fade**, **physical-direction mouse wheel horizontal scrolling & middle-click close**, **right-pinned `+` and `⌄` searchable all-tabs popover**, **batch close (Close Others / Close Right / Close All) with a 50-item `⌘⇧T` restore stack**, **auto-scroll active tab into view**, and **external reveal same-directory tab deduplication**. Grab `Folio-v1.3.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
+> **🎉 Folio `v1.4.0` is out!** Introduces a centered Liquid Glass **Go-To-Path floating overlay (`GoToPathOverlayView`)** unified across **4 entry points (`⌘⇧G`/`⌘L`, bottom path bar button & blank-area click, pane top toolbar button, and `⌘K` direct path jump)**, with **clipboard path detection**, **smart path cleaning (quotes, shell escapes, `file://`, `:line:col`, `~`, relative & remote VFS URIs)**, **strict file-reveal semantics (archives `.zip` & `.app` bundles reveal & highlight in parent folder without entering, auto-show hidden files, APFS case normalization, and one-click nearest existing ancestor fallback)**, plus **3-view (List / Grid / Columns) centered scrolling, focus restoration, and a ~1.1s locate highlight pulse**. Grab `Folio-v1.4.0-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
 
 ---
 
@@ -168,7 +168,7 @@ flowchart TB
 ## 📥 Download & Install
 
 ### 1. Download Official Release (Recommended)
-1. Grab `Folio-v1.3.0-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
+1. Grab `Folio-v1.4.0-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
 2. Open the DMG and drag `Folio.app` into **`/Applications`**.
 3. **First-launch note (non-notarized open-source build)**: Because this release is ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may warn on first launch. Clear the quarantine attribute once and open Folio normally:
    ```bash

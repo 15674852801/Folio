@@ -38,14 +38,41 @@ public struct MainBrowserView: View {
             if workspace.showCommandPalette {
                 CommandPaletteView(
                     commands: workspace.buildPaletteCommands(),
-                    onDismiss: {
-                        withAnimation(FolioMotion.panelSpring) {
-                            workspace.showCommandPalette = false
+                    currentDirectoryURI: workspace.activePane.currentURI,
+                    onExecutePathJump: { raw, allowFallback in
+                        let ok = workspace.performPathJump(rawInput: raw, allowFallbackToAncestor: allowFallback)
+                        if !ok {
+                            workspace.showToast("路径不存在：\(raw)")
                         }
+                    },
+                    onDismiss: {
+                        workspace.closeCommandPalette()
                     }
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                 .zIndex(50)
+            }
+
+            // Cmd+Shift+G / Cmd+L Go-To-Path & File-Locate Overlay
+            if workspace.showGoToPath {
+                let targetPane = workspace.goToPathTargetPane
+                GoToPathOverlayView(
+                    currentDirectoryURI: targetPane.currentURI,
+                    showHiddenFiles: workspace.showHiddenFiles,
+                    onExecute: { rawInput, allowFallback in
+                        workspace.performPathJump(
+                            rawInput: rawInput,
+                            targetPane: targetPane,
+                            allowFallbackToAncestor: allowFallback
+                        )
+                    },
+                    onDismiss: {
+                        workspace.closeGoToPath()
+                    }
+                )
+                .id(workspace.goToPathSessionID)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                .zIndex(55)
             }
 
             // Floating Toast Notification Pill
@@ -75,6 +102,7 @@ public struct MainBrowserView: View {
         .environment(\.folioDensity, workspace.density)
         .preferredColorScheme(workspace.appearance.colorScheme)
         .animation(FolioMotion.panelSpring, value: workspace.showCommandPalette)
+        .animation(FolioMotion.panelSpring, value: workspace.showGoToPath)
         .animation(FolioMotion.snappySpring, value: workspace.toastMessage)
         .sheet(isPresented: Binding(
             get: { workspace.batchRenameTargetItems != nil },
@@ -419,9 +447,7 @@ public struct MainBrowserView: View {
 
             // Cmd+K Global Command Palette Button
             Button {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showCommandPalette.toggle()
-                }
+                workspace.toggleCommandPalette()
             } label: {
                 HStack(spacing: 2.5) {
                     Image(systemName: "command")
@@ -766,18 +792,26 @@ public struct MainBrowserView: View {
             let isEditingText = (responder is NSTextView) || (responder is NSTextField)
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
 
-            // Escape closes Command Palette or cancels ghost cut state
+            // Escape closes Go-To-Path overlay, Command Palette, or cancels ghost cut state
             if event.keyCode == 53 && mods.isEmpty {
+                if workspace.showGoToPath {
+                    workspace.closeGoToPath()
+                    return nil
+                }
                 if workspace.showCommandPalette {
-                    withAnimation(FolioMotion.panelSpring) {
-                        workspace.showCommandPalette = false
-                    }
+                    workspace.closeCommandPalette()
                     return nil
                 }
                 if !isEditingText && workspace.cutboard.isCutting {
                     workspace.cancelCut()
                     return nil
                 }
+            }
+
+            // Never let browser/global local monitor shortcuts (Cmd+1..9, Tab, /, Space, Enter, F2, Cmd+Delete)
+            // pierce through to background files while Go-To-Path or Command Palette overlay is open.
+            if workspace.showGoToPath || workspace.showCommandPalette {
+                return event
             }
 
             // Ctrl+` toggles embedded synced terminal even while inside text/terminal views
@@ -982,6 +1016,9 @@ private struct BrowserPaneColumnView: View {
                 onCopyCurrentPath: {
                     workspace.copyAbsolutePaths([pane.currentURI], shellEscaped: false)
                 },
+                onOpenGoToPath: {
+                    workspace.openGoToPath(for: pane)
+                },
                 onActivatePane: {
                     workspace.focusPane(pane)
                 }
@@ -1089,11 +1126,10 @@ private struct BrowserPaneColumnView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // Native macOS Finder-Style Full Path Bar (Full Width, Zero Middle Ellipsis, Real Icons)
-            if workspace.showPathBar || pane.isEditingPath {
+            if workspace.showPathBar {
                 FinderPathBarView(
                     currentURI: pane.currentURI,
                     selectedItem: pane.selectedURIs.count == 1 ? pane.primarySelectedItem : nil,
-                    isEditingPath: $pane.isEditingPath,
                     showHiddenFiles: workspace.showHiddenFiles,
                     isActivePane: isActive,
                     isDualPane: isDualPane,
@@ -1125,6 +1161,9 @@ private struct BrowserPaneColumnView: View {
                     },
                     onOpenInTerminal: { uri in
                         workspace.openInTerminal(directoryURI: uri, tool: nil)
+                    },
+                    onOpenGoToPath: {
+                        workspace.openGoToPath(for: pane)
                     },
                     onActivatePane: {
                         workspace.focusPane(pane)

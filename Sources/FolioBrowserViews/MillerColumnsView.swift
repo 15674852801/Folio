@@ -27,10 +27,15 @@ private final class MillerColumnsStore {
     var editingURI: FileURI?
     var editingText: String = ""
     var dropTargetURI: FileURI?
+    var locateScrollTargetURI: FileURI?
+    var locateScrollRequestID: UUID?
+    var pulsingLocateURI: FileURI?
+    var locatePulseEpoch: Int = 0
 
     private var rootURI: FileURI?
     private var loadTasks: [FileURI: Task<Void, Never>] = [:]
     private var previewToken: ThumbnailRequestToken?
+    private var pulseClearTask: Task<Void, Never>?
     private var lastCommandID: UUID?
 
     func syncRoot(
@@ -42,6 +47,8 @@ private final class MillerColumnsStore {
     ) {
         if rootURI != directoryURI {
             cancelAllLoads()
+            locateScrollTargetURI = nil
+            locateScrollRequestID = nil
             rootURI = directoryURI
             let rootCol = Column(
                 id: directoryURI,
@@ -80,7 +87,12 @@ private final class MillerColumnsStore {
         }
     }
 
-    func handleCommand(_ command: BrowserViewCommand?, selectedURIs: Set<FileURI>) {
+    func handleCommand(
+        _ command: BrowserViewCommand?,
+        options: BrowserDisplayOptions,
+        router: VFSRouter,
+        onLocated: ((FileItem) -> Void)? = nil
+    ) {
         guard let command, command.id != lastCommandID else { return }
         lastCommandID = command.id
         switch command.kind {
@@ -89,10 +101,60 @@ private final class MillerColumnsStore {
         case .scrollToItem(let uri):
             if !columns.isEmpty, columns[0].items.contains(where: { $0.uri == uri }) {
                 columns[0].selectedURI = uri
+                locateScrollTargetURI = uri
+                locateScrollRequestID = UUID()
             }
+        case .locateItem(let uri):
+            locateItem(uri, options: options, router: router, onLocated: onLocated)
         default:
             break
         }
+    }
+
+    func locateItem(
+        _ uri: FileURI,
+        options: BrowserDisplayOptions,
+        router: VFSRouter,
+        onLocated: ((FileItem) -> Void)?
+    ) {
+        guard !columns.isEmpty,
+              let item = columns[0].items.first(where: { $0.uri == uri }) else { return }
+
+        let alreadyShowingTarget: Bool = {
+            guard activeColumnIndex == 0, columns[0].selectedURI == item.uri else { return false }
+            if let containerURI = BrowserFormatters.browsableTargetURI(for: item) {
+                return columns.count == 2 && columns[1].id == containerURI
+            } else {
+                return columns.count == 1 && previewItem?.uri == item.uri
+            }
+        }()
+
+        if !alreadyShowingTarget {
+            select(item: item, inColumn: 0, options: options, router: router)
+        }
+
+        locateScrollTargetURI = item.uri
+        locateScrollRequestID = UUID()
+        triggerLocatePulse(for: item.uri)
+        onLocated?(item)
+    }
+
+    func triggerLocatePulse(for uri: FileURI) {
+        pulseClearTask?.cancel()
+        pulsingLocateURI = uri
+        locatePulseEpoch &+= 1
+        let expectedEpoch = locatePulseEpoch
+        pulseClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1250))
+            guard !Task.isCancelled, let self, self.locatePulseEpoch == expectedEpoch else { return }
+            self.pulsingLocateURI = nil
+        }
+    }
+
+    func clearLocatePulse() {
+        pulseClearTask?.cancel()
+        pulseClearTask = nil
+        pulsingLocateURI = nil
     }
 
     func startInlineRename(for uri: FileURI) {
@@ -199,6 +261,7 @@ private final class MillerColumnsStore {
         loadTasks.removeAll()
         previewToken?.cancel()
         previewToken = nil
+        clearLocatePulse()
     }
 }
 
@@ -221,6 +284,7 @@ public struct MillerColumnsView: View {
 
     @State private var store = MillerColumnsStore()
     @State private var scrollTargetID: String = ""
+    @FocusState private var isBrowserFocused: Bool
 
     public init(
         directoryURI: FileURI,
@@ -260,6 +324,10 @@ public struct MillerColumnsView: View {
                             editingURI: $store.editingURI,
                             editingText: $store.editingText,
                             dropTargetURI: $store.dropTargetURI,
+                            locateScrollTargetURI: colIdx == 0 ? store.locateScrollTargetURI : nil,
+                            locateScrollRequestID: colIdx == 0 ? store.locateScrollRequestID : nil,
+                            pulsingLocateURI: colIdx == 0 ? store.pulsingLocateURI : nil,
+                            locatePulseEpoch: colIdx == 0 ? store.locatePulseEpoch : 0,
                             onSelect: { item, extendMulti in
                                 handleRowClick(item: item, inColumn: colIdx, extendMulti: extendMulti)
                             },
@@ -345,7 +413,17 @@ public struct MillerColumnsView: View {
                     }
                 }
             }
+            .onChange(of: store.locateScrollRequestID) { _, newRequest in
+                if newRequest != nil, let firstCol = store.columns.first {
+                    withAnimation(FolioMotion.snappySpring) {
+                        scrollProxy.scrollTo("col-\(firstCol.id.rawValue)", anchor: .leading)
+                    }
+                }
+            }
         }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isBrowserFocused)
         .onAppear {
             store.syncRoot(
                 directoryURI: directoryURI,
@@ -354,6 +432,7 @@ public struct MillerColumnsView: View {
                 options: options,
                 router: router
             )
+            processCommand(command)
         }
         .onChange(of: directoryURI) { _, _ in
             store.syncRoot(
@@ -374,7 +453,7 @@ public struct MillerColumnsView: View {
             )
         }
         .onChange(of: command) { _, newCommand in
-            store.handleCommand(newCommand, selectedURIs: selectedURIs)
+            processCommand(newCommand)
         }
         .onKeyPress(.space) {
             guard store.editingURI == nil else { return .ignored }
@@ -420,8 +499,38 @@ public struct MillerColumnsView: View {
 
     // MARK: - Selection, Navigation & Menu Wiring
 
+    private func processCommand(_ incoming: BrowserViewCommand?) {
+        guard let incoming else { return }
+        store.syncRoot(
+            directoryURI: directoryURI,
+            items: items,
+            selectedURIs: selectedURIs,
+            options: options,
+            router: router
+        )
+        store.handleCommand(incoming, options: options, router: router) { locatedItem in
+            if selectedURIs != [locatedItem.uri] {
+                selectedURIs = [locatedItem.uri]
+            }
+            delegate?.browserDidSelect(items: [locatedItem])
+            QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: router)
+            DispatchQueue.main.async {
+                guard isPaneActive,
+                      store.editingURI == nil,
+                      let window = NSApp.keyWindow,
+                      window.isKeyWindow,
+                      window.sheetParent == nil,
+                      window.attachedSheet == nil,
+                      !(window.firstResponder is NSTextView),
+                      !(window.firstResponder is NSTextField) else { return }
+                isBrowserFocused = true
+            }
+        }
+    }
+
     private func handleRowClick(item: FileItem, inColumn colIdx: Int, extendMulti: Bool) {
         delegate?.browserDidFocusPane()
+        isBrowserFocused = true
         if extendMulti {
             var next = selectedURIs
             if next.contains(item.uri) {
@@ -520,12 +629,18 @@ private struct MillerColumnPane: View {
     @Binding var editingURI: FileURI?
     @Binding var editingText: String
     @Binding var dropTargetURI: FileURI?
+    let locateScrollTargetURI: FileURI?
+    let locateScrollRequestID: UUID?
+    let pulsingLocateURI: FileURI?
+    let locatePulseEpoch: Int
 
     let onSelect: (FileItem, Bool) -> Void
     let onDoubleClick: (FileItem) -> Void
     let onCommitRename: (FileItem, String) -> Void
     let onContextMenu: (FileItem?) -> NSMenu
     let onDropURIs: ([FileURI], FileURI, Bool) -> Void
+
+    @State private var lastConsumedScrollRequestID: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -568,62 +683,89 @@ private struct MillerColumnPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(NativeRightClickHost { onContextMenu(nil) })
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(spacing: 1) {
-                        ForEach(column.items) { item in
-                            let isRowSelected = selectedURIs.contains(item.uri) || column.selectedURI == item.uri
-                            let isInTrail = !selectedURIs.contains(item.uri) && column.selectedURI == item.uri
-                            MillerRowView(
-                                item: item,
-                                columnWidth: column.width,
-                                isSelected: isRowSelected,
-                                isTrailHighlight: isInTrail,
-                                isPaneActive: isPaneActive && (isActiveColumn || !isInTrail),
-                                isCut: cutURIs.contains(item.uri),
-                                isDropTarget: dropTargetURI == item.uri,
-                                isEditing: editingURI == item.uri,
-                                editingText: $editingText,
-                                options: options,
-                                onSingleClick: { extend in onSelect(item, extend) },
-                                onDoubleClick: { onDoubleClick(item) },
-                                onCommitRename: { newName in onCommitRename(item, newName) },
-                                onCancelRename: { editingURI = nil },
-                                onContextMenu: { onContextMenu(item) }
-                            )
-                            .onDrag {
-                                let provider = NSItemProvider()
-                                provider.registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all) { completion in
-                                    completion(Data(item.uri.rawValue.utf8), nil)
-                                    return nil
-                                }
-                                if let localURL = item.uri.localFileURL {
-                                    provider.registerObject(localURL as NSURL, visibility: .all)
-                                }
-                                return provider
-                            }
-                            .onDrop(of: [.fileURL, .utf8PlainText], isTargeted: Binding(
-                                get: { dropTargetURI == item.uri },
-                                set: { targeted in
-                                    if item.isDirectory {
-                                        dropTargetURI = targeted ? item.uri : (dropTargetURI == item.uri ? nil : dropTargetURI)
+                ScrollViewReader { rowScrollProxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(spacing: 1) {
+                            ForEach(column.items) { item in
+                                let isRowSelected = selectedURIs.contains(item.uri) || column.selectedURI == item.uri
+                                let isInTrail = !selectedURIs.contains(item.uri) && column.selectedURI == item.uri
+                                MillerRowView(
+                                    item: item,
+                                    columnWidth: column.width,
+                                    isSelected: isRowSelected,
+                                    isTrailHighlight: isInTrail,
+                                    isPaneActive: isPaneActive && (isActiveColumn || !isInTrail),
+                                    isCut: cutURIs.contains(item.uri),
+                                    isDropTarget: dropTargetURI == item.uri,
+                                    isLocatePulsing: pulsingLocateURI == item.uri,
+                                    locatePulseEpoch: locatePulseEpoch,
+                                    isEditing: editingURI == item.uri,
+                                    editingText: $editingText,
+                                    options: options,
+                                    onSingleClick: { extend in onSelect(item, extend) },
+                                    onDoubleClick: { onDoubleClick(item) },
+                                    onCommitRename: { newName in onCommitRename(item, newName) },
+                                    onCancelRename: { editingURI = nil },
+                                    onContextMenu: { onContextMenu(item) }
+                                )
+                                .id(item.uri)
+                                .onDrag {
+                                    let provider = NSItemProvider()
+                                    provider.registerDataRepresentation(forTypeIdentifier: UTType.utf8PlainText.identifier, visibility: .all) { completion in
+                                        completion(Data(item.uri.rawValue.utf8), nil)
+                                        return nil
                                     }
+                                    if let localURL = item.uri.localFileURL {
+                                        provider.registerObject(localURL as NSURL, visibility: .all)
+                                    }
+                                    return provider
                                 }
-                            )) { providers in
-                                let dest = item.isDirectory ? item.uri : column.id
-                                return handleSwiftUIDrop(providers: providers, destination: dest)
+                                .onDrop(of: [.fileURL, .utf8PlainText], isTargeted: Binding(
+                                    get: { dropTargetURI == item.uri },
+                                    set: { targeted in
+                                        if item.isDirectory {
+                                            dropTargetURI = targeted ? item.uri : (dropTargetURI == item.uri ? nil : dropTargetURI)
+                                        }
+                                    }
+                                )) { providers in
+                                    let dest = item.isDirectory ? item.uri : column.id
+                                    return handleSwiftUIDrop(providers: providers, destination: dest)
+                                }
                             }
                         }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, options.density.metrics.rowHorizontalInset)
                     }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, options.density.metrics.rowHorizontalInset)
+                    .folioDisableScrollEdgeEffect()
+                    .background(NativeRightClickHost { onContextMenu(nil) })
+                    .onAppear {
+                        scrollToLocatedItemIfNeeded(using: rowScrollProxy)
+                    }
+                    .onChange(of: locateScrollRequestID) { _, _ in
+                        scrollToLocatedItemIfNeeded(using: rowScrollProxy)
+                    }
                 }
-                .folioDisableScrollEdgeEffect()
-                .background(NativeRightClickHost { onContextMenu(nil) })
             }
         }
         .frame(maxHeight: .infinity)
         .onDrop(of: [.fileURL, .utf8PlainText], isTargeted: nil) { providers in
             handleSwiftUIDrop(providers: providers, destination: column.id)
+        }
+    }
+
+    private func scrollToLocatedItemIfNeeded(using proxy: ScrollViewProxy) {
+        guard let requestID = locateScrollRequestID,
+              requestID != lastConsumedScrollRequestID,
+              let targetURI = locateScrollTargetURI,
+              column.items.contains(where: { $0.uri == targetURI }) else { return }
+        lastConsumedScrollRequestID = requestID
+        withAnimation(FolioMotion.snappySpring) {
+            proxy.scrollTo(targetURI, anchor: .center)
+        }
+        DispatchQueue.main.async {
+            withAnimation(FolioMotion.snappySpring) {
+                proxy.scrollTo(targetURI, anchor: .center)
+            }
         }
     }
 
@@ -675,6 +817,8 @@ private struct MillerRowView: View {
     let isPaneActive: Bool
     let isCut: Bool
     let isDropTarget: Bool
+    let isLocatePulsing: Bool
+    let locatePulseEpoch: Int
     let isEditing: Bool
     @Binding var editingText: String
     let options: BrowserDisplayOptions
@@ -752,6 +896,11 @@ private struct MillerRowView: View {
         .contentShape(RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous))
         .background(rowBackground)
         .overlay(rowBorder)
+        .overlay {
+            if isLocatePulsing {
+                MillerLocatePulseOverlay(cornerRadius: rowCornerRadius, triggerEpoch: locatePulseEpoch)
+            }
+        }
         .opacity(isCut ? 0.48 : 1.0)
         .animation(FolioMotion.microSpring, value: isHovered)
         .animation(FolioMotion.snappySpring, value: isSelected)
@@ -855,6 +1004,50 @@ private struct MillerRowView: View {
             shape.strokeBorder(FolioColors.borderStrong, lineWidth: 0.75)
         } else {
             EmptyView()
+        }
+    }
+}
+
+private struct MillerLocatePulseOverlay: View {
+    let cornerRadius: CGFloat
+    let triggerEpoch: Int
+
+    @State private var pulseIntensity: CGFloat = 0
+
+    var body: some View {
+        let innerShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let outerShape = RoundedRectangle(cornerRadius: cornerRadius + 1.5, style: .continuous)
+        ZStack {
+            innerShape
+                .fill(Color.white.opacity(0.24 * pulseIntensity))
+            innerShape
+                .strokeBorder(Color.white.opacity(0.72 * pulseIntensity), lineWidth: 1.25)
+            outerShape
+                .stroke(FolioColors.accent.opacity(0.90 * pulseIntensity), lineWidth: 2.0)
+                .padding(-1.5)
+                .shadow(color: FolioColors.accent.opacity(0.60 * pulseIntensity), radius: 6, y: 0)
+        }
+        .allowsHitTesting(false)
+        .task(id: triggerEpoch) {
+            pulseIntensity = 0
+            withAnimation(.easeOut(duration: 0.16)) {
+                pulseIntensity = 1.0
+            }
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.24)) {
+                pulseIntensity = 0.28
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.20)) {
+                pulseIntensity = 0.85
+            }
+            try? await Task.sleep(for: .milliseconds(230))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.45)) {
+                pulseIntensity = 0.0
+            }
         }
     }
 }

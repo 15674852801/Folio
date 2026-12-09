@@ -27,6 +27,7 @@ public struct PaneToolbarView: View {
 
     public let onNavigate: (FileURI) -> Void
     public let onCopyCurrentPath: () -> Void
+    public let onOpenGoToPath: () -> Void
     public let onActivatePane: () -> Void
 
     @FocusState private var isFilterFocused: Bool
@@ -54,6 +55,7 @@ public struct PaneToolbarView: View {
         onToggleGroupByKind: @escaping () -> Void = {},
         onNavigate: @escaping (FileURI) -> Void,
         onCopyCurrentPath: @escaping () -> Void,
+        onOpenGoToPath: @escaping () -> Void = {},
         onActivatePane: @escaping () -> Void
     ) {
         self.currentURI = currentURI
@@ -72,6 +74,7 @@ public struct PaneToolbarView: View {
         self.onToggleGroupByKind = onToggleGroupByKind
         self.onNavigate = onNavigate
         self.onCopyCurrentPath = onCopyCurrentPath
+        self.onOpenGoToPath = onOpenGoToPath
         self.onActivatePane = onActivatePane
     }
 
@@ -196,6 +199,16 @@ public struct PaneToolbarView: View {
                 }
                 .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: iconPadX, verticalPadding: 4, cornerRadius: 6, isCapsule: false))
                 .help("复制当前目录绝对路径 (⌘⌥C)")
+
+                Button {
+                    onActivatePane()
+                    onOpenGoToPath()
+                } label: {
+                    Image(systemName: "location.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: iconPadX, verticalPadding: 4, cornerRadius: 6, isCapsule: false))
+                .help("前往路径 / 定位文件 (⌘⇧G)")
 
                 searchFilterCapsule
             }

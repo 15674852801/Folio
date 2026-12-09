@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 @preconcurrency import QuickLookUI
 import FolioCore
 import FolioDesignSystem
@@ -400,6 +401,13 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
     private var hoveredRow: Int = -1
     private var highlightedDropRow: Int = -1
 
+    private static let locatePulseLayerName = "folio.locatePulseLayer"
+    private weak var activeLocatePulseLayer: CALayer?
+    private var activeLocatePulseURI: FileURI?
+    private var locatePulseGeneration: Int = 0
+    private var locatePulseCleanupTask: Task<Void, Never>?
+    private weak var activeInlineRenameCell: HierarchicalNameCellView?
+
     init(selectedURIs: Binding<Set<FileURI>>, router: VFSRouter) {
         self.selectedURIsBinding = selectedURIs
         self.router = router
@@ -457,6 +465,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         self.options = options
 
         if directoryChanged {
+            clearActiveLocatePulse()
             cancelAllChildLoads()
             expandedURIs.removeAll()
             collapsedGroups.removeAll()
@@ -474,6 +483,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         }
 
         if structureChanged {
+            clearActiveLocatePulse()
             let savedOrigin = directoryChanged ? nil : currentScrollOrigin()
             lastItems = items
 
@@ -486,16 +496,24 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             applySelectionToOutlineView(selectedURIs)
             isSyncingSelection = false
 
+            let willLocateTarget: Bool = {
+                guard let command, command.id != lastHandledCommandID,
+                      case .locateItem(let targetURI) = command.kind else { return false }
+                return nodeByURI[targetURI] != nil
+            }()
+
             if directoryChanged {
-                if let firstSelected = selectedURIs.first,
-                   let node = nodeByURI[firstSelected],
-                   let row = outlineView?.row(forItem: node),
-                   row >= 0 {
-                    outlineView?.scrollRowToVisible(row)
-                } else {
-                    scrollToTop()
+                if !willLocateTarget {
+                    if let firstSelected = selectedURIs.first,
+                       let node = nodeByURI[firstSelected],
+                       let row = outlineView?.row(forItem: node),
+                       row >= 0 {
+                        outlineView?.scrollRowToVisible(row)
+                    } else {
+                        scrollToTop()
+                    }
                 }
-            } else if let savedOrigin {
+            } else if let savedOrigin, !willLocateTarget {
                 restoreScrollOrigin(savedOrigin)
             }
             refreshVisibleRows()
@@ -794,6 +812,8 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             reloadExpandedSubtrees()
         case .scrollToItem(let uri):
             scrollToItem(uri)
+        case .locateItem(let uri):
+            locateItem(uri)
         }
     }
 
@@ -802,6 +822,212 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         let row = outlineView.row(forItem: node)
         guard row >= 0 else { return }
         outlineView.scrollRowToVisible(row)
+    }
+
+    func locateItem(_ uri: FileURI) {
+        guard let outlineView, let node = nodeByURI[uri] else { return }
+
+        // Expand any collapsed group header (when groupByKind is active) or collapsed ancestor folder
+        // in top-down order so the target row is guaranteed to be visible.
+        var ancestors: [TreeNode] = []
+        var cursor = node.parent
+        while let parent = cursor {
+            ancestors.append(parent)
+            cursor = parent.parent
+        }
+        var expandedAnyGroup = false
+        for ancestor in ancestors.reversed() {
+            if let groupKind = ancestor.groupKind {
+                if collapsedGroups.contains(groupKind) || !outlineView.isItemExpanded(ancestor) {
+                    collapsedGroups.remove(groupKind)
+                    outlineView.expandItem(ancestor)
+                    expandedAnyGroup = true
+                }
+            } else if ancestor.isExpandableFolder && !outlineView.isItemExpanded(ancestor) {
+                if let ancestorURI = ancestor.fileItem?.uri {
+                    expandedURIs.insert(ancestorURI)
+                }
+                outlineView.expandItem(ancestor)
+            }
+        }
+        if expandedAnyGroup {
+            syncAllGroupHeaderChevrons()
+        }
+
+        let row = outlineView.row(forItem: node)
+        guard row >= 0 else { return }
+
+        if outlineView.selectedRowIndexes != IndexSet(integer: row) {
+            isSyncingSelection = true
+            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            isSyncingSelection = false
+        }
+
+        if selectedURIsBinding.wrappedValue != [uri], let locatedItem = node.fileItem {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.selectedURIsBinding.wrappedValue != [uri] {
+                    self.isSyncingSelection = true
+                    self.selectedURIsBinding.wrappedValue = [uri]
+                    self.isSyncingSelection = false
+                }
+                self.delegate?.browserDidSelect(items: [locatedItem])
+                QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: self.router)
+            }
+        }
+
+        scrollRowVerticallyCentered(row, in: outlineView)
+        outlineView.layoutSubtreeIfNeeded()
+        refreshVisibleRows()
+
+        if let rowView = outlineView.rowView(atRow: row, makeIfNecessary: true),
+           rowView.bounds.width > 1,
+           rowView.bounds.height > 1 {
+            playLocatePulse(on: rowView, for: uri)
+        } else {
+            DispatchQueue.main.async { [weak self, weak outlineView] in
+                guard let self, let outlineView,
+                      let targetNode = self.nodeByURI[uri] else { return }
+                let currentRow = outlineView.row(forItem: targetNode)
+                guard currentRow >= 0 else { return }
+                self.scrollRowVerticallyCentered(currentRow, in: outlineView)
+                outlineView.layoutSubtreeIfNeeded()
+                self.refreshVisibleRows()
+                if let rowView = outlineView.rowView(atRow: currentRow, makeIfNecessary: true) {
+                    self.playLocatePulse(on: rowView, for: uri)
+                }
+            }
+        }
+
+        DispatchQueue.main.async { [weak self, weak outlineView] in
+            guard let self, let outlineView, self.isPaneActive,
+                  !self.hasActiveInlineRename(in: outlineView),
+                  let window = outlineView.window,
+                  window.isKeyWindow,
+                  window.sheetParent == nil,
+                  window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView),
+                  !(window.firstResponder is NSTextField) else { return }
+            window.makeFirstResponder(outlineView)
+        }
+    }
+
+    private func hasActiveInlineRename(in outlineView: NSOutlineView) -> Bool {
+        if activeInlineRenameCell?.isInlineRenameActive == true {
+            return true
+        }
+        let visible = outlineView.rows(in: outlineView.visibleRect)
+        guard visible.length > 0 else { return false }
+        let start = visible.location
+        let end = min(outlineView.numberOfRows, start + visible.length)
+        for row in start..<end {
+            if let cell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? HierarchicalNameCellView,
+               cell.isInlineRenameActive {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func scrollRowVerticallyCentered(_ row: Int, in outlineView: NSOutlineView) {
+        outlineView.layoutSubtreeIfNeeded()
+        guard let scrollView = outlineView.enclosingScrollView else {
+            outlineView.scrollRowToVisible(row)
+            return
+        }
+        let clipView = scrollView.contentView
+        let rowRect = outlineView.rect(ofRow: row)
+        guard !rowRect.isEmpty, clipView.bounds.height > 1 else {
+            outlineView.scrollRowToVisible(row)
+            return
+        }
+        let topInset = clipView.contentInsets.top
+        let bottomInset = clipView.contentInsets.bottom
+        let visibleHeight = max(0, clipView.bounds.height - topInset - bottomInset)
+        let minY = -topInset
+        let maxY = max(minY, outlineView.bounds.height - clipView.bounds.height + bottomInset)
+        let desiredY = rowRect.midY - visibleHeight * 0.5 - topInset
+        let clampedY = min(max(desiredY, minY), maxY)
+        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+        scrollView.reflectScrolledClipView(clipView)
+    }
+
+    private func clearActiveLocatePulse() {
+        locatePulseCleanupTask?.cancel()
+        locatePulseCleanupTask = nil
+        activeLocatePulseLayer?.removeAllAnimations()
+        activeLocatePulseLayer?.removeFromSuperlayer()
+        activeLocatePulseLayer = nil
+        activeLocatePulseURI = nil
+    }
+
+    private func playLocatePulse(on rowView: NSTableRowView, for uri: FileURI) {
+        clearActiveLocatePulse()
+        rowView.wantsLayer = true
+        guard let hostLayer = rowView.layer else { return }
+
+        let metrics = options.density.metrics
+        let capsuleRect = rowView.bounds.insetBy(dx: metrics.rowHorizontalInset, dy: 1.0)
+        guard capsuleRect.width > 2, capsuleRect.height > 2 else { return }
+        let cornerRadius = min(max(metrics.rowCornerRadius + 1, 7), 8)
+
+        let pulseLayer = CALayer()
+        pulseLayer.name = Self.locatePulseLayerName
+        pulseLayer.frame = capsuleRect
+        pulseLayer.cornerRadius = cornerRadius
+        pulseLayer.cornerCurve = .continuous
+        pulseLayer.zPosition = 50
+        pulseLayer.masksToBounds = false
+        pulseLayer.opacity = 0
+        pulseLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+
+        rowView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = rowView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let accent = FolioColors.nsAccent
+            pulseLayer.backgroundColor = accent.withAlphaComponent(isDark ? 0.28 : 0.22).cgColor
+            pulseLayer.borderColor = accent.withAlphaComponent(isDark ? 0.95 : 0.88).cgColor
+            pulseLayer.borderWidth = 2.0
+            pulseLayer.shadowColor = accent.cgColor
+            pulseLayer.shadowOpacity = isDark ? 0.45 : 0.30
+            pulseLayer.shadowRadius = 6.0
+            pulseLayer.shadowOffset = .zero
+        }
+
+        let keyTimes: [NSNumber] = [0.0, 0.14, 0.42, 0.64, 1.0]
+        let timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeOut)
+        ]
+
+        let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+        opacityAnim.values = [0.0, 1.0, 0.32, 0.78, 0.0]
+        opacityAnim.keyTimes = keyTimes
+        opacityAnim.timingFunctions = timingFunctions
+
+        let borderAnim = CAKeyframeAnimation(keyPath: "borderWidth")
+        borderAnim.values = [1.4, 2.2, 1.5, 2.0, 1.0]
+        borderAnim.keyTimes = keyTimes
+        borderAnim.timingFunctions = timingFunctions
+
+        let group = CAAnimationGroup()
+        group.animations = [opacityAnim, borderAnim]
+        group.duration = 1.1
+        group.isRemovedOnCompletion = true
+
+        hostLayer.addSublayer(pulseLayer)
+        pulseLayer.add(group, forKey: "folio.locatePulse")
+
+        activeLocatePulseLayer = pulseLayer
+        activeLocatePulseURI = uri
+        locatePulseGeneration &+= 1
+        let expectedGeneration = locatePulseGeneration
+        locatePulseCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1150))
+            guard !Task.isCancelled, let self, self.locatePulseGeneration == expectedGeneration else { return }
+            self.clearActiveLocatePulse()
+        }
     }
 
     func expandAllFolders() {
@@ -857,6 +1083,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         outlineView.scrollRowToVisible(row)
         outlineView.layoutSubtreeIfNeeded()
         if let nameCell = outlineView.view(atColumn: 0, row: row, makeIfNecessary: true) as? HierarchicalNameCellView {
+            activeInlineRenameCell = nameCell
             nameCell.layoutSubtreeIfNeeded()
             nameCell.beginInlineRename()
         }
@@ -1053,6 +1280,13 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             rowView.isCutGhost = cutURIs.contains(item.uri)
         } else {
             rowView.isCutGhost = false
+        }
+        if node.fileItem?.uri != activeLocatePulseURI,
+           let sublayers = rowView.layer?.sublayers {
+            for sublayer in sublayers where sublayer.name == Self.locatePulseLayerName {
+                sublayer.removeAllAnimations()
+                sublayer.removeFromSuperlayer()
+            }
         }
     }
 
@@ -2095,6 +2329,7 @@ private final class HierarchicalNameCellView: NSTableCellView {
     private var isActiveSelectedState = false
     private var isInlineEditing = false
 
+    var isInlineRenameActive: Bool { isInlineEditing }
     var onToggleExpand: (() -> Void)?
     var onCommitRename: ((String) -> Void)?
 

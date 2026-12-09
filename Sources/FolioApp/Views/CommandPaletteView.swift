@@ -33,15 +33,109 @@ public struct PaletteCommand: Identifiable {
 /// Global Cmd+K Fuzzy Command & Quick-Jump Palette.
 public struct CommandPaletteView: View {
     public let commands: [PaletteCommand]
+    public let currentDirectoryURI: FileURI
+    public let onExecutePathJump: (@MainActor (String, Bool) -> Void)?
     public let onDismiss: () -> Void
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
     @FocusState private var isSearchFocused: Bool
 
-    public init(commands: [PaletteCommand], onDismiss: @escaping () -> Void) {
+    public init(
+        commands: [PaletteCommand],
+        currentDirectoryURI: FileURI = .homeDirectory,
+        onExecutePathJump: (@MainActor (String, Bool) -> Void)? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
         self.commands = commands
+        self.currentDirectoryURI = currentDirectoryURI
+        self.onExecutePathJump = onExecutePathJump
         self.onDismiss = onDismiss
+    }
+
+    private var dynamicPathJumpCommand: PaletteCommand? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let onExecutePathJump,
+              PathJumpResolver.looksLikePath(trimmed, allowRelative: false) else {
+            return nil
+        }
+
+        let resolution = PathJumpResolver.resolve(trimmed, baseDirectoryURI: currentDirectoryURI)
+        switch resolution.kind {
+        case .file:
+            let name = resolution.displayName.isEmpty
+                ? (resolution.highlightItemURI?.lastPathComponent ?? resolution.input.cleaned)
+                : resolution.displayName
+            return PaletteCommand(
+                id: "dynamic.pathJump.file",
+                title: "定位并高亮文件：\(name)",
+                subtitle: resolution.targetURI?.displayPath ?? resolution.input.cleaned,
+                category: "路径定位",
+                symbolName: "scope",
+                shortcutHint: "↵"
+            ) {
+                onExecutePathJump(trimmed, false)
+            }
+
+        case .directory:
+            let name = resolution.displayName.isEmpty
+                ? (resolution.destinationDirectoryURI?.lastPathComponent ?? resolution.input.cleaned)
+                : resolution.displayName
+            return PaletteCommand(
+                id: "dynamic.pathJump.dir",
+                title: "前往文件夹：\(name)",
+                subtitle: resolution.destinationDirectoryURI?.displayPath ?? resolution.input.cleaned,
+                category: "前往路径",
+                symbolName: "folder.fill",
+                shortcutHint: "↵"
+            ) {
+                onExecutePathJump(trimmed, false)
+            }
+
+        case .remote:
+            let display = resolution.targetURI?.displayPath ?? resolution.input.cleaned
+            return PaletteCommand(
+                id: "dynamic.pathJump.remote",
+                title: "前往远程路径：\(resolution.displayName.isEmpty ? display : resolution.displayName)",
+                subtitle: display,
+                category: "远程路径",
+                symbolName: FolioIcons.symbolName(for: resolution.targetURI?.scheme ?? .sftp),
+                shortcutHint: "↵"
+            ) {
+                onExecutePathJump(trimmed, false)
+            }
+
+        case .notFound:
+            if let ancestor = resolution.destinationDirectoryURI {
+                let ancestorName: String
+                if ancestor.isLocal && ancestor.path == "/" {
+                    let root = FileManager.default.displayName(atPath: "/")
+                    ancestorName = root.isEmpty ? "Macintosh HD" : root
+                } else {
+                    ancestorName = ancestor.lastPathComponent
+                }
+                return PaletteCommand(
+                    id: "dynamic.pathJump.ancestor",
+                    title: "路径不存在 · 前往最近上级：\(ancestorName)",
+                    subtitle: ancestor.displayPath,
+                    category: "上级回退",
+                    symbolName: "exclamationmark.triangle.fill",
+                    shortcutHint: "↵"
+                ) {
+                    onExecutePathJump(trimmed, true)
+                }
+            }
+            return PaletteCommand(
+                id: "dynamic.pathJump.notFound",
+                title: "路径不存在：\(resolution.displayName.isEmpty ? resolution.input.cleaned : resolution.displayName)",
+                subtitle: resolution.input.cleaned,
+                category: "路径错误",
+                symbolName: "exclamationmark.triangle"
+            ) {
+                onExecutePathJump(trimmed, false)
+            }
+        }
     }
 
     private var filteredCommands: [PaletteCommand] {
@@ -67,7 +161,11 @@ public struct CommandPaletteView: View {
             }
             return nil
         }
-        return scored.sorted { $0.score > $1.score }.map(\.cmd)
+        var results = scored.sorted { $0.score > $1.score }.map(\.cmd)
+        if let pinnedPathJump = dynamicPathJumpCommand {
+            results.insert(pinnedPathJump, at: 0)
+        }
+        return results
     }
 
     public var body: some View {
@@ -85,7 +183,7 @@ public struct CommandPaletteView: View {
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(FolioColors.textSecondary)
 
-                    TextField("搜索命令、快速跳转收藏/远程目录、切换视图或外观…", text: $query)
+                    TextField("搜索命令、粘贴绝对路径直达、快速跳转收藏/远程目录…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14))
                         .foregroundStyle(FolioColors.textPrimary)

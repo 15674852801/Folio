@@ -336,13 +336,13 @@ private struct FolioMenuCommands: Commands {
 
             Divider()
 
-            Button("编辑路径地址栏") {
-                workspace.activePane.isEditingPath = true
+            Button("前往路径 / 编辑路径…") {
+                workspace.openGoToPath()
             }
             .keyboardShortcut("l", modifiers: .command)
 
-            Button("前往文件夹…") {
-                workspace.activePane.isEditingPath = true
+            Button("前往路径…") {
+                workspace.openGoToPath()
             }
             .keyboardShortcut("g", modifiers: [.command, .shift])
 
@@ -361,9 +361,7 @@ private struct FolioMenuCommands: Commands {
             Divider()
 
             Button("全局命令面板…") {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showCommandPalette.toggle()
-                }
+                workspace.toggleCommandPalette()
             }
             .keyboardShortcut("k", modifiers: .command)
 
@@ -415,6 +413,9 @@ private struct FolioMenuCommands: Commands {
     @MainActor
     private func isBrowserWindowFocused() -> Bool {
         guard let keyWindow = NSApp.keyWindow else { return false }
-        return keyWindow.sheetParent == nil && keyWindow.attachedSheet == nil && !workspace.showCommandPalette
+        return keyWindow.sheetParent == nil
+            && keyWindow.attachedSheet == nil
+            && !workspace.showCommandPalette
+            && !workspace.showGoToPath
     }
 }

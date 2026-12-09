@@ -181,6 +181,7 @@ public struct BrowserViewCommand: Equatable, Sendable {
         case selectAll
         case reloadChildren
         case scrollToItem(FileURI)
+        case locateItem(FileURI)
     }
 
     public let id: UUID

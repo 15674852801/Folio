@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import QuartzCore
 @preconcurrency import QuickLookUI
 import FolioCore
 import FolioDesignSystem
@@ -201,6 +202,8 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
     private var isSyncingSelection = false
     private var hasInitialized = false
     private var highlightedDropIndexPath: IndexPath?
+    private weak var lastPulsedCell: IconGridCollectionItem?
+    private weak var activeInlineRenameCell: IconGridCollectionItem?
 
     init(selectedURIs: Binding<Set<FileURI>>, router: VFSRouter) {
         self.selectedURIsBinding = selectedURIs
@@ -267,20 +270,31 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         }
 
         if structureChanged {
+            lastPulsedCell?.clearLocatePulse()
+            lastPulsedCell = nil
             let savedOrigin = dirChanged ? nil : currentScrollOrigin()
             highlightedDropIndexPath = nil
             isSyncingSelection = true
             collectionView?.reloadData()
             applySelectionToCollectionView(selectedURIs)
             isSyncingSelection = false
+
+            let willLocateTarget: Bool = {
+                guard let command, command.id != lastHandledCommandID,
+                      case .locateItem(let targetURI) = command.kind else { return false }
+                return items.contains(where: { $0.uri == targetURI })
+            }()
+
             if dirChanged {
-                if let firstSelected = selectedURIs.first,
-                   let idx = items.firstIndex(where: { $0.uri == firstSelected }) {
-                    collectionView?.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
-                } else {
-                    scrollToTop()
+                if !willLocateTarget {
+                    if let firstSelected = selectedURIs.first,
+                       let idx = items.firstIndex(where: { $0.uri == firstSelected }) {
+                        collectionView?.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
+                    } else {
+                        scrollToTop()
+                    }
                 }
-            } else if let savedOrigin {
+            } else if let savedOrigin, !willLocateTarget {
                 restoreScrollOrigin(savedOrigin)
             }
             refreshVisibleItems()
@@ -349,6 +363,8 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             break
         case .scrollToItem(let uri):
             scrollToItem(uri)
+        case .locateItem(let uri):
+            locateItem(uri)
         }
     }
 
@@ -358,6 +374,83 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         collectionView.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
     }
 
+    func locateItem(_ uri: FileURI) {
+        guard let collectionView,
+              let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
+        let ip = IndexPath(item: idx, section: 0)
+        let locatedItem = items[idx]
+
+        if collectionView.selectionIndexPaths != [ip] {
+            isSyncingSelection = true
+            collectionView.selectionIndexPaths = [ip]
+            isSyncingSelection = false
+        }
+
+        if selectedURIsBinding.wrappedValue != [uri] {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.selectedURIsBinding.wrappedValue != [uri] {
+                    self.isSyncingSelection = true
+                    self.selectedURIsBinding.wrappedValue = [uri]
+                    self.isSyncingSelection = false
+                }
+                self.delegate?.browserDidSelect(items: [locatedItem])
+                QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: self.router)
+            }
+        }
+
+        collectionView.layoutSubtreeIfNeeded()
+        collectionView.scrollToItems(at: [ip], scrollPosition: .centeredVertically)
+        collectionView.layoutSubtreeIfNeeded()
+        refreshVisibleItems()
+
+        lastPulsedCell?.clearLocatePulse()
+        lastPulsedCell = nil
+
+        if let cell = collectionView.item(at: ip) as? IconGridCollectionItem,
+           cell.view.bounds.width > 1,
+           cell.view.bounds.height > 1 {
+            cell.playLocatePulse()
+            lastPulsedCell = cell
+        } else {
+            DispatchQueue.main.async { [weak self, weak collectionView] in
+                guard let self, let collectionView,
+                      let currentIdx = self.items.firstIndex(where: { $0.uri == uri }) else { return }
+                let currentIP = IndexPath(item: currentIdx, section: 0)
+                collectionView.layoutSubtreeIfNeeded()
+                collectionView.scrollToItems(at: [currentIP], scrollPosition: .centeredVertically)
+                collectionView.layoutSubtreeIfNeeded()
+                self.refreshVisibleItems()
+                if let cell = collectionView.item(at: currentIP) as? IconGridCollectionItem {
+                    self.lastPulsedCell?.clearLocatePulse()
+                    cell.playLocatePulse()
+                    self.lastPulsedCell = cell
+                }
+            }
+        }
+
+        DispatchQueue.main.async { [weak self, weak collectionView] in
+            guard let self, let collectionView, self.isPaneActive,
+                  !self.hasActiveInlineRename(in: collectionView),
+                  let window = collectionView.window,
+                  window.isKeyWindow,
+                  window.sheetParent == nil,
+                  window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView),
+                  !(window.firstResponder is NSTextField) else { return }
+            window.makeFirstResponder(collectionView)
+        }
+    }
+
+    private func hasActiveInlineRename(in collectionView: NSCollectionView) -> Bool {
+        if activeInlineRenameCell?.isInlineRenameActive == true {
+            return true
+        }
+        return collectionView.visibleItems().contains {
+            ($0 as? IconGridCollectionItem)?.isInlineRenameActive == true
+        }
+    }
+
     func beginInlineRename(for uri: FileURI) {
         guard let collectionView,
               let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
@@ -365,6 +458,7 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         collectionView.scrollToItems(at: [ip], scrollPosition: .nearestHorizontalEdge)
         collectionView.layoutSubtreeIfNeeded()
         if let cell = collectionView.item(at: ip) as? IconGridCollectionItem {
+            activeInlineRenameCell = cell
             cell.view.layoutSubtreeIfNeeded()
             cell.beginInlineRename()
         }
@@ -783,7 +877,11 @@ private final class IconGridCollectionItem: NSCollectionViewItem {
     private var currentOptions: BrowserDisplayOptions = BrowserDisplayOptions()
     private var currentIsPaneActive: Bool = true
     private var isInlineEditing = false
+    private var locatePulseLayer: CALayer?
+    private var locatePulseGeneration: Int = 0
+    private var locatePulseCleanupTask: Task<Void, Never>?
 
+    var isInlineRenameActive: Bool { isInlineEditing }
     var onDoubleClick: ((NSEvent.ModifierFlags) -> Void)?
     var onCommitRename: ((String) -> Void)?
 
@@ -793,6 +891,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem {
     }
 
     private func setupLayout() {
+        cardView.wantsLayer = true
         cardView.onDoubleClick = { [weak self] mods in
             guard let self, !self.isInlineEditing else { return }
             self.onDoubleClick?(mods)
@@ -904,6 +1003,7 @@ private final class IconGridCollectionItem: NSCollectionViewItem {
 
     override func prepareForReuse() {
         super.prepareForReuse()
+        clearLocatePulse()
         teardownInlineRename(restoreFocus: false)
         thumbnailToken?.cancel()
         thumbnailToken = nil
@@ -933,6 +1033,79 @@ private final class IconGridCollectionItem: NSCollectionViewItem {
 
     func setDropHighlighted(_ highlighted: Bool) {
         cardView.isDropHighlighted = highlighted
+    }
+
+    func clearLocatePulse() {
+        locatePulseCleanupTask?.cancel()
+        locatePulseCleanupTask = nil
+        locatePulseLayer?.removeAllAnimations()
+        locatePulseLayer?.removeFromSuperlayer()
+        locatePulseLayer = nil
+    }
+
+    func playLocatePulse() {
+        clearLocatePulse()
+        cardView.wantsLayer = true
+        guard let hostLayer = cardView.layer else { return }
+
+        let rect = cardView.bounds.insetBy(dx: 1, dy: 1)
+        guard rect.width > 2, rect.height > 2 else { return }
+
+        let pulseLayer = CALayer()
+        pulseLayer.frame = rect
+        pulseLayer.cornerRadius = 11
+        pulseLayer.cornerCurve = .continuous
+        pulseLayer.zPosition = 50
+        pulseLayer.masksToBounds = false
+        pulseLayer.opacity = 0
+        pulseLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+
+        cardView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = cardView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let accent = FolioColors.nsAccent
+            pulseLayer.backgroundColor = accent.withAlphaComponent(isDark ? 0.24 : 0.18).cgColor
+            pulseLayer.borderColor = accent.withAlphaComponent(isDark ? 0.95 : 0.88).cgColor
+            pulseLayer.borderWidth = 2.0
+            pulseLayer.shadowColor = accent.cgColor
+            pulseLayer.shadowOpacity = isDark ? 0.45 : 0.30
+            pulseLayer.shadowRadius = 7.0
+            pulseLayer.shadowOffset = .zero
+        }
+
+        let keyTimes: [NSNumber] = [0.0, 0.14, 0.42, 0.64, 1.0]
+        let timingFunctions = [
+            CAMediaTimingFunction(name: .easeOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeInEaseOut),
+            CAMediaTimingFunction(name: .easeOut)
+        ]
+
+        let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
+        opacityAnim.values = [0.0, 1.0, 0.32, 0.78, 0.0]
+        opacityAnim.keyTimes = keyTimes
+        opacityAnim.timingFunctions = timingFunctions
+
+        let borderAnim = CAKeyframeAnimation(keyPath: "borderWidth")
+        borderAnim.values = [1.5, 2.4, 1.6, 2.1, 1.0]
+        borderAnim.keyTimes = keyTimes
+        borderAnim.timingFunctions = timingFunctions
+
+        let group = CAAnimationGroup()
+        group.animations = [opacityAnim, borderAnim]
+        group.duration = 1.1
+        group.isRemovedOnCompletion = true
+
+        hostLayer.addSublayer(pulseLayer)
+        pulseLayer.add(group, forKey: "folio.locatePulse")
+
+        locatePulseLayer = pulseLayer
+        locatePulseGeneration &+= 1
+        let expectedGeneration = locatePulseGeneration
+        locatePulseCleanupTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1150))
+            guard !Task.isCancelled, let self, self.locatePulseGeneration == expectedGeneration else { return }
+            self.clearLocatePulse()
+        }
     }
 
     func configure(
