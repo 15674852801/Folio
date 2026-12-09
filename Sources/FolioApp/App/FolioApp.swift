@@ -64,6 +64,21 @@ private struct FolioMenuCommands: Commands {
             .keyboardShortcut("w", modifiers: .command)
             .disabled(workspace.tabs.count <= 1)
 
+            Button("关闭其他标签页") {
+                workspace.closeOtherTabs()
+            }
+            .disabled(workspace.tabs.count <= 1)
+
+            Button("关闭右侧标签页") {
+                workspace.closeTabsToRight(of: workspace.activeTabID)
+            }
+            .disabled(!workspace.canCloseTabsToRight(of: workspace.activeTabID))
+
+            Button("关闭全部标签页") {
+                workspace.closeAllTabs()
+            }
+            .disabled(!workspace.canCloseAllTabs)
+
             Button("恢复已关闭的标签页") {
                 workspace.reopenClosedTab()
             }

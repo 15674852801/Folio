@@ -557,19 +557,37 @@ public final class WorkspaceViewModel {
         switchToTab(index: next)
     }
 
+    private static let maxClosedTabs = 50
+
+    public var canCloseAllTabs: Bool {
+        tabs.count > 1 || activeTab.isDualPane || activeTab.leftPane.currentURI != .homeDirectory
+    }
+
+    public func canCloseTabsToRight(of tabID: UUID) -> Bool {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return false }
+        return idx < tabs.count - 1
+    }
+
+    private func recordClosedTabs(_ removed: [BrowserTab]) {
+        for tab in removed {
+            closedTabs.append(ClosedTabSnapshot(
+                leftURI: tab.leftPane.currentURI,
+                rightURI: tab.rightPane.currentURI,
+                isDualPane: tab.isDualPane
+            ))
+            paneBridges.removeValue(forKey: tab.leftPane.id)
+            paneBridges.removeValue(forKey: tab.rightPane.id)
+        }
+        let overflow = closedTabs.count - Self.maxClosedTabs
+        if overflow > 0 {
+            closedTabs.removeFirst(overflow)
+        }
+    }
+
     public func closeTab(id: UUID) {
         guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let removed = tabs.remove(at: idx)
-        closedTabs.append(ClosedTabSnapshot(
-            leftURI: removed.leftPane.currentURI,
-            rightURI: removed.rightPane.currentURI,
-            isDualPane: removed.isDualPane
-        ))
-        if closedTabs.count > 25 {
-            closedTabs.removeFirst()
-        }
-        paneBridges.removeValue(forKey: removed.leftPane.id)
-        paneBridges.removeValue(forKey: removed.rightPane.id)
+        recordClosedTabs([removed])
 
         if activeTabID == id {
             let nextIdx = max(0, idx - 1)
@@ -580,6 +598,44 @@ public final class WorkspaceViewModel {
 
     public func closeActiveTab() {
         closeTab(id: activeTabID)
+    }
+
+    public func closeOtherTabs(keeping keepTabID: UUID? = nil) {
+        let targetID = keepTabID ?? activeTabID
+        guard tabs.count > 1, let keptTab = tabs.first(where: { $0.id == targetID }) else { return }
+        let removed = tabs.filter { $0.id != targetID }
+        guard !removed.isEmpty else { return }
+        recordClosedTabs(removed)
+        tabs = [keptTab]
+        activeTabID = keptTab.id
+        syncTerminalToActivePane()
+        showToast("已关闭 \(removed.count) 个其他标签页")
+    }
+
+    public func closeTabsToRight(of tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }), idx < tabs.count - 1 else { return }
+        let removed = Array(tabs[(idx + 1)...])
+        tabs.removeSubrange((idx + 1)...)
+        recordClosedTabs(removed)
+        if !tabs.contains(where: { $0.id == activeTabID }) {
+            activeTabID = tabID
+            syncTerminalToActivePane()
+        }
+        showToast("已关闭右侧 \(removed.count) 个标签页")
+    }
+
+    public func closeAllTabs() {
+        guard canCloseAllTabs else { return }
+        let closedCount = tabs.count
+        recordClosedTabs(tabs)
+        let downloadsURI = FileURI.file(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path)
+        let freshTab = BrowserTab(leftURI: .homeDirectory, rightURI: downloadsURI, isDualPane: false, router: router)
+        configureTabPanes(freshTab)
+        tabs = [freshTab]
+        activeTabID = freshTab.id
+        freshTab.leftPane.navigate(to: .homeDirectory, recordHistory: false)
+        syncTerminalToActivePane()
+        showToast("已关闭全部标签页（\(closedCount) 个）")
     }
 
     public func reopenClosedTab() {
@@ -682,6 +738,47 @@ public final class WorkspaceViewModel {
         return false
     }
 
+    public func openOrFocusTabForExternalReveal(uri: FileURI, highlightURIs: [FileURI] = []) {
+        var matched: (tab: BrowserTab, side: PaneSide)?
+        if activeTab.activePane.currentURI == uri {
+            matched = (activeTab, activeTab.activePane.side)
+        } else if let tab = tabs.first(where: { $0.activePane.currentURI == uri }) {
+            matched = (tab, tab.activePane.side)
+        } else {
+            for tab in tabs {
+                if tab.leftPane.currentURI == uri {
+                    matched = (tab, .left)
+                    break
+                }
+                if tab.isDualPane && tab.rightPane.currentURI == uri {
+                    matched = (tab, .right)
+                    break
+                }
+            }
+        }
+
+        if let (matchedTab, matchedSide) = matched {
+            activeTabID = matchedTab.id
+            matchedTab.activeSide = matchedSide
+            syncTerminalToActivePane()
+            if !highlightURIs.isEmpty {
+                let matchedPane = matchedSide == .right ? matchedTab.rightPane : matchedTab.leftPane
+                if matchedPane.isSpotlightMode {
+                    matchedPane.isSpotlightMode = false
+                }
+                if !matchedPane.filterQuery.isEmpty {
+                    matchedPane.filterQuery = ""
+                }
+                if matchedPane.activeTagFilter != nil {
+                    matchedPane.activeTagFilter = nil
+                }
+                matchedPane.navigate(to: uri, recordHistory: false, highlightURIs: highlightURIs)
+            }
+        } else {
+            openNewTab(uri: uri, highlightURIs: highlightURIs)
+        }
+    }
+
     public func revealExternalURLs(_ urls: [URL]) {
         let fileURLs = urls.filter(\.isFileURL).map(\.standardizedFileURL)
         guard !fileURLs.isEmpty else { return }
@@ -726,9 +823,9 @@ public final class WorkspaceViewModel {
         for group in groups {
             switch group {
             case .folder(let folderURI):
-                openNewTab(uri: folderURI)
+                openOrFocusTabForExternalReveal(uri: folderURI)
             case .files(let parent, let items):
-                openNewTab(uri: parent, highlightURIs: items)
+                openOrFocusTabForExternalReveal(uri: parent, highlightURIs: items)
             }
         }
     }
@@ -1560,6 +1657,58 @@ public final class WorkspaceViewModel {
             ) { [weak self] in self?.openUpdateSheet(checkImmediately: false) }
         ]
 
+        // Conditional Tab Management Commands
+        if tabs.count > 1 {
+            list.append(PaletteCommand(
+                id: "cmd.closeTab",
+                title: "关闭当前标签页",
+                category: "标签",
+                symbolName: "xmark.square",
+                shortcutHint: "⌘W"
+            ) { [weak self] in self?.closeActiveTab() })
+
+            list.append(PaletteCommand(
+                id: "cmd.closeOtherTabs",
+                title: "关闭其他标签页",
+                subtitle: "保留当前标签页，关闭其余 \(tabs.count - 1) 个",
+                category: "标签",
+                symbolName: "xmark.rectangle"
+            ) { [weak self] in self?.closeOtherTabs() })
+        }
+
+        if canCloseTabsToRight(of: activeTabID) {
+            list.append(PaletteCommand(
+                id: "cmd.closeTabsToRight",
+                title: "关闭右侧标签页",
+                category: "标签",
+                symbolName: "arrow.right.square"
+            ) { [weak self] in
+                guard let self else { return }
+                self.closeTabsToRight(of: self.activeTabID)
+            })
+        }
+
+        if canCloseAllTabs {
+            list.append(PaletteCommand(
+                id: "cmd.closeAllTabs",
+                title: "关闭全部标签页",
+                subtitle: "重置为单个个人目录标签页（可按 ⌘⇧T 恢复）",
+                category: "标签",
+                symbolName: "xmark.circle"
+            ) { [weak self] in self?.closeAllTabs() })
+        }
+
+        if !closedTabs.isEmpty {
+            list.append(PaletteCommand(
+                id: "cmd.reopenClosedTab",
+                title: "恢复已关闭的标签页",
+                subtitle: "最近关闭 \(closedTabs.count) 个标签页",
+                category: "标签",
+                symbolName: "arrow.uturn.backward.circle",
+                shortcutHint: "⌘⇧T"
+            ) { [weak self] in self?.reopenClosedTab() })
+        }
+
         // Quick-jump to Favorites
         for fav in favorites {
             list.append(PaletteCommand(
@@ -1881,9 +2030,9 @@ public final class WorkspaceViewModel {
 
     private static func resolveInitialDirectoryURI() -> FileURI {
         // Honor optional directory path argument passed on launch
-        // (skipping diagnostic flags such as --snapshot, --dump-tree, --view, --select-first, --show-update-sheet, --show-permission-sheet)
+        // (skipping diagnostic flags such as --snapshot, --dump-tree, --view, --demo-tabs, --select-first, --show-update-sheet, --show-permission-sheet)
         let args = Array(ProcessInfo.processInfo.arguments.dropFirst())
-        let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree", "--view"]
+        let flagsWithValue: Set<String> = ["--snapshot", "--dump-tree", "--view", "--demo-tabs"]
         let standaloneFlags: Set<String> = ["--light", "--dark", "--dual", "--select-first", "--show-update-sheet", "--show-permission-sheet"]
         var idx = 0
         while idx < args.count {

@@ -15,6 +15,7 @@ private struct LaunchDiagnosticOptions {
     var selectFirst: Bool = false
     var showUpdateSheet: Bool = false
     var showPermissionSheet: Bool = false
+    var demoTabCount: Int = 0
     var waitSeconds: Double = 1.6
 
     var isDiagnosticRun: Bool {
@@ -71,6 +72,15 @@ private struct LaunchDiagnosticOptions {
             case "--dual":
                 opts.forceDualPane = true
                 idx += 1
+            case "--demo-tabs":
+                if idx + 1 < args.count {
+                    if let count = Int(args[idx + 1]), count > 0 {
+                        opts.demoTabCount = min(count, 50)
+                    }
+                    idx += 2
+                } else {
+                    idx += 1
+                }
             default:
                 idx += 1
             }
@@ -108,6 +118,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let forcedMode = diagnostics.forcedViewMode {
             WorkspaceViewModel.shared.viewMode = forcedMode
+        }
+        if diagnostics.isDiagnosticRun && diagnostics.demoTabCount > 1 {
+            seedDiagnosticDemoTabs(targetCount: diagnostics.demoTabCount)
         }
         if diagnostics.forceDualPane && !WorkspaceViewModel.shared.activeTab.isDualPane {
             WorkspaceViewModel.shared.toggleDualPane()
@@ -198,6 +211,59 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - In-Process Visual Snapshot & NSView/CALayer Tree Diagnostics
+
+    private func seedDiagnosticDemoTabs(targetCount: Int) {
+        let workspace = WorkspaceViewModel.shared
+        guard targetCount > workspace.tabs.count else { return }
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let rootURL = workspace.activePane.currentURI.localFileURL
+            ?? URL(fileURLWithPath: fm.currentDirectoryPath)
+
+        // Curated mix of standard macOS directories, duplicate folder names for path disambiguation,
+        // and workspace subdirectories (ending on a rich workspace folder so the active view looks crisp).
+        let baseCandidates: [URL] = [
+            home.appendingPathComponent("Desktop"),
+            home.appendingPathComponent("Downloads"),
+            home.appendingPathComponent("Documents"),
+            URL(fileURLWithPath: "/Applications"),
+            URL(fileURLWithPath: "/System/Applications"),
+            URL(fileURLWithPath: "/Library"),
+            home.appendingPathComponent("Library"),
+            rootURL.appendingPathComponent("Sources/FolioDesignSystem"),
+            rootURL.appendingPathComponent("Sources/FolioApp/Views"),
+            rootURL.appendingPathComponent("Sources"),
+            rootURL.appendingPathComponent("Sources/FolioCore"),
+            rootURL.appendingPathComponent("Sources/FolioApp/State"),
+            rootURL.appendingPathComponent("Sources/FolioBrowserViews"),
+            rootURL.appendingPathComponent("Sources/FolioTransfer"),
+            rootURL.appendingPathComponent("Sources/FolioTerminalAndSystem"),
+            rootURL.appendingPathComponent("Tests"),
+            rootURL.appendingPathComponent("docs"),
+            rootURL.appendingPathComponent("scripts"),
+            home
+        ]
+
+        let existingCandidates: [FileURI] = baseCandidates.compactMap { url in
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                return nil
+            }
+            return FileURI.fileURL(url)
+        }
+
+        let pool = existingCandidates.isEmpty ? [FileURI.homeDirectory] : existingCandidates
+        let additionalNeeded = targetCount - workspace.tabs.count
+
+        for index in 0..<additionalNeeded {
+            workspace.openNewTab(uri: pool[index % pool.count])
+        }
+
+        if let lastTab = workspace.tabs.last {
+            workspace.switchToTab(id: lastTab.id)
+        }
+    }
 
     private func scheduleDiagnosticCapture() {
         NSApp.activate(ignoringOtherApps: true)

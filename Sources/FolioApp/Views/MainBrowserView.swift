@@ -14,7 +14,6 @@ public struct MainBrowserView: View {
     @Bindable public var workspace: WorkspaceViewModel
 
     @Namespace private var viewModeNamespace
-    @Namespace private var tabNamespace
 
     @State private var sidebarWidth: CGFloat = 256
     @State private var terminalHeight: CGFloat = 190
@@ -221,8 +220,8 @@ public struct MainBrowserView: View {
                 }
             }
 
-            // Island 2: Fluid Multi-Tab Strip with Matched-Geometry Active Capsule
-            tabsStrip
+            // Island 2: Fluid Multi-Tab Strip with Overflow Scrollbar & All-Tabs Controls
+            TopTabBarView(workspace: workspace)
 
             // Island 3: Fluid Spring-Sliding 3-View Segmented Switcher
             viewModeIsland
@@ -262,47 +261,6 @@ public struct MainBrowserView: View {
         .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 3, verticalPadding: 3))
         .disabled(!enabled)
         .help(help)
-    }
-
-    private var tabsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 3) {
-                ForEach(workspace.tabs) { tab in
-                    TopTabChip(
-                        tab: tab,
-                        isActive: tab.id == workspace.activeTabID,
-                        canClose: workspace.tabs.count > 1,
-                        namespace: tabNamespace,
-                        onSelect: {
-                            withAnimation(FolioMotion.snappySpring) {
-                                workspace.switchToTab(id: tab.id)
-                            }
-                        },
-                        onClose: {
-                            withAnimation(FolioMotion.snappySpring) {
-                                workspace.closeTab(id: tab.id)
-                            }
-                        }
-                    )
-                }
-
-                // Subtle borderless "+" button
-                Button {
-                    withAnimation(FolioMotion.snappySpring) {
-                        workspace.openNewTab()
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: 3, verticalPadding: 2))
-                .help("新建标签页 (⌘T)")
-            }
-            .padding(.horizontal, 2)
-        }
-        .folioScrollEdgeSafe()
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var viewModeIsland: some View {
@@ -912,85 +870,6 @@ public struct MainBrowserView: View {
             NSEvent.removeMonitor(monitor)
             keyEventMonitor = nil
         }
-    }
-}
-
-// MARK: - Refined Interactive Top Tab Chip (Borderless Rest + Matched-Geometry Active Capsule)
-
-private struct TopTabChip: View {
-    let tab: BrowserTab
-    let isActive: Bool
-    let canClose: Bool
-    let namespace: Namespace.ID
-    let onSelect: () -> Void
-    let onClose: () -> Void
-
-    @State private var isHovering = false
-    @State private var isCloseHovering = false
-
-    var body: some View {
-        HStack(spacing: 5) {
-            if tab.activePane.currentURI.isArchive {
-                Image(systemName: "doc.zipper")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(FolioColors.archiveBadge)
-            } else if tab.activePane.currentURI.isRemote {
-                Image(systemName: FolioIcons.symbolName(for: tab.activePane.currentURI.scheme))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(FolioColors.remoteBadge)
-            } else {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(isActive ? FolioColors.accent : FolioColors.textTertiary)
-            }
-
-            Text(tab.title)
-                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                .foregroundStyle(isActive ? FolioColors.textPrimary : (isHovering ? FolioColors.textPrimary : FolioColors.textSecondary))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 136)
-
-            if canClose {
-                let showClose = isHovering || isActive
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(isCloseHovering ? FolioColors.textPrimary : FolioColors.textTertiary)
-                        .frame(width: 15, height: 15)
-                        .background(
-                            Circle()
-                                .fill(isCloseHovering ? FolioColors.hover : Color.clear)
-                        )
-                }
-                .buttonStyle(.plain)
-                .opacity(showClose ? 1 : 0)
-                .scaleEffect(showClose ? 1 : 0.75)
-                .animation(FolioMotion.microSpring, value: showClose)
-                .onHover { isCloseHovering = $0 }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background {
-            if isActive {
-                Capsule(style: .continuous)
-                    .fill(FolioColors.glassIslandFill)
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(FolioColors.selectedActiveBorder, lineWidth: 0.9)
-                    )
-                    .shadow(color: .black.opacity(0.05), radius: 3, y: 1)
-                    .matchedGeometryEffect(id: "activeTabPill", in: namespace)
-            } else if isHovering {
-                Capsule(style: .continuous)
-                    .fill(FolioColors.hover)
-            }
-        }
-        .contentShape(Capsule())
-        .animation(FolioMotion.microSpring, value: isHovering)
-        .onHover { isHovering = $0 }
-        .onTapGesture(perform: onSelect)
     }
 }
 
