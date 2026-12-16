@@ -147,7 +147,7 @@ public struct MainBrowserView: View {
             )
         }
         .sheet(isPresented: $workspace.showUpdateSheet) {
-            UpdateSheet(updateManager: workspace.updateManager)
+            UpdateSheet(updateManager: workspace.updateManager, workspace: workspace)
         }
         .sheet(isPresented: $workspace.showPostUpdatePermissionSheet) {
             PostUpdatePermissionSheet(
@@ -488,6 +488,21 @@ public struct MainBrowserView: View {
                 engine: workspace.transferEngine,
                 onRevealDestination: { destURI in
                     workspace.showTransferPopover = false
+                    // Completed compress/copy jobs report the resulting file; reveal it in its
+                    // parent folder rather than trying to list a file as a directory.
+                    if let local = destURI.localFileURL {
+                        var isDirectory: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: local.path, isDirectory: &isDirectory),
+                           !isDirectory.boolValue {
+                            let parentURI = FileURI.fileURL(local.deletingLastPathComponent())
+                            workspace.activePane.navigate(
+                                to: parentURI,
+                                recordHistory: true,
+                                highlightURI: destURI
+                            )
+                            return
+                        }
+                    }
                     workspace.activePane.navigate(to: destURI, recordHistory: true)
                 }
             )
@@ -616,6 +631,7 @@ public struct MainBrowserView: View {
                     currentDirectoryFolderCount: workspace.activePane.displayedFolderCount,
                     currentDirectoryFileCount: workspace.activePane.displayedFileCount,
                     selectedCount: workspace.activePane.selectedURIs.count,
+                    refreshEpoch: workspace.activePane.refreshEpoch,
                     router: workspace.router,
                     onCopyAbsolutePath: { uri in
                         workspace.copyAbsolutePaths([uri], shellEscaped: false)
@@ -723,6 +739,21 @@ public struct MainBrowserView: View {
 
             Spacer(minLength: 8)
 
+            // Async remote / nested archive materialization progress (distinct from folder loading).
+            if !workspace.isLoadingArchive.isEmpty {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在加载压缩包…")
+                        .font(FolioTypography.statusBar)
+                        .foregroundStyle(FolioColors.accent)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(FolioColors.accentSoft))
+                .transition(.opacity)
+            }
+
             // True Cmd+X Ghost Cut Status Banner with Cancel button
             if let cutBanner = workspace.cutboard.statusBannerText {
                 HStack(spacing: 6) {
@@ -781,121 +812,71 @@ public struct MainBrowserView: View {
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Only intercept when a main browser window is key (avoid stealing keys from Settings/Sheets)
+            // Only intercept when the main browser window is key (avoid stealing keys from
+            // Settings/Sheets/other windows — e.g. shortcut recording in Settings).
             guard let keyWindow = NSApp.keyWindow,
                   keyWindow.sheetParent == nil,
-                  keyWindow.attachedSheet == nil else {
+                  keyWindow.attachedSheet == nil,
+                  keyWindow.identifier?.rawValue.contains("main-browser") == true else {
                 return event
             }
 
             let responder = keyWindow.firstResponder
             let isEditingText = (responder is NSTextView) || (responder is NSTextField)
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-
-            // Escape closes Go-To-Path overlay, Command Palette, or cancels ghost cut state
-            if event.keyCode == 53 && mods.isEmpty {
-                if workspace.showGoToPath {
-                    workspace.closeGoToPath()
-                    return nil
-                }
-                if workspace.showCommandPalette {
-                    workspace.closeCommandPalette()
-                    return nil
-                }
-                if !isEditingText && workspace.cutboard.isCutting {
-                    workspace.cancelCut()
-                    return nil
-                }
-            }
-
-            // Never let browser/global local monitor shortcuts (Cmd+1..9, Tab, /, Space, Enter, F2, Cmd+Delete)
-            // pierce through to background files while Go-To-Path or Command Palette overlay is open.
-            if workspace.showGoToPath || workspace.showCommandPalette {
-                return event
-            }
-
-            // Ctrl+` toggles embedded synced terminal even while inside text/terminal views
-            if mods == [.control] && event.keyCode == 50 {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showTerminal.toggle()
+            // Resolve the configured shortcut dynamically from ShortcutManager (custom overrides
+            // and the active Enter-key preset), never from hardcoded defaults.
+            let shortcutAction = workspace.shortcutManager.action(matching: event)
+            // Pure routing helper (tested headlessly): dynamic ShortcutManager dispatch is resolved
+            // BEFORE the hardcoded Cmd+1..9 tab fallback, so a customized binding always wins; the
+            // numeric shortcut only switches tabs when no ShortcutAction matched. Escape overlay /
+            // cancel-cut, overlay pass-through, editing guards, `/`, and Cmd+Opt+Delete are preserved.
+            let route = BrowserShortcutMonitorRouter.route(
+                for: event,
+                shortcutAction: shortcutAction,
+                shortcutManager: workspace.shortcutManager,
+                isEditingText: isEditingText,
+                showGoToPath: workspace.showGoToPath,
+                showCommandPalette: workspace.showCommandPalette,
+                isCutting: workspace.cutboard.isCutting
+            )
+            switch route {
+            case .closeGoToPath:
+                workspace.closeGoToPath()
+                return nil
+            case .closeCommandPalette:
+                workspace.closeCommandPalette()
+                return nil
+            case .cancelCut:
+                workspace.cancelCut()
+                return nil
+            case .performShortcut(.openInTerminal) where isEditingText:
+                // Modifier shortcuts that are safe while editing (default Ctrl+` for the embedded
+                // terminal) still route through the dynamic mapping.
+                guard !workspace.shortcutManager.shortcut(for: .openInTerminal).modifiers.isEmpty,
+                      workspace.performShortcut(.openInTerminal) else {
+                    return event
                 }
                 return nil
-            }
-
-            // Cmd+1..9 switches tabs directly
-            if mods == [.command], let chars = event.charactersIgnoringModifiers, let digit = Int(chars), (1...9).contains(digit) {
+            case .performShortcut(let shortcutAction):
+                guard workspace.performShortcut(shortcutAction) else { return event }
+                return nil
+            case .switchTab(let index):
                 withAnimation(FolioMotion.snappySpring) {
-                    workspace.switchToTab(index: digit - 1)
+                    workspace.switchToTab(index: index)
                 }
                 return nil
-            }
-
-            // Skip bare-key shortcuts while user is typing in path input, filter box, rename field, or PTY terminal
-            if isEditingText {
-                return event
-            }
-
-            // Tab switches focus between left & right panes in Dual-Pane mode
-            if event.keyCode == 48 && mods.isEmpty && workspace.activeTab.isDualPane {
-                withAnimation(FolioMotion.snappySpring) {
-                    workspace.toggleActivePaneSide()
-                }
-                return nil
-            }
-
-            // '/' focuses instant directory filter
-            if mods.isEmpty && event.charactersIgnoringModifiers == "/" {
+            case .filterFocus:
                 workspace.activePane.isSpotlightMode = false
                 workspace.activePane.filterFocusTrigger += 1
                 return nil
-            }
-
-            // Space toggles Quick Look
-            if event.keyCode == 49 && mods.isEmpty {
+            case .permanentDelete:
                 let selected = workspace.activePane.selectedItems
-                if !selected.isEmpty {
-                    QuickLookController.shared.togglePreview(for: selected, router: workspace.router)
-                    return nil
-                }
+                guard !selected.isEmpty else { return event }
+                workspace.deletePermanently(selected)
+                return nil
+            case .passThrough:
+                return event
             }
-
-            // Enter / F2 honoring ShortcutManager's Enter-key preset
-            if event.keyCode == 36 && mods.isEmpty { // Return
-                let selected = workspace.activePane.selectedItems
-                if let first = selected.first {
-                    if workspace.shortcutManager.enterOpensItem {
-                        workspace.openItem(first)
-                    } else {
-                        workspace.activePane.sendCommand(.beginInlineRename(first.uri))
-                    }
-                    return nil
-                }
-            }
-
-            if event.keyCode == 120 && mods.isEmpty { // F2
-                if let first = workspace.activePane.primarySelectedItem {
-                    workspace.activePane.sendCommand(.beginInlineRename(first.uri))
-                    return nil
-                }
-            }
-
-            // Cmd+Delete moves selected items to Trash (Cmd+Opt+Delete deletes permanently)
-            if event.keyCode == 51 && mods == [.command] {
-                let selected = workspace.activePane.selectedItems
-                if !selected.isEmpty {
-                    workspace.trashItems(selected)
-                    return nil
-                }
-            }
-            if event.keyCode == 51 && mods == [.command, .option] {
-                let selected = workspace.activePane.selectedItems
-                if !selected.isEmpty {
-                    workspace.deletePermanently(selected)
-                    return nil
-                }
-            }
-
-            return event
         }
     }
 
@@ -904,6 +885,105 @@ public struct MainBrowserView: View {
             NSEvent.removeMonitor(monitor)
             keyEventMonitor = nil
         }
+    }
+}
+
+// MARK: - Local Key Monitor Routing
+
+/// Pure route for `MainBrowserView`'s local key monitor. Extracted so the ordering between dynamic
+/// `ShortcutManager` dispatch and the non-configurable special cases can be tested headlessly.
+enum BrowserShortcutMonitorRoute: Equatable {
+    case closeGoToPath
+    case closeCommandPalette
+    case cancelCut
+    case performShortcut(ShortcutAction)
+    case switchTab(Int)
+    case filterFocus
+    case permanentDelete
+    case passThrough
+}
+
+/// Decision logic for the local key monitor.
+///
+/// Ordering guarantees:
+/// 1. Escape closes Go-To-Path / Command Palette or cancels ghost cut (not a ShortcutAction).
+/// 2. Open overlays swallow every other key.
+/// 3. A configured `ShortcutAction` (custom override or Enter-preset default) is resolved and
+///    dispatched BEFORE Cmd+1..9, so rebinding an action onto Cmd+1 makes the action win and the
+///    numeric tab switch only runs when no action matched.
+/// 4. Editing guards, `/` filter focus, and Cmd+Opt+Delete permanent delete remain as fallbacks.
+@MainActor
+enum BrowserShortcutMonitorRouter {
+    static func route(
+        for event: NSEvent,
+        shortcutAction: ShortcutAction?,
+        shortcutManager: ShortcutManager,
+        isEditingText: Bool,
+        showGoToPath: Bool,
+        showCommandPalette: Bool,
+        isCutting: Bool
+    ) -> BrowserShortcutMonitorRoute {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let chars = event.charactersIgnoringModifiers
+
+        // Escape closes overlays / cancels ghost cut state (not a ShortcutAction).
+        if event.keyCode == 53 && mods.isEmpty {
+            if showGoToPath { return .closeGoToPath }
+            if showCommandPalette { return .closeCommandPalette }
+            if !isEditingText && isCutting { return .cancelCut }
+        }
+
+        // Never let browser/global monitor shortcuts pierce through to background files while an
+        // overlay owns input.
+        if showGoToPath || showCommandPalette {
+            return .passThrough
+        }
+
+        if isEditingText {
+            // Skip bare-key shortcuts while typing in path input, filter box, rename field, or PTY
+            // terminal. Modifier shortcuts that are safe while editing (default Ctrl+` for the
+            // embedded terminal) still route through the dynamic mapping.
+            if shortcutAction == .openInTerminal,
+               !shortcutManager.shortcut(for: .openInTerminal).modifiers.isEmpty {
+                return .performShortcut(.openInTerminal)
+            }
+            // Cmd+1..9 still switches tabs while editing unless a configured action claimed it.
+            if shortcutAction == nil, let index = tabSwitchIndex(mods: mods, characters: chars) {
+                return .switchTab(index)
+            }
+            return .passThrough
+        }
+
+        if let shortcutAction {
+            return .performShortcut(shortcutAction)
+        }
+
+        // Cmd+1..9 switches tabs directly only when no ShortcutAction matched (not a ShortcutAction).
+        if let index = tabSwitchIndex(mods: mods, characters: chars) {
+            return .switchTab(index)
+        }
+
+        // '/' focuses instant directory filter (not a ShortcutAction).
+        if mods.isEmpty && event.charactersIgnoringModifiers == "/" {
+            return .filterFocus
+        }
+
+        // Cmd+Opt+Delete permanently deletes selected items (not a ShortcutAction).
+        if event.keyCode == 51 && mods == [.command, .option] {
+            return .permanentDelete
+        }
+
+        return .passThrough
+    }
+
+    private static func tabSwitchIndex(mods: NSEvent.ModifierFlags, characters: String?) -> Int? {
+        guard mods == [.command],
+              let chars = characters,
+              let digit = Int(chars),
+              (1...9).contains(digit) else {
+            return nil
+        }
+        return digit - 1
     }
 }
 
@@ -998,6 +1078,10 @@ private struct BrowserPaneColumnView: View {
                 isListMode: workspace.viewMode == .list,
                 showTreeGuides: workspace.showTreeGuides,
                 groupByKind: workspace.groupByKind,
+                archiveEncoding: workspace.archiveEncodingOverride(for: pane.currentURI),
+                onChangeArchiveEncoding: { newEncoding in
+                    workspace.setArchiveEncodingOverride(newEncoding, for: pane.currentURI)
+                },
                 onExpandAll: {
                     pane.sendCommand(.expandAll)
                 },

@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreServices
+import Darwin
 
 // MARK: - Subprocess Helper
 
@@ -18,6 +19,55 @@ struct ProcessResult: Sendable {
     }
 }
 
+/// Result of a streaming subprocess run: stdout was consumed incrementally by the caller, so only
+/// the exit status and a bounded stderr capture are returned.
+struct StreamingProcessResult: Sendable {
+    let terminationStatus: Int32
+    let stderr: Data
+
+    var stderrString: String {
+        String(data: stderr, encoding: .utf8) ?? ""
+    }
+}
+
+/// Shared state between the dispatch-queue worker and the task cancellation handler.
+/// Cancellation sets the flag and terminates the running child so `waitUntilExit()` (and the
+/// pipe readers) unblock promptly; the worker then resumes the continuation with
+/// `CancellationError` instead of a normal result.
+private final class SubprocessCancellationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func register(_ process: Process) {
+        lock.lock()
+        self.process = process
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        process = nil
+        lock.unlock()
+    }
+
+    /// Marks the operation cancelled and returns the child process (if registered) so the
+    /// caller can terminate it outside the lock.
+    func markCancelled() -> Process? {
+        lock.lock()
+        cancelled = true
+        let current = process
+        lock.unlock()
+        return current
+    }
+}
+
 enum SubprocessRunner {
     static func run(
         executable: String,
@@ -25,18 +75,31 @@ enum SubprocessRunner {
         currentDirectory: URL? = nil,
         environment: [String: String]? = nil,
         stdinData: Data? = nil,
-        timeout: TimeInterval = 30
+        timeout: TimeInterval = 30,
+        replaceEnvironment: Bool = false
     ) async throws -> ProcessResult {
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        try Task.checkCancellation()
+        let cancellationState = SubprocessCancellationState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ProcessResult, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
+                    if cancellationState.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     let process = Process()
                     process.executableURL = URL(fileURLWithPath: executable)
                     process.arguments = arguments
                     if let cwd = currentDirectory {
                         process.currentDirectoryURL = cwd
                     }
-                    if let env = environment {
+                    if replaceEnvironment {
+                        // Use the caller-provided environment verbatim. This is important for
+                        // archive tools: a GUI app launched from Finder has no LANG/LC_CTYPE and
+                        // may inherit LC_ALL=C, which would make bsdtar escape every non-ASCII
+                        // filename as octal sequences.
+                        process.environment = environment ?? [:]
+                    } else if let env = environment {
                         var merged = ProcessInfo.processInfo.environment
                         for (k, v) in env { merged[k] = v }
                         process.environment = merged
@@ -82,11 +145,19 @@ enum SubprocessRunner {
                         group.leave()
                     }
 
+                    // Register before launch so a cancellation arriving at any point can
+                    // terminate the child; the post-launch check closes the race where
+                    // onCancel ran just before registration.
+                    cancellationState.register(process)
                     do {
                         try process.run()
                     } catch {
+                        cancellationState.clear()
                         continuation.resume(throwing: VFSError.ioError("Failed to launch \(executable): \(error.localizedDescription)"))
                         return
+                    }
+                    if cancellationState.isCancelled {
+                        if process.isRunning { process.terminate() }
                     }
 
                     if let data = stdinData, let pipe = inPipe {
@@ -108,6 +179,12 @@ enum SubprocessRunner {
                     timeoutWorkItem.cancel()
                     group.wait()
 
+                    let wasCancelled = cancellationState.isCancelled
+                    cancellationState.clear()
+                    if wasCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     let result = state.lock.withLock { () -> ProcessResult in
                         state.finished = true
                         return ProcessResult(
@@ -120,7 +197,209 @@ enum SubprocessRunner {
                 }
             }
         } onCancel: {
-            // Task cancellation handled cooperatively by callers checking Task.checkCancellation().
+            // Terminate the child process; the worker resumes with CancellationError once the
+            // process exits and its pipes drain.
+            let running = cancellationState.markCancelled()
+            if let running, running.isRunning {
+                running.terminate()
+            }
+        }
+    }
+
+    /// Runs a subprocess with **streaming** stdin and stdout.
+    ///
+    /// `stdinProducer` receives the child's stdin write handle and is expected to feed it in
+    /// bounded chunks (closing is handled by the runner). `stdoutConsumer` receives stdout chunks
+    /// (up to ~64 KiB each) as they arrive and may write them straight to a file. Neither the
+    /// compressed input nor the decompressed output is accumulated in memory; only a bounded
+    /// stderr capture is retained. Task cancellation terminates the child and throws
+    /// `CancellationError`; an error thrown by either closure terminates the child and is
+    /// rethrown to the caller after the pipes are drained.
+    static func runStreaming(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval = 120,
+        replaceEnvironment: Bool = false,
+        stdinProducer: @escaping @Sendable (FileHandle, @escaping @Sendable () -> Bool) throws -> Void,
+        stdoutConsumer: @escaping @Sendable (Data, @escaping @Sendable () -> Bool) throws -> Void
+    ) async throws -> StreamingProcessResult {
+        try Task.checkCancellation()
+        let cancellationState = SubprocessCancellationState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<StreamingProcessResult, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if cancellationState.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executable)
+                    process.arguments = arguments
+                    if replaceEnvironment {
+                        process.environment = environment ?? [:]
+                    } else if let env = environment {
+                        var merged = ProcessInfo.processInfo.environment
+                        for (k, v) in env { merged[k] = v }
+                        process.environment = merged
+                    }
+
+                    let inPipe = Pipe()
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardInput = inPipe
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
+
+                    final class IOState: @unchecked Sendable {
+                        let lock = NSLock()
+                        var writerError: Error?
+                        var consumerError: Error?
+                        var stderrData = Data()
+                        var finished = false
+                        func terminate(_ process: Process) {
+                            if process.isRunning { process.terminate() }
+                        }
+                    }
+                    let ioState = IOState()
+                    let group = DispatchGroup()
+                    let worker = DispatchQueue.global(qos: .userInitiated)
+
+                    cancellationState.register(process)
+                    do {
+                        try process.run()
+                    } catch {
+                        cancellationState.clear()
+                        continuation.resume(throwing: VFSError.ioError("Failed to launch \(executable): \(error.localizedDescription)"))
+                        return
+                    }
+                    // Parent must drop the unused ends so EOF propagates between parent and child.
+                    try? inPipe.fileHandleForReading.close()
+                    try? outPipe.fileHandleForWriting.close()
+                    try? errPipe.fileHandleForWriting.close()
+                    // A child that exits early (e.g. corrupt bzip2 stream or cancellation) must
+                    // surface EPIPE from the writer instead of killing the whole app with SIGPIPE.
+                    _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    if cancellationState.isCancelled {
+                        if process.isRunning { process.terminate() }
+                    }
+
+                    // Writer: feed stdin in chunks and close it so the child sees EOF.
+                    group.enter()
+                    worker.async {
+                        defer { group.leave() }
+                        let handle = inPipe.fileHandleForWriting
+                        do {
+                            try autoreleasepool {
+                                try stdinProducer(handle, { cancellationState.isCancelled })
+                            }
+                        } catch {
+                            ioState.lock.withLock { ioState.writerError = error }
+                            ioState.terminate(process)
+                        }
+                        try? handle.close()
+                    }
+
+                    // Stdout reader: hand chunks straight to the consumer (file writer / CRC).
+                    group.enter()
+                    worker.async {
+                        defer { group.leave() }
+                        let handle = outPipe.fileHandleForReading
+                        do {
+                            while true {
+                                // A per-chunk autorelease pool is essential on macOS: Foundation's
+                                // FileHandle/Data bridging autoreleases each chunk, and a GCD
+                                // worker does not drain its pool until the block exits. Without
+                                // this, streaming a 48 MiB member temporarily retains ~48 MiB of
+                                // dead chunks even though the pipeline is chunked.
+                                let finished: Bool = try autoreleasepool {
+                                    try Task.checkCancellation()
+                                    if cancellationState.isCancelled { throw CancellationError() }
+                                    guard let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty else { return true }
+                                    try stdoutConsumer(chunk, { cancellationState.isCancelled })
+                                    return false
+                                }
+                                if finished { break }
+                            }
+                        } catch {
+                            // Record consumer cancellation errors too: control.cancel() throws
+                            // CancellationError from the consumer, and that must be classified as
+                            // cancellation (not as a bzip2 exit failure).
+                            ioState.lock.withLock { ioState.consumerError = error }
+                            ioState.terminate(process)
+                        }
+                        try? handle.close()
+                    }
+
+                    // Stderr reader: drain completely, retaining at most 128 KiB for diagnostics.
+                    group.enter()
+                    worker.async {
+                        defer { group.leave() }
+                        let handle = errPipe.fileHandleForReading
+                        var collected = Data()
+                        while true {
+                            let done: Bool = autoreleasepool {
+                                guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else { return true }
+                                if collected.count < 128 * 1024 {
+                                    collected.append(chunk.prefix(128 * 1024 - collected.count))
+                                }
+                                return false
+                            }
+                            if done { break }
+                        }
+                        ioState.lock.withLock { ioState.stderrData = collected }
+                        try? handle.close()
+                    }
+
+                    let timeoutWorkItem = DispatchWorkItem {
+                        let shouldTerminate = ioState.lock.withLock { !ioState.finished }
+                        if shouldTerminate && process.isRunning {
+                            process.terminate()
+                        }
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWorkItem)
+
+                    process.waitUntilExit()
+                    timeoutWorkItem.cancel()
+                    group.wait()
+
+                    let wasCancelled = cancellationState.isCancelled
+                    cancellationState.clear()
+                    let snapshot = ioState.lock.withLock { () -> (Error?, Error?, Data) in
+                        ioState.finished = true
+                        return (ioState.consumerError, ioState.writerError, ioState.stderrData)
+                    }
+                    if wasCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if let consumerError = snapshot.0 {
+                        continuation.resume(throwing: consumerError)
+                        return
+                    }
+                    if let writerError = snapshot.1 {
+                        // A writer error while the child already exited non-zero (e.g. EPIPE after
+                        // bzip2 rejected corrupt input) should surface as the child's exit/stderr
+                        // to the caller rather than a generic broken-pipe error. Writer-side
+                        // cancellation always wins, and a writer error with a zero exit status is
+                        // a real local read failure.
+                        let isBrokenPipe = isBrokenPipeError(writerError)
+                        if writerError is CancellationError || process.terminationStatus == 0 || !isBrokenPipe {
+                            continuation.resume(throwing: writerError)
+                            return
+                        }
+                    }
+                    continuation.resume(returning: StreamingProcessResult(
+                        terminationStatus: process.terminationStatus,
+                        stderr: snapshot.2
+                    ))
+                }
+            }
+        } onCancel: {
+            let running = cancellationState.markCancelled()
+            if let running, running.isRunning {
+                running.terminate()
+            }
         }
     }
 }
@@ -409,108 +688,6 @@ enum VolumeEjectBridge {
             }
             continuation.onTermination = { _ in
                 box.removeAll()
-            }
-        }
-    }
-}
-
-// MARK: - Spotlight Search Runner (NSMetadataQuery)
-
-final class SpotlightQueryHolder: @unchecked Sendable {
-    var query: NSMetadataQuery?
-    var observers: [NSObjectProtocol] = []
-
-    func stop() {
-        let q = query
-        let obs = observers
-        query = nil
-        observers = []
-        DispatchQueue.main.async {
-            for token in obs {
-                NotificationCenter.default.removeObserver(token)
-            }
-            q?.stop()
-        }
-    }
-}
-
-enum SpotlightSearchRunner {
-    static func search(query rawQuery: String, scope: FileURI?, limit: Int) -> AsyncStream<[FileItem]> {
-        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return AsyncStream { $0.finish() }
-        }
-
-        return AsyncStream { continuation in
-            let holder = SpotlightQueryHolder()
-            continuation.onTermination = { _ in
-                holder.stop()
-            }
-
-            DispatchQueue.main.async {
-                let mdQuery = NSMetadataQuery()
-                holder.query = mdQuery
-
-                if let scopeURL = scope?.localFileURL {
-                    mdQuery.searchScopes = [scopeURL]
-                } else {
-                    mdQuery.searchScopes = [NSMetadataQueryIndexedLocalComputerScope]
-                }
-
-                // Match display name or filesystem filename case- and diacritic-insensitively.
-                mdQuery.predicate = NSPredicate(
-                    format: "(%K CONTAINS[cd] %@) OR (%K CONTAINS[cd] %@)",
-                    NSMetadataItemDisplayNameKey, trimmed,
-                    NSMetadataItemFSNameKey, trimmed
-                )
-                mdQuery.sortDescriptors = [
-                    NSSortDescriptor(key: NSMetadataItemFSContentChangeDateKey, ascending: false)
-                ]
-
-                let emitResults: @Sendable () -> Void = {
-                    DispatchQueue.main.async {
-                        guard let q = holder.query else { return }
-                        q.disableUpdates()
-                        let count = min(q.resultCount, max(1, limit))
-                        var items: [FileItem] = []
-                        items.reserveCapacity(count)
-                        for i in 0..<count {
-                            if let mdItem = q.result(at: i) as? NSMetadataItem,
-                               let path = mdItem.value(forAttribute: NSMetadataItemPathKey) as? String {
-                                let url = URL(fileURLWithPath: path)
-                                if let fileItem = LocalFileProvider.buildFileItem(from: url) {
-                                    items.append(fileItem)
-                                }
-                            }
-                        }
-                        q.enableUpdates()
-                        continuation.yield(items)
-                    }
-                }
-
-                let nc = NotificationCenter.default
-                let updateObs = nc.addObserver(
-                    forName: .NSMetadataQueryGatheringProgress,
-                    object: mdQuery,
-                    queue: .main
-                ) { _ in
-                    emitResults()
-                }
-                let finishObs = nc.addObserver(
-                    forName: .NSMetadataQueryDidFinishGathering,
-                    object: mdQuery,
-                    queue: .main
-                ) { _ in
-                    emitResults()
-                    holder.stop()
-                    continuation.finish()
-                }
-                holder.observers = [updateObs, finishObs]
-
-                if !mdQuery.start() {
-                    holder.stop()
-                    continuation.finish()
-                }
             }
         }
     }

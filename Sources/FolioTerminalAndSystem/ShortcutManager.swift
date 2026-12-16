@@ -140,23 +140,39 @@ public struct KeyCombo: Hashable, Codable, Sendable {
         return UInt32(event.keyCode) == keyCode && KeyModifiers(nsFlags: relevantFlags) == modifiers
     }
 
+    /// SwiftUI `KeyEquivalent` for menu key equivalents. Returns `nil` for combos SwiftUI cannot
+    /// represent (e.g. F1–F12, media keys); callers omit `keyboardShortcut` and the local key
+    /// monitor still dispatches the action dynamically.
     public var swiftUIKeyEquivalent: KeyEquivalent? {
         switch Int(keyCode) {
-        case kVK_Return: return .return
+        case kVK_Return, kVK_ANSI_KeypadEnter: return .return
         case kVK_Space: return .space
         case kVK_Escape: return .escape
         case kVK_Tab: return .tab
         case kVK_Delete: return .delete
+        case kVK_ForwardDelete: return .deleteForward
         case kVK_UpArrow: return .upArrow
         case kVK_DownArrow: return .downArrow
         case kVK_LeftArrow: return .leftArrow
         case kVK_RightArrow: return .rightArrow
+        case kVK_Home: return .home
+        case kVK_End: return .end
+        case kVK_PageUp: return .pageUp
+        case kVK_PageDown: return .pageDown
         default:
-            if keyDisplay.count == 1, let ch = keyDisplay.lowercased().first {
-                return KeyEquivalent(ch)
+            // Function keys (F1–F12) and other non-character keys have no SwiftUI key equivalent.
+            guard keyDisplay.count == 1, let ch = keyDisplay.lowercased().first else {
+                return nil
             }
-            return nil
+            return KeyEquivalent(ch)
         }
+    }
+
+    /// SwiftUI `KeyboardShortcut` suitable for a menu item, or `nil` when the combo cannot be
+    /// represented as a menu key equivalent (e.g. F2).
+    public var swiftUIKeyboardShortcut: KeyboardShortcut? {
+        guard let equivalent = swiftUIKeyEquivalent else { return nil }
+        return KeyboardShortcut(equivalent, modifiers: modifiers.swiftUIModifiers)
     }
 
     public static func displayName(forKeyCode keyCode: UInt32, fallbackCharacters: String? = nil) -> String? {
@@ -439,6 +455,13 @@ public final class ShortcutManager {
 
     public func shortcut(for action: ShortcutAction) -> KeyCombo {
         customOverrides[action] ?? defaultShortcut(for: action)
+    }
+
+    /// SwiftUI menu shortcut for `action`'s current mapping, or `nil` when the combo cannot be
+    /// represented as a menu key equivalent (e.g. F2). Menu items with a `nil` shortcut omit
+    /// `keyboardShortcut`; `MainBrowserView`'s local key monitor still dispatches the action.
+    public func keyboardShortcut(for action: ShortcutAction) -> KeyboardShortcut? {
+        shortcut(for: action).swiftUIKeyboardShortcut
     }
 
     public func isCustomized(_ action: ShortcutAction) -> Bool {

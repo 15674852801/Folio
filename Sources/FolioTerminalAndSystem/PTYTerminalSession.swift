@@ -11,8 +11,14 @@ private final class PTYHandleBox: @unchecked Sendable {
         var masterFD: Int32 = -1
         var childPID: pid_t = 0
         var readSource: DispatchSourceRead?
+        var readQueue: DispatchQueue?
+        var writeQueue: PTYWriteQueue?
         var zdotdirURL: URL?
     }
+
+    /// Identifies the dedicated read queue so `terminate()` can barrier on it from any thread
+    /// without deadlocking when it is already running on that queue.
+    static let readQueueKey = DispatchSpecificKey<UInt8>()
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
@@ -22,8 +28,13 @@ private final class PTYHandleBox: @unchecked Sendable {
         zdotdirURL: URL?,
         queue: DispatchQueue,
         onData: @escaping @Sendable (Data, Bool) -> Void,
-        onClosed: @escaping @Sendable () -> Void
+        onClosed: @escaping @Sendable () -> Void,
+        onWriteOverflow: @escaping @Sendable () -> Void
     ) {
+        // All descriptor writes go through the bounded, non-blocking write queue on its own
+        // serial queue; the main thread only enqueues.
+        let writeQueue = PTYWriteQueue(fd: masterFD, onOverflow: onWriteOverflow)
+
         let source = DispatchSource.makeReadSource(fileDescriptor: masterFD, queue: queue)
         source.setEventHandler { [weak self] in
             guard let self else { return }
@@ -31,6 +42,9 @@ private final class PTYHandleBox: @unchecked Sendable {
             var collected = Data()
 
             while true {
+                // Stop before touching the descriptor once terminate() has detached it; this
+                // keeps a late read handler from using an fd that is about to be closed.
+                guard self.isFDCurrent(masterFD) else { return }
                 let n = Darwin.read(masterFD, &tempBuf, tempBuf.count)
                 if n > 0 {
                     collected.append(contentsOf: tempBuf[0..<n])
@@ -60,30 +74,23 @@ private final class PTYHandleBox: @unchecked Sendable {
             state.masterFD = masterFD
             state.childPID = childPID
             state.readSource = source
+            state.readQueue = queue
+            state.writeQueue = writeQueue
             state.zdotdirURL = zdotdirURL
         }
         source.resume()
     }
 
+    /// Non-blocking enqueue: returns immediately, even for large pastes into a process that is
+    /// not currently reading its input. The write queue drains asynchronously on its own queue.
     func write(_ data: Data) {
-        let fd = lock.withLock { $0.masterFD }
-        guard fd >= 0, !data.isEmpty else { return }
-        data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            var remaining = rawBuffer.count
-            var offset = 0
-            while remaining > 0 {
-                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-                if written > 0 {
-                    offset += written
-                    remaining -= written
-                } else if written < 0 && (errno == EINTR || errno == EAGAIN) {
-                    usleep(1000)
-                } else {
-                    break
-                }
-            }
-        }
+        let writeQueue = lock.withLock { $0.writeQueue }
+        writeQueue?.enqueue(data)
+    }
+
+    /// True while `fd` is still the attached master descriptor (not detached by `terminate()`).
+    func isFDCurrent(_ fd: Int32) -> Bool {
+        lock.withLock { $0.masterFD == fd }
     }
 
     func resize(rows: UInt16, cols: UInt16) {
@@ -125,14 +132,29 @@ private final class PTYHandleBox: @unchecked Sendable {
             state.masterFD = -1
             state.childPID = 0
             state.readSource = nil
+            state.readQueue = nil
+            state.writeQueue = nil
             state.zdotdirURL = nil
             return copy
         }
 
+        // 1. Detach the read source and wait for any in-flight read handler to observe
+        //    `masterFD == -1` and exit before the descriptor is closed.
         snapshot.readSource?.cancel()
-        if snapshot.masterFD >= 0 {
+        if let readQueue = snapshot.readQueue,
+           DispatchQueue.getSpecific(key: Self.readQueueKey) == nil {
+            readQueue.sync {}
+        }
+
+        // 2. Cancel the write queue: it clears pending bytes, cancels its write source, barriers
+        //    on the write queue, and finally closes the master fd exactly once (no use-after-close
+        //    from either handler).
+        if let writeQueue = snapshot.writeQueue {
+            writeQueue.cancelAndClose()
+        } else if snapshot.masterFD >= 0 {
             Darwin.close(snapshot.masterFD)
         }
+
         if snapshot.childPID > 0 {
             Darwin.kill(snapshot.childPID, SIGHUP)
             var status: Int32 = 0
@@ -181,7 +203,11 @@ public final class PTYTerminalSession {
     public let buffer = ANSITerminalBuffer()
 
     private let handleBox = PTYHandleBox()
-    private let readQueue = DispatchQueue(label: "com.folio.terminal.pty.read", qos: .userInitiated)
+    private let readQueue: DispatchQueue = {
+        let queue = DispatchQueue(label: "com.folio.terminal.pty.read", qos: .userInitiated)
+        queue.setSpecific(key: PTYHandleBox.readQueueKey, value: 1)
+        return queue
+    }()
     private var lastProgrammaticSyncPath: String?
     private var lastProgrammaticSyncDate: Date = .distantPast
     private var lastRows: UInt16 = 24
@@ -302,6 +328,11 @@ public final class PTYTerminalSession {
                 Task { @MainActor [weak self] in
                     self?.handlePTYClosed()
                 }
+            },
+            onWriteOverflow: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleWriteBufferOverflow()
+                }
             }
         )
     }
@@ -318,12 +349,16 @@ public final class PTYTerminalSession {
 
     // MARK: - Input & Control
 
+    /// Enqueues text for the PTY. Returns immediately, even for large pastes: `handleBox.write`
+    /// only buffers bytes on the bounded write queue, which flushes asynchronously off the main
+    /// thread.
     public func sendInput(_ text: String) {
         guard isRunning, let data = text.data(using: .utf8) else { return }
         handleBox.write(data)
         refreshForegroundStateSoon()
     }
 
+    /// Enqueues raw bytes for the PTY without blocking the main thread.
     public func sendData(_ data: Data) {
         guard isRunning else { return }
         handleBox.write(data)
@@ -463,6 +498,13 @@ public final class PTYTerminalSession {
             buffer.feed(data)
             outputVersion &+= 1
         }
+    }
+
+    /// The write queue reports overflow at most once per burst; show a gentle terminal notice
+    /// instead of silently dropping paste content.
+    private func handleWriteBufferOverflow() {
+        guard isRunning else { return }
+        appendSystemNotice("\r\n[输入过多，超出缓冲区的部分已被丢弃]\r\n")
     }
 
     private func refreshForegroundStateSoon() {

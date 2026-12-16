@@ -34,7 +34,7 @@ let package = Package(
         ),
         .target(
             name: "FolioBrowserViews",
-            dependencies: ["FolioCore", "FolioDesignSystem", "FolioTransfer"],
+            dependencies: ["FolioCore", "FolioDesignSystem", "FolioTransfer", "FolioTerminalAndSystem"],
             path: "Sources/FolioBrowserViews"
         ),
         .target(
@@ -67,6 +67,16 @@ let package = Package(
             name: "FolioTerminalAndSystemTests",
             dependencies: ["FolioCore", "FolioTerminalAndSystem"],
             path: "Tests/FolioTerminalAndSystemTests"
+        ),
+        .testTarget(
+            name: "FolioBrowserViewsTests",
+            dependencies: ["FolioCore", "FolioBrowserViews", "FolioTerminalAndSystem"],
+            path: "Tests/FolioBrowserViewsTests"
+        ),
+        .testTarget(
+            name: "FolioAppTests",
+            dependencies: ["FolioCore", "FolioTransfer", "FolioApp"],
+            path: "Tests/FolioAppTests"
         )
     ]
 )

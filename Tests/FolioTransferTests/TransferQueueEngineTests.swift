@@ -264,7 +264,7 @@ final class TransferQueueEngineTests {
         _ = try writeFile("source/readme.txt", data: Data("hello folio".utf8))
 
         let rootSource = FileURI.fileURL(tempDir.appendingPathComponent("source"))
-        let jobID = await engine.enqueueAsync(kind: .copy, sources: [rootSource], destinationDirectory: dstDir)
+        let jobID = try #require(await engine.enqueueAsync(kind: .copy, sources: [rootSource], destinationDirectory: dstDir))
         let finalJob = await engine.waitForJob(jobID)
 
         #expect(finalJob?.status == .completed)
@@ -326,11 +326,11 @@ final class TransferQueueEngineTests {
         let dstB = try writeFile("dst/b.txt", data: Data("OLD-B".utf8))
         let dstC = try writeFile("dst/c.txt", data: Data("OLD-C".utf8))
 
-        let jobID = await engine.enqueueAsync(
+        let jobID = try #require(await engine.enqueueAsync(
             kind: .copy,
             sources: [srcA, srcB, srcC],
             destinationDirectory: dstDir
-        )
+        ))
 
         // Conflict 1: a.txt -> skip
         let prompt1 = try await waitForActivePrompt(resolver: resolver)
@@ -375,7 +375,7 @@ final class TransferQueueEngineTests {
         let srcFolder = FileURI.fileURL(tempDir.appendingPathComponent("srcFolder"))
         let dstDir = FileURI.fileURL(tempDir.appendingPathComponent("dst"))
 
-        let jobID = await engine.enqueueAsync(kind: .copy, sources: [srcFolder], destinationDirectory: dstDir)
+        let jobID = try #require(await engine.enqueueAsync(kind: .copy, sources: [srcFolder], destinationDirectory: dstDir))
 
         // Folder conflict -> mergeFolder
         let folderPrompt = try await waitForActivePrompt(resolver: resolver)
@@ -407,7 +407,7 @@ final class TransferQueueEngineTests {
         _ = try writeFile("d/item.txt", data: Data("old".utf8))
         let dstDir = FileURI.fileURL(tempDir.appendingPathComponent("d"))
 
-        let jobID = await engine.enqueueAsync(kind: .copy, sources: [src], destinationDirectory: dstDir)
+        let jobID = try #require(await engine.enqueueAsync(kind: .copy, sources: [src], destinationDirectory: dstDir))
         _ = try await waitForActivePrompt(resolver: resolver)
 
         engine.cancel(jobID: jobID)
@@ -434,7 +434,7 @@ final class TransferQueueEngineTests {
         try await router.createDirectory(at: remoteDir)
 
         // Upload local -> mock SFTP
-        let uploadID = await engine.enqueueAsync(kind: .upload, sources: [localFile], destinationDirectory: remoteDir)
+        let uploadID = try #require(await engine.enqueueAsync(kind: .upload, sources: [localFile], destinationDirectory: remoteDir))
         let uploadJob = await engine.waitForJob(uploadID)
         #expect(uploadJob?.status == .completed)
         #expect(mockRemote.readStoredFile(path: "/uploads/upload-me.bin") == localPayload)
@@ -442,7 +442,7 @@ final class TransferQueueEngineTests {
         // Download mock SFTP -> local
         let remoteFile = remoteDir.appendingPathComponent("upload-me.bin")
         let downloadDir = try makeSubdir("downloads")
-        let downloadID = await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: downloadDir)
+        let downloadID = try #require(await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: downloadDir))
         let downloadJob = await engine.waitForJob(downloadID)
         #expect(downloadJob?.status == .completed)
 
@@ -467,7 +467,7 @@ final class TransferQueueEngineTests {
         let dstDir = try makeSubdir("dl-pause")
 
         // 1. Pause & Resume to completion
-        let jobID = await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: dstDir)
+        let jobID = try #require(await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: dstDir))
         try await Task.sleep(nanoseconds: 40_000_000)
         await engine.actor.pause(jobID: jobID)
 
@@ -489,7 +489,7 @@ final class TransferQueueEngineTests {
 
         // 2. Cancel mid-stream cleans up partial destination file
         let cancelDir = try makeSubdir("dl-cancel")
-        let cancelID = await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: cancelDir)
+        let cancelID = try #require(await engine.enqueueAsync(kind: .download, sources: [remoteFile], destinationDirectory: cancelDir))
         try await Task.sleep(nanoseconds: 40_000_000)
         await engine.actor.cancel(jobID: cancelID)
         let cancelled = await engine.waitForJob(cancelID)
@@ -507,7 +507,7 @@ final class TransferQueueEngineTests {
         let parent = try makeSubdir("parent")
         let child = try makeSubdir("parent/child")
 
-        let jobID = await engine.enqueueAsync(kind: .move, sources: [parent], destinationDirectory: child)
+        let jobID = try #require(await engine.enqueueAsync(kind: .move, sources: [parent], destinationDirectory: child))
         let job = await engine.waitForJob(jobID)
         if case .failed = job?.status {
             // Expected
@@ -524,7 +524,7 @@ final class TransferQueueEngineTests {
         let file = try writeFile("same/photo.png", data: Data("PNG".utf8))
         let dir = file.deletingLastPathComponent
 
-        let jobID = await engine.enqueueAsync(kind: .copy, sources: [file], destinationDirectory: dir)
+        let jobID = try #require(await engine.enqueueAsync(kind: .copy, sources: [file], destinationDirectory: dir))
         let job = await engine.waitForJob(jobID)
 
         #expect(job?.status == .completed)
@@ -540,14 +540,16 @@ final class TransferQueueEngineTests {
 
         let srcFile = try writeFile("bundle/hello.txt", data: Data("zip-payload".utf8))
         let zipURI = FileURI.fileURL(tempDir.appendingPathComponent("bundle.zip"))
-        let extractDir = try makeSubdir("extracted")
+        // Extraction now picks a unique destination when the requested directory already exists,
+        // so request an absent directory to get exactly `tempDir/extracted`.
+        let extractDir = FileURI.fileURL(tempDir.appendingPathComponent("extracted"))
 
-        let compressID = await engine.enqueueAsync(kind: .compress, sources: [srcFile], destinationDirectory: zipURI)
+        let compressID = try #require(await engine.enqueueAsync(kind: .compress, sources: [srcFile], destinationDirectory: zipURI))
         let compressJob = await engine.waitForJob(compressID)
         #expect(compressJob?.status == .completed)
         #expect(FileManager.default.fileExists(atPath: zipURI.path))
 
-        let extractID = await engine.enqueueAsync(kind: .extract, sources: [zipURI], destinationDirectory: extractDir)
+        let extractID = try #require(await engine.enqueueAsync(kind: .extract, sources: [zipURI], destinationDirectory: extractDir))
         let extractJob = await engine.waitForJob(extractID)
         #expect(extractJob?.status == .completed)
 

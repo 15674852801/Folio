@@ -4,6 +4,81 @@ import CoreText
 import FolioCore
 import FolioDesignSystem
 
+// MARK: - Testable Form Model & Bookmark Builder
+
+/// Raw field values of the remote-connection form, decoupled from SwiftUI `@State` so bookmark
+/// construction (including SMB share/base-path normalization) can be unit-tested deterministically.
+struct RemoteConnectionFormInput: Equatable {
+    var name: String = ""
+    var protocolType: RemoteProtocol = .sftp
+    var host: String = ""
+    var portText: String = ""
+    var username: String = ""
+    var basePath: String = "/"
+    var useTLS: Bool = true
+    var bucket: String = ""
+    var region: String = "us-east-1"
+    var endpointURL: String = ""
+    var sshKeyPath: String = ""
+    var shareName: String = ""
+}
+
+enum RemoteConnectionFormError: LocalizedError, Equatable {
+    case missingHost
+
+    var errorDescription: String? {
+        switch self {
+        case .missingHost:
+            return "请输入服务器地址或主机名"
+        }
+    }
+}
+
+/// Builds a `RemoteBookmark` from raw sheet input.
+///
+/// SMB normalization is owned by `RemoteBookmark.init`: an explicit share is authoritative and
+/// `basePath` is kept verbatim (R3-08: never stripped, so a share-named subfolder survives an
+/// edit/save cycle), while an empty share is inferred from the first base-path segment exactly
+/// once. The sheet therefore passes the raw trimmed `shareName` / `basePath` through unchanged:
+/// `/Public/media` + empty share becomes `(Public, /media)` (never `/Volumes/Public/Public/media`),
+/// and `(Public, /Public/media)` stays `(Public, /Public/media)`.
+enum RemoteConnectionBookmarkBuilder {
+    static func makeBookmark(
+        from input: RemoteConnectionFormInput,
+        editingID: UUID? = nil
+    ) -> Result<RemoteBookmark, RemoteConnectionFormError> {
+        let trimmedHost = input.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else { return .failure(.missingHost) }
+
+        let trimmedName = input.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = trimmedName.isEmpty ? trimmedHost : trimmedName
+        let trimmedBasePath = input.basePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedShare = input.shareName.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func optionalTrimmed(_ value: String) -> String? {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let bookmark = RemoteBookmark(
+            id: editingID ?? UUID(),
+            name: effectiveName,
+            protocolType: input.protocolType,
+            host: trimmedHost,
+            port: Int(input.portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+            username: input.username.trimmingCharacters(in: .whitespacesAndNewlines),
+            basePath: trimmedBasePath.isEmpty ? "/" : trimmedBasePath,
+            useTLS: input.useTLS,
+            bucket: optionalTrimmed(input.bucket),
+            region: optionalTrimmed(input.region),
+            endpointURL: optionalTrimmed(input.endpointURL),
+            sshKeyPath: optionalTrimmed(input.sshKeyPath),
+            shareName: trimmedShare.isEmpty ? nil : trimmedShare
+        )
+        return .success(bookmark)
+    }
+}
+
 public struct RemoteConnectionSheet: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -200,34 +275,32 @@ public struct RemoteConnectionSheet: View {
         }
     }
 
-    private func saveBookmark() {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else {
-            validationError = "请输入服务器地址或主机名"
-            return
-        }
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveName = trimmedName.isEmpty ? trimmedHost : trimmedName
-        let parsedPort = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines))
-
-        let bookmark = RemoteBookmark(
-            id: editingBookmark?.id ?? UUID(),
-            name: effectiveName,
+    private var formInput: RemoteConnectionFormInput {
+        RemoteConnectionFormInput(
+            name: name,
             protocolType: protocolType,
-            host: trimmedHost,
-            port: parsedPort,
-            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            basePath: basePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/" : basePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            host: host,
+            portText: portText,
+            username: username,
+            basePath: basePath,
             useTLS: useTLS,
-            bucket: bucket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : bucket.trimmingCharacters(in: .whitespacesAndNewlines),
-            region: region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : region.trimmingCharacters(in: .whitespacesAndNewlines),
-            endpointURL: endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : endpointURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            sshKeyPath: sshKeyPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : sshKeyPath.trimmingCharacters(in: .whitespacesAndNewlines),
-            shareName: shareName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : shareName.trimmingCharacters(in: .whitespacesAndNewlines)
+            bucket: bucket,
+            region: region,
+            endpointURL: endpointURL,
+            sshKeyPath: sshKeyPath,
+            shareName: shareName
         )
+    }
 
-        onSave(bookmark, secret)
-        dismiss()
+    private func saveBookmark() {
+        switch RemoteConnectionBookmarkBuilder.makeBookmark(from: formInput, editingID: editingBookmark?.id) {
+        case .success(let bookmark):
+            validationError = nil
+            onSave(bookmark, secret)
+            dismiss()
+        case .failure(let error):
+            validationError = error.errorDescription
+        }
     }
 }
 

@@ -160,6 +160,14 @@ public enum PathJumpResolver {
             return CleanedPathInput(raw: raw, cleaned: current, cleaningNotes: notes)
         }
 
+        // 2b. A human-readable archive display path (`/path/archive.zip!/inner`) whose host archive
+        //     really exists is already decoded: its backslashes, spaces, `?`, `!` etc. are literal
+        //     filename characters, not shell escapes. Preserve it verbatim (Go-To-Path seeds the
+        //     field with `FileURI.displayPath`, and hosts may legitimately contain `\` and `?`).
+        if current.contains("!/"), let host = archiveDisplayPathHost(current), localItemExists(host) {
+            return CleanedPathInput(raw: raw, cleaned: current, cleaningNotes: notes)
+        }
+
         // 3. Unescape POSIX shell backslash escapes when appropriate.
         if current.contains("\\") {
             let verbatimPreview = previewLocalPath(current, baseDirectoryURI: baseDirectoryURI)
@@ -201,8 +209,15 @@ public enum PathJumpResolver {
             recordNote("已解析相对路径")
         }
 
-        // 6. Collapse duplicate slashes & strip trailing slash (preserving "/").
-        current = normalizeLocalSlashes(current)
+        // 6. Collapse duplicate slashes & strip trailing slash (preserving "/" and the archive
+        //    display root form `/path/archive.zip!/`, unless a real local `…!` / `…!/` path exists).
+        if current.hasSuffix("!/"),
+           !localItemExists(current),
+           !localItemExists(String(current.dropLast())) {
+            current = normalizeLocalSlashes(String(current.dropLast(2))) + "!/"
+        } else {
+            current = normalizeLocalSlashes(current)
+        }
 
         // 7. Editor :line or :line:col suffix stripping when the verbatim local path does not exist.
         if current.hasPrefix("/"), !localItemExists(current) {
@@ -300,6 +315,12 @@ public enum PathJumpResolver {
             }
         }
 
+        // Human-readable archive display paths (`/path/demo.zip!/inner`) resolve the host archive
+        // as a local file, matching the explicit `archive://` URI semantics above.
+        if let hostPath = archiveDisplayPathHost(cleaned) {
+            return resolveLocalPath(normalizeLocalSlashes(hostPath), input: cleanedInput, forceFileIfExists: true)
+        }
+
         // Reject unsupported schemes (e.g. http://, https://) and non-absolute strings.
         guard cleaned.hasPrefix("/") else {
             return PathJumpResolution(
@@ -345,13 +366,17 @@ public enum PathJumpResolver {
         }
     }
 
+    /// - Parameter isCancelled: Injectable cancellation signal (defaults to `Task.isCancelled`).
+    ///   Checked before/after directory enumeration, on every child entry, and before sorting so an
+    ///   off-main suggestion request can stop early when it is superseded or cancelled.
     public static func completions(
         for raw: String,
         baseDirectoryURI: FileURI? = nil,
         includeHidden: Bool = false,
-        limit: Int = 20
+        limit: Int = 20,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled }
     ) -> [PathCompletionCandidate] {
-        guard limit > 0, !raw.isEmpty else { return [] }
+        guard !isCancelled(), limit > 0, !raw.isEmpty else { return [] }
 
         let cleanedInput = cleanInput(raw, baseDirectoryURI: baseDirectoryURI)
         let cleaned = cleanedInput.cleaned
@@ -397,6 +422,7 @@ public enum PathJumpResolver {
         ) else {
             return []
         }
+        guard !isCancelled() else { return [] }
 
         let lowerQuery = filterQuery.lowercased()
 
@@ -410,6 +436,7 @@ public enum PathJumpResolver {
         ranked.reserveCapacity(min(childURLs.count, limit * 2))
 
         for childURL in childURLs {
+            if isCancelled() { return [] }
             let name = childURL.lastPathComponent
             guard !name.isEmpty else { continue }
 
@@ -452,6 +479,7 @@ public enum PathJumpResolver {
             ranked.append(RankedCandidate(candidate: candidate, matchRank: matchRank, exactCaseMatch: exactCaseMatch))
         }
 
+        guard !isCancelled() else { return [] }
         ranked.sort { lhs, rhs in
             if lhs.matchRank != rhs.matchRank {
                 return lhs.matchRank < rhs.matchRank
@@ -465,10 +493,45 @@ public enum PathJumpResolver {
             return lhs.candidate.name.localizedStandardCompare(rhs.candidate.name) == .orderedAscending
         }
 
+        guard !isCancelled() else { return [] }
         return ranked.prefix(limit).map(\.candidate)
     }
 
     // MARK: - Local Resolution Helpers
+
+    /// Resolves the human-readable archive display form produced by `FileURI.displayPath`
+    /// (e.g. `/tmp/demo.zip!/src/main.swift`) to its host archive path.
+    ///
+    /// Go-To-Path and the Command Palette present decoded paths to users; submitting one must behave
+    /// like pasting an explicit `archive://` URI (jump to the host archive's folder and highlight it,
+    /// never enter archives on path jump). Returns `nil` when the string is not an archive display
+    /// path — including when a real local file or folder with that exact path exists (local wins).
+    private static func archiveDisplayPathHost(_ path: String) -> String? {
+        guard path.hasPrefix("/"), !localItemExists(path) else { return nil }
+        var candidates: [String] = []
+        var searchStart = path.startIndex
+        while let delimiter = path.range(of: "!/", range: searchStart..<path.endIndex) {
+            let hostPath = String(path[..<delimiter.lowerBound])
+            if FileURI.isArchiveFilename((hostPath as NSString).lastPathComponent) {
+                candidates.append(hostPath)
+            }
+            searchStart = delimiter.upperBound
+        }
+        guard !candidates.isEmpty else { return nil }
+        // A decoded archive display path is ambiguous when a real directory itself ends in
+        // `.zip!` (e.g. `/tmp/team.zip!/docs.zip!/x`): the first archive-looking `!/` boundary
+        // (`/tmp/team.zip`) is not the host. Prefer the candidate that is an existing regular
+        // (non-directory) file on disk; only fall back to the first archive-like candidate when
+        // the host is missing/stale.
+        for candidate in candidates {
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory),
+               !isDirectory.boolValue {
+                return candidate
+            }
+        }
+        return candidates.first
+    }
 
     private static func resolveLocalPath(
         _ localPath: String,

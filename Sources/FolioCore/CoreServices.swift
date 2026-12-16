@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 import Security
 import UniformTypeIdentifiers
 
@@ -10,6 +11,11 @@ import UniformTypeIdentifiers
 public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
     public let scheme: FileScheme = .file
     public let capabilities: ProviderCapabilities = .localFull
+
+    /// Instance-level test seam (never process-global): invoked immediately before the file
+    /// `copyItem` fast path with the task's unique temp URL, so tests can install a competing
+    /// object at that path and exercise the safe retry path (R4-04). Production leaves this `nil`.
+    public var beforeCopyItemTestHook: (@Sendable (_ sourceURL: URL, _ tempURL: URL) async -> Void)?
 
     public init() {}
 
@@ -105,8 +111,12 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         guard let url = uri.localFileURL else {
             throw VFSError.invalidURI(uri.rawValue)
         }
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw VFSError.notFound(uri)
+        // Use `lstat` rather than `fileExists(atPath:)`: the latter follows symlinks and would
+        // report a dangling symlink as missing, even though the link itself exists and must be
+        // copied/moved/deleted as a link.
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            throw Self.lstatError(for: uri, code: errno)
         }
         guard let item = Self.buildFileItem(from: url) else {
             throw VFSError.ioError("Unable to read metadata for \(url.path)")
@@ -114,9 +124,24 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         return item
     }
 
+    /// Maps a failed `lstat` to the precise three-state contract (R2-09): only `ENOENT`/`ENOTDIR`
+    /// mean "not found"; permission, I/O, stale-handle and other system errors are surfaced so a
+    /// failed probe can never be mistaken for "destination does not exist".
+    private static func lstatError(for uri: FileURI, code: Int32) -> VFSError {
+        switch code {
+        case ENOENT, ENOTDIR:
+            return VFSError.notFound(uri)
+        case EACCES, EPERM:
+            return VFSError.permissionDenied(uri)
+        default:
+            return VFSError.ioError("无法读取项目信息「\(uri.lastPathComponent)」：\(String(cString: strerror(code)))")
+        }
+    }
+
     public func exists(at uri: FileURI) async -> Bool {
         guard let url = uri.localFileURL else { return false }
-        return FileManager.default.fileExists(atPath: url.path)
+        var st = stat()
+        return Darwin.lstat(url.path, &st) == 0
     }
 
     public func watchDirectory(at uri: FileURI) -> AsyncStream<FileSystemEvent> {
@@ -134,6 +159,11 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         return try LocalFileWriteStream(url: url)
     }
 
+    public func openWriteStream(at uri: FileURI, expectedSize: Int64?, exclusive: Bool) async throws -> any FileWriteStream {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        return try LocalFileWriteStream(url: url, exclusive: exclusive)
+    }
+
     public func createDirectory(at uri: FileURI) async throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
         var isDir: ObjCBool = false
@@ -145,45 +175,132 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: !parentExists)
     }
 
+    /// Exclusive directory creation: never reuses an already-existing directory (R2-02).
+    public func createDirectoryExclusive(at uri: FileURI) async throws {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        var st = stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            throw VFSError.alreadyExists(uri)
+        }
+        let parent = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        if Darwin.mkdir(url.path, 0o755) != 0 {
+            let err = errno
+            if err == EEXIST {
+                throw VFSError.alreadyExists(uri)
+            }
+            if err == EACCES || err == EPERM {
+                throw VFSError.permissionDenied(uri)
+            }
+            throw VFSError.ioError("无法创建文件夹「\(url.lastPathComponent)」：\(String(cString: strerror(err)))")
+        }
+    }
+
+    /// Atomic non-overwriting move (`RENAME_EXCL` same-device; `linkat` + `unlink` fallback for
+    /// files/symlinks; staged exclusive commit cross-volume). Directories never degrade to
+    /// `FileManager.moveItem`; an unsupported exclusive primitive surfaces an explicit error
+    /// (R3-03).
+    public func moveExclusive(from source: FileURI, to destination: FileURI) async throws {
+        try await move(from: source, to: destination)
+    }
+
+    public func createSymbolicLink(at uri: FileURI, target: String) async throws {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        var st = stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            throw VFSError.alreadyExists(uri)
+        }
+        let parent = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+    }
+
     public func move(from source: FileURI, to destination: FileURI) async throws {
         guard let src = source.localFileURL, let dst = destination.localFileURL else {
             throw VFSError.invalidURI("\(source.rawValue) -> \(destination.rawValue)")
         }
-        guard FileManager.default.fileExists(atPath: src.path) else {
-            throw VFSError.notFound(source)
+        var srcStat = stat()
+        guard Darwin.lstat(src.path, &srcStat) == 0 else {
+            throw Self.lstatError(for: source, code: errno)
         }
-        let dstExistedBefore = FileManager.default.fileExists(atPath: dst.path)
+        var dstStat = stat()
+        if Darwin.lstat(dst.path, &dstStat) == 0 {
+            throw VFSError.alreadyExists(destination)
+        }
+        let sourceIsDirectory = (srcStat.st_mode & S_IFMT) == S_IFDIR
+
+        if Self.isSameDevice(src, dst.deletingLastPathComponent()) {
+            // Exclusive atomic rename. R3-03: when RENAME_EXCL is unavailable, files/symlinks use
+            // link(2)+unlink(2); directories are refused (never degrade to lstat + plain rename).
+            switch ExclusiveRename.rename(source: src, destination: dst) {
+            case .renamed:
+                return
+            case .destinationExists:
+                throw VFSError.alreadyExists(destination)
+            case .unsupported:
+                if sourceIsDirectory {
+                    throw VFSError.unsupportedOperation(
+                        "当前卷不支持原子独占目录提交（RENAME_EXCL），已拒绝降级为非原子移动：\(destination.displayPath)"
+                    )
+                }
+                throw VFSError.unsupportedOperation(
+                    "当前文件系统不支持原子独占文件提交（RENAME_EXCL 与 link 回退均不可用）：\(destination.displayPath)"
+                )
+            }
+        }
+
+        // Cross-volume: stage a verified copy (exclusive create at every level), commit with the
+        // exclusive rename primitive, then clean up only the copied source members. The committed
+        // destination is never removed if source cleanup fails (R2-01 / R3-07).
+        let parent = dst.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        let staging = parent.appendingPathComponent(
+            "\(dst.lastPathComponent).folio-transfer-tmp-\(UUID().uuidString.prefix(8))"
+        )
+        let ownership = StagingOwnership(uri: FileURI.fileURL(staging))
+        let router = VFSRouter(registerDefaults: false)
+        router.register(self)
+        var committed = false
         do {
-            try FileManager.default.moveItem(at: src, to: dst)
-        } catch let originalError {
-            guard !dstExistedBefore else { throw originalError }
-
-            let sameDev = Self.isSameDevice(src, dst.deletingLastPathComponent())
-            if sameDev {
-                // Mounted FUSE / WebDAV / cloud volumes occasionally fail Foundation move preflight
-                // checks even when POSIX rename(2) succeeds cleanly.
-                if Darwin.rename(src.path, dst.path) == 0 {
-                    return
+            let manifest = try await Self.streamCopyLocalWithManifest(from: src, to: staging, ownership: ownership)
+            switch ExclusiveRename.rename(source: staging, destination: dst) {
+            case .renamed:
+                committed = true
+            case .destinationExists:
+                throw VFSError.alreadyExists(destination)
+            case .unsupported:
+                if sourceIsDirectory {
+                    throw VFSError.unsupportedOperation(
+                        "目标卷不支持原子独占目录提交（RENAME_EXCL），已保留源并清理暂存：\(destination.displayPath)"
+                    )
                 }
-                let renameErr = errno
-                guard renameErr == EXDEV || renameErr == ENOTSUP || renameErr == EOPNOTSUPP else {
-                    throw originalError
-                }
+                throw VFSError.unsupportedOperation(
+                    "目标卷不支持原子独占文件提交（RENAME_EXCL 与 link 回退均不可用）：\(destination.displayPath)"
+                )
             }
-
-            // Cross-volume or metadata-restricted mount (e.g. local disk <-> 115Mac / WebDAV / FUSE):
-            // fall back to pure data-stream copy (skipping unsupported xattrs/ACLs) + source removal.
-            var copiedCleanly = false
-            do {
-                try await Self.streamCopyLocal(from: src, to: dst)
-                copiedCleanly = true
-                try await deletePermanently(itemAt: source)
-            } catch {
-                if !copiedCleanly {
-                    try? FileManager.default.removeItem(at: dst)
-                }
-                throw originalError
+            let report = await SourceTreeCleaner.cleanup(
+                sourceRoot: FileURI.fileURL(src),
+                manifest: manifest,
+                router: router
+            )
+            if !report.isComplete {
+                throw VFSError.ioError("目标已完整提交，但源位置未能完全清理：\(report.summary)")
             }
+            return
+        } catch {
+            // Once the exclusive commit succeeded, the destination is final: never clean up a
+            // (now absent) staging path or a racing object that may have taken its name. Source
+            // cleanup failures must only surface the error, never roll back the committed target.
+            if !committed {
+                await ownership.cleanup(router: router)
+            }
+            throw error
         }
     }
 
@@ -191,42 +308,99 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         guard let src = source.localFileURL, let dst = destination.localFileURL else {
             throw VFSError.invalidURI("\(source.rawValue) -> \(destination.rawValue)")
         }
-        guard FileManager.default.fileExists(atPath: src.path) else {
-            throw VFSError.notFound(source)
+        var srcStat = stat()
+        guard Darwin.lstat(src.path, &srcStat) == 0 else {
+            throw Self.lstatError(for: source, code: errno)
         }
-        let dstExistedBefore = FileManager.default.fileExists(atPath: dst.path)
+        var dstStat = stat()
+        if Darwin.lstat(dst.path, &dstStat) == 0 {
+            throw VFSError.alreadyExists(destination)
+        }
+        let parent = dst.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        let temp = parent.appendingPathComponent(
+            "\(dst.lastPathComponent).folio-copy-tmp-\(UUID().uuidString.prefix(8))"
+        )
+        let ownership = StagingOwnership(uri: FileURI.fileURL(temp))
+        let router = VFSRouter(registerDefaults: false)
+        router.register(self)
+        let sourceIsDirectory = (srcStat.st_mode & S_IFMT) == S_IFDIR
+        // The path we will actually commit + the ownership that proves it is ours. They differ only
+        // when the `copyItem` fast path fails and we retry into a fresh unique temp path.
+        var commitTemp = temp
+        var commitOwnership = ownership
         do {
-            try FileManager.default.copyItem(at: src, to: dst)
-        } catch let originalError {
-            guard !dstExistedBefore else { throw originalError }
-            // Mounted cloud / WebDAV / FUSE / exFAT volumes often reject macOS xattrs, ACLs, or
-            // Finder flags copied by `FileManager.copyItem`. Retry with pure data-stream copy.
-            try? FileManager.default.removeItem(at: dst)
-            do {
-                try await Self.streamCopyLocal(from: src, to: dst)
-            } catch {
-                try? FileManager.default.removeItem(at: dst)
-                throw originalError
+            if sourceIsDirectory {
+                // Directories are copied member-by-member with exclusive creation at every level so
+                // a case-folded name collision (`Foo/a` + `foo/b`, `A.txt` + `a.txt`) aborts safely
+                // instead of silently merging/truncating (R3-07).
+                _ = try await Self.streamCopyLocalWithManifest(from: src, to: temp, ownership: ownership)
+            } else {
+                do {
+                    if let hook = beforeCopyItemTestHook {
+                        await hook(src, temp)
+                    }
+                    try FileManager.default.copyItem(at: src, to: temp)
+                    ownership.markCreated(identity: CopiedMemberIdentity.captureLocal(url: temp))
+                } catch {
+                    // R4-04: NEVER blindly remove `temp` here — `copyItem` may have failed because a
+                    // competing object already occupies that path. Leave it untouched and retry the
+                    // copy into a brand-new unique temp path using exclusive streaming creation.
+                    let retryTemp = parent.appendingPathComponent(
+                        "\(dst.lastPathComponent).folio-copy-tmp-\(UUID().uuidString.prefix(8))"
+                    )
+                    let retryOwnership = StagingOwnership(uri: FileURI.fileURL(retryTemp))
+                    _ = try await Self.streamCopyLocalWithManifest(
+                        from: src,
+                        to: retryTemp,
+                        ownership: retryOwnership
+                    )
+                    commitTemp = retryTemp
+                    commitOwnership = retryOwnership
+                }
             }
+            switch ExclusiveRename.rename(source: commitTemp, destination: dst) {
+            case .renamed:
+                return
+            case .destinationExists:
+                throw VFSError.alreadyExists(destination)
+            case .unsupported:
+                if sourceIsDirectory {
+                    throw VFSError.unsupportedOperation(
+                        "目标卷不支持原子独占目录提交（RENAME_EXCL），已清理暂存并保留源：\(destination.displayPath)"
+                    )
+                }
+                throw VFSError.unsupportedOperation(
+                    "目标卷不支持原子独占文件提交（RENAME_EXCL 与 link 回退均不可用）：\(destination.displayPath)"
+                )
+            }
+        } catch {
+            await commitOwnership.cleanup(router: router)
+            throw error
         }
     }
 
     public func trash(itemAt uri: FileURI) async throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
-        guard FileManager.default.fileExists(atPath: url.path) else { throw VFSError.notFound(uri) }
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { throw VFSError.notFound(uri) }
         try FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }
 
     public func deletePermanently(itemAt uri: FileURI) async throws {
         guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
             throw VFSError.notFound(uri)
         }
+        // A symlink is unlinked itself, never its target (even a dangling one).
+        let isDir = (st.st_mode & S_IFMT) == S_IFDIR
         do {
             try FileManager.default.removeItem(at: url)
         } catch let originalError {
-            if isDir.boolValue {
+            if isDir {
                 do {
                     try Self.removeDirectoryBottomUp(at: url)
                     return
@@ -235,6 +409,74 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
                 }
             }
             throw originalError
+        }
+    }
+
+    /// POSIX `unlink(2)` for a single file or symlink; refuses directories (never recursive, R3-01).
+    public func removeNonDirectoryItem(at uri: FileURI) async throws {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            throw Self.lstatError(for: uri, code: errno)
+        }
+        let kind = CopiedMemberIdentity.kind(forMode: st.st_mode)
+        guard kind != .directory else {
+            throw VFSError.ioError("拒绝以非递归方式删除目录：\(uri.displayPath)")
+        }
+        if Darwin.unlink(url.path) != 0 {
+            let err = errno
+            if err == ENOENT { throw VFSError.notFound(uri) }
+            if err == EACCES || err == EPERM { throw VFSError.permissionDenied(uri) }
+            throw VFSError.ioError("无法删除项目「\(url.lastPathComponent)」：\(String(cString: strerror(err)))")
+        }
+    }
+
+    /// Local conditional delete: verifies the full strong identity (`dev:ino:birthtime`) with
+    /// `lstat` and then unlinks the exact file/symlink (never a directory). (R3-06)
+    public func deletePermanentlyIfMatches(at uri: FileURI, expectedIdentity: String) async throws {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return }
+            throw Self.lstatError(for: uri, code: errno)
+        }
+        let kind = CopiedMemberIdentity.kind(forMode: st.st_mode)
+        guard kind != .directory else { throw VFSError.identityMismatch(uri) }
+        let currentToken = "local:\(st.st_dev):\(st.st_ino):\(st.st_birthtimespec.tv_sec)"
+        guard currentToken == expectedIdentity else {
+            throw VFSError.identityMismatch(uri)
+        }
+        if Darwin.unlink(url.path) != 0 {
+            let err = errno
+            if err == ENOENT { return }
+            if err == EACCES || err == EPERM { throw VFSError.permissionDenied(uri) }
+            throw VFSError.ioError("无法删除项目「\(url.lastPathComponent)」：\(String(cString: strerror(err)))")
+        }
+    }
+
+    /// POSIX `rmdir` semantics: succeeds only for an empty real directory. Never recurses and
+    /// never follows a symbolic link.
+    public func removeEmptyDirectory(at uri: FileURI) async throws {
+        guard let url = uri.localFileURL else { throw VFSError.invalidURI(uri.rawValue) }
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            throw VFSError.notFound(uri)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw VFSError.notADirectory(uri)
+        }
+        if Darwin.rmdir(url.path) != 0 {
+            let err = errno
+            if err == ENOTEMPTY || err == EEXIST {
+                throw VFSError.ioError("目录「\(url.lastPathComponent)」非空，拒绝删除")
+            }
+            if err == EACCES || err == EPERM {
+                throw VFSError.permissionDenied(uri)
+            }
+            if err == ENOENT {
+                throw VFSError.notFound(uri)
+            }
+            throw VFSError.ioError("无法删除目录「\(url.lastPathComponent)」：\(String(cString: strerror(err)))")
         }
     }
 
@@ -248,47 +490,129 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         return sa.st_dev == sb.st_dev
     }
 
-    private static func streamCopyLocal(from src: URL, to dst: URL) async throws {
+    private static func createLocalDirectoryExclusive(at url: URL) throws {
+        if Darwin.mkdir(url.path, 0o755) != 0 {
+            let err = errno
+            if err == EEXIST { throw VFSError.alreadyExists(FileURI.fileURL(url)) }
+            if err == EACCES || err == EPERM { throw VFSError.permissionDenied(FileURI.fileURL(url)) }
+            throw VFSError.ioError("无法创建目录「\(url.lastPathComponent)」：\(String(cString: strerror(err)))")
+        }
+    }
+
+    private static func createLocalSymlinkExclusive(at url: URL, target: String) throws {
+        var st = stat()
+        if Darwin.lstat(url.path, &st) == 0 {
+            throw VFSError.alreadyExists(FileURI.fileURL(url))
+        }
+        do {
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+        } catch {
+            if Darwin.lstat(url.path, &st) == 0 {
+                throw VFSError.alreadyExists(FileURI.fileURL(url))
+            }
+            throw VFSError.ioError("无法创建符号链接「\(url.lastPathComponent)」：\(error.localizedDescription)")
+        }
+    }
+
+    /// Recursively copies a local tree with **exclusive creation at every level** and returns the
+    /// exact manifest of copied members, so a cross-volume move can clean up only those source
+    /// members afterwards (R2-01). Preserves symlinks as links, POSIX mode bits and mtimes.
+    /// manifest (including per-member source identity/version for R3-01). Case-folded collisions
+    /// (`Foo`/`foo`, `A.txt`/`a.txt`) fail with `alreadyExists` instead of merging/truncating
+    /// (R3-07). Root ownership is recorded as soon as this task creates the staging root (R3-04).
+    @discardableResult
+    private static func streamCopyLocalWithManifest(
+        from src: URL,
+        to dst: URL,
+        ownership: StagingOwnership? = nil
+    ) async throws -> CopiedTreeManifest {
         try Task.checkCancellation()
         let fm = FileManager.default
 
         var st = stat()
-        if Darwin.lstat(src.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-            if let target = try? fm.destinationOfSymbolicLink(atPath: src.path) {
-                try fm.createSymbolicLink(atPath: dst.path, withDestinationPath: target)
-                return
-            }
-        }
-
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: src.path, isDirectory: &isDir) else {
+        guard Darwin.lstat(src.path, &st) == 0 else {
             throw VFSError.notFound(FileURI.fileURL(src))
         }
+        let sourceKind = CopiedMemberIdentity.kind(forMode: st.st_mode)
 
-        if isDir.boolValue {
-            let parentExists = fm.fileExists(atPath: dst.deletingLastPathComponent().path)
-            try fm.createDirectory(at: dst, withIntermediateDirectories: !parentExists)
+        if sourceKind == .symlink {
+            let target = try fm.destinationOfSymbolicLink(atPath: src.path)
+            let identity = CopiedMemberIdentity.captureLocal(url: src, linkTarget: target)
+            try createLocalSymlinkExclusive(at: dst, target: target)
+            ownership?.markCreated(identity: CopiedMemberIdentity.captureLocal(url: dst))
+            return CopiedTreeManifest.singleFile(identity: identity)
+        }
+
+        if sourceKind == .directory {
+            let rootIdentity = CopiedMemberIdentity.captureLocal(url: src)
+            try createLocalDirectoryExclusive(at: dst)
+            ownership?.markCreated(identity: CopiedMemberIdentity.captureLocal(url: dst))
             let children = try fm.contentsOfDirectory(at: src, includingPropertiesForKeys: nil, options: [])
+            var childManifests: [(name: String, manifest: CopiedTreeManifest)] = []
             for child in children {
-                try await streamCopyLocal(from: child, to: dst.appendingPathComponent(child.lastPathComponent))
+                try Task.checkCancellation()
+                let manifest = try await streamCopyLocalWithManifest(
+                    from: child,
+                    to: dst.appendingPathComponent(child.lastPathComponent)
+                )
+                childManifests.append((child.lastPathComponent, manifest))
             }
-        } else {
-            let reader = try LocalFileReadStream(url: src)
-            let writer = try LocalFileWriteStream(url: dst)
-            do {
-                while true {
-                    try Task.checkCancellation()
-                    let chunk = try await reader.read(maxLength: 256 * 1024)
-                    if chunk.isEmpty { break }
-                    try await writer.write(chunk)
-                }
-                try await writer.close()
-                try await reader.close()
-            } catch {
-                try? await reader.close()
-                try? await writer.close()
-                throw error
+            // Preserve the source directory's permissions and modification date once its children
+            // are in place (including bundles such as `.app` trees).
+            try applyAttributesPreservingMetadata(from: src, to: dst)
+            ownership?.refreshLocalIdentityAfterMetadataApply()
+            return CopiedTreeManifest.directory(children: childManifests, rootIdentity: rootIdentity)
+        }
+
+        // Regular file: capture identity BEFORE reading so a post-copy replacement is detected.
+        let rootIdentity = CopiedMemberIdentity.captureLocal(url: src)
+        let reader = try LocalFileReadStream(url: src)
+        let writer = try LocalFileWriteStream(url: dst, exclusive: true)
+        ownership?.markCreated(identity: CopiedMemberIdentity.captureLocal(url: dst))
+        let sourceSize = Int64(st.st_size)
+        let readerTotal = reader.totalBytes
+        try CopyLengthValidator.validateDeclaredSizes(sourceSize: sourceSize, readerTotal: readerTotal)
+        var written: Int64 = 0
+        do {
+            while true {
+                try Task.checkCancellation()
+                let chunk = try await reader.read(maxLength: 256 * 1024)
+                if chunk.isEmpty { break }
+                try await writer.write(chunk)
+                written += Int64(chunk.count)
             }
+            try CopyLengthValidator.validate(actual: written, sourceSize: sourceSize, readerTotal: readerTotal)
+            try await writer.close()
+            try await reader.close()
+            try applyAttributesPreservingMetadata(from: src, to: dst)
+            ownership?.refreshLocalIdentityAfterMetadataApply()
+            return CopiedTreeManifest.singleFile(identity: rootIdentity)
+        } catch {
+            try? await reader.close()
+            await writer.abort()
+            throw error
+        }
+    }
+
+    /// Copies POSIX mode bits (notably the executable `0o111` bits) and modification date from the
+    /// source to the destination. Failures are surfaced (R2-13) instead of silently dropping
+    /// execute bits.
+    static func applyAttributesPreservingMetadata(from src: URL, to dst: URL) throws {
+        let fm = FileManager.default
+        var attrs: [FileAttributeKey: Any] = [:]
+        if let srcAttrs = try? fm.attributesOfItem(atPath: src.path) {
+            if let mode = (srcAttrs[.posixPermissions] as? NSNumber)?.intValue {
+                attrs[.posixPermissions] = NSNumber(value: mode & 0o7777)
+            }
+            if let modified = srcAttrs[.modificationDate] as? Date {
+                attrs[.modificationDate] = modified
+            }
+        }
+        guard !attrs.isEmpty else { return }
+        do {
+            try fm.setAttributes(attrs, ofItemAtPath: dst.path)
+        } catch {
+            throw VFSError.ioError("无法保留权限/修改时间「\(dst.lastPathComponent)」：\(error.localizedDescription)")
         }
     }
 
@@ -325,14 +649,14 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         let kind: FileKind
         if isVolume {
             kind = .volume
+        } else if isSymlink {
+            kind = .symlink
         } else if isApplication {
             kind = .application
         } else if isPackage {
             kind = .package
         } else if isDirectory {
             kind = .folder
-        } else if isSymlink {
-            kind = .symlink
         } else if isAlias {
             kind = .alias
         } else if FileURI.isArchiveFilename(name) {
@@ -368,8 +692,15 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
         let owner = attrs?[.ownerAccountName] as? String
         let group = attrs?[.groupOwnerAccountName] as? String
         let symlinkTarget = isSymlink ? (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) : nil
+        // Local identity token: device + inode. In-place edits keep the inode; an external
+        // delete-and-replace (or atomic-save replacement) changes it, which undo uses to refuse
+        // deleting an unrelated file (R2-03).
+        var identityStat = stat()
+        let fileIdentity: String? = Darwin.lstat(url.path, &identityStat) == 0
+            ? "local:\(identityStat.st_dev):\(identityStat.st_ino):\(identityStat.st_birthtimespec.tv_sec)"
+            : nil
 
-        let size: Int64? = kind.isDirectoryLike ? nil : values?.fileSize.map(Int64.init)
+        let size: Int64? = kind.isPhysicalDirectory ? nil : values?.fileSize.map(Int64.init)
         let typeDesc = values?.localizedTypeDescription ?? kind.localizedDescription
 
         return FileItem(
@@ -391,7 +722,9 @@ public final class LocalFileProvider: FileSystemProvider, @unchecked Sendable {
             groupName: group,
             tags: colorTags,
             customTagNames: customTags,
-            iCloudStatus: iCloud
+            iCloudStatus: iCloud,
+            fileIdentity: fileIdentity,
+            fileIdentityStrength: .strong
         )
     }
 }
@@ -465,7 +798,15 @@ public final class RemoteBookmarkStore: @unchecked Sendable {
                 .appendingPathComponent("remote-bookmarks.json")
         }
         self.keychain = keychain
-        self.bookmarks = Self.loadFromDisk(url: self.storageURL)
+        let raw = Self.loadFromDisk(url: self.storageURL)
+        // Migrate legacy SMB bookmarks once at load time: `basePath` may still repeat the share
+        // name (`/Public/media`). Runtime path mapping must never strip share-name segments, so
+        // the migration lives here (and in `upsert`) instead (R2-05).
+        let normalized = raw.map { $0.normalizedForStorage() }
+        self.bookmarks = normalized
+        if normalized != raw {
+            try? Self.saveToDisk(normalized, url: self.storageURL)
+        }
     }
 
     public func allBookmarks() -> [RemoteBookmark] {
@@ -486,11 +827,12 @@ public final class RemoteBookmarkStore: @unchecked Sendable {
     }
 
     public func upsert(_ bookmark: RemoteBookmark, secret: String? = nil) throws {
+        let normalizedBookmark = bookmark.normalizedForStorage()
         try lock.withLock {
-            if let idx = bookmarks.firstIndex(where: { $0.id == bookmark.id }) {
-                bookmarks[idx] = bookmark
+            if let idx = bookmarks.firstIndex(where: { $0.id == normalizedBookmark.id }) {
+                bookmarks[idx] = normalizedBookmark
             } else {
-                bookmarks.append(bookmark)
+                bookmarks.append(normalizedBookmark)
             }
             try Self.saveToDisk(bookmarks, url: storageURL)
         }
@@ -1142,44 +1484,201 @@ public final class HiddenSystemCloudDriveStore: @unchecked Sendable {
     }
 }
 
+/// Caches recursive directory sizes with directory-mtime validation, an explicit invalidation
+/// version, ancestor-aware invalidation, and a per-URI compute generation.
+///
+/// Every cache entry records:
+/// - the directory's own modification timestamp observed at computation time,
+/// - the invalidation version of that directory at computation time, and
+/// - the per-URI compute generation that produced it.
+///
+/// A directory's mtime changes whenever entries are added, removed, or renamed directly inside
+/// it, so a cache hit recomputes (and `cachedSize` reports `nil`) as soon as that happens. Changes
+/// that do not touch a directory's own mtime — a file growing in place, or entries changing
+/// inside a nested subdirectory — are covered by explicit invalidation:
+/// `invalidate(uri:)` drops the URI and all of its ancestors and records a new
+/// `invalidationVersion` for them, so ancestor folder sizes are recomputed on the next read.
+/// Unrelated directories keep their cached entries and stay fresh.
+///
+/// `size(for:forceRefresh:)` / `cachedSize(for:forceRefresh:)` accept `forceRefresh: true` to
+/// bypass the cache and recompute even when the mtime and version still look fresh (used by the
+/// Inspector when the pane's refresh epoch or a same-URI content fingerprint changes).
+///
+/// Each computation on a URI starts a new monotonic compute generation. A computation may write
+/// the cache only if it is still the URI's latest generation, its invalidation version is still
+/// current, and the directory mtime was stable; a late-returning older request can therefore
+/// never overwrite the result of a newer `forceRefresh`. `cachedSize(forceRefresh: true)` and
+/// `clearCache()` also supersede older in-flight computations.
+///
+/// Cache entries whose recorded version or compute generation no longer matches are rejected, for
+/// example a computation that was in flight while its URI (or an ancestor) was invalidated.
 public actor FolderSizeCalculator {
     public static let shared = FolderSizeCalculator()
 
+    /// Exact directory modification stamp captured from `stat(2)`.
+    private struct DirectoryStamp: Equatable, Sendable {
+        let seconds: Int64
+        let nanoseconds: Int64
+    }
+
     private struct CacheEntry {
         let size: Int64
+        /// Directory mtime observed when `size` was computed. `nil` when the URI was not a
+        /// directory at computation time; such entries are never considered fresh.
+        let directoryStamp: DirectoryStamp?
+        /// Per-URI invalidation version this entry was computed under. The entry is fresh only
+        /// while its URI's current version still matches.
+        let version: UInt64
+        /// Per-URI compute generation that produced this entry. The entry is fresh only while it
+        /// is still the URI's latest compute generation.
+        let computeGeneration: UInt64
         let timestamp: Date
     }
 
     private var cache: [FileURI: CacheEntry] = [:]
     private var lruOrder: [FileURI] = []
+    /// Last invalidation version recorded for a URI while it has a cached entry or an in-flight
+    /// computation. Unrelated URIs are absent (version 0), which keeps their entries fresh across
+    /// invalidations of other paths.
+    private var uriVersions: [FileURI: UInt64] = [:]
+    /// Number of concurrent `size(for:)` computations per URI. Used to reject computations that
+    /// were in flight when their URI was invalidated, and to prune bookkeeping safely.
+    private var inFlight: [FileURI: Int] = [:]
+    /// Set by `clearCache()`; makes every entry and in-flight computation from before the clear
+    /// stale without per-URI bookkeeping.
+    private var cacheGeneration: UInt64 = 0
+    /// Latest compute generation issued for each URI that has a cached entry or an in-flight
+    /// computation. A computation may write the cache only while it is still this latest value.
+    private var latestComputeGeneration: [FileURI: UInt64] = [:]
+    /// Global monotonic counter backing `latestComputeGeneration`.
+    private var computeGenerationCounter: UInt64 = 0
+    /// Bumped by `clearCache()`; computations issued at or before this counter are rejected even
+    /// if their per-URI entry was already pruned.
+    private var computeEpoch: UInt64 = 0
     private let maxEntries: Int
 
+    private let enumerationHookLock = OSAllocatedUnfairLock<(@Sendable (FileURI) async -> Void)?>(initialState: nil)
+
+    /// Instance-level test hook invoked after a computation has enumerated the directory (its
+    /// total is computed) and before it writes the cache or returns. `nil` in production.
+    ///
+    /// Guarded by a lock (not actor-isolated) so tests can install it without an actor hop. It is
+    /// per-instance — never process-global state — so parallel tests stay isolated, and it does
+    /// not alter cache decisions.
+    nonisolated public var enumerationHook: (@Sendable (FileURI) async -> Void)? {
+        get { enumerationHookLock.withLock { $0 } }
+        set { enumerationHookLock.withLock { $0 = newValue } }
+    }
+
+    /// Monotonic counter bumped by `invalidate(uri:)`, `invalidateAffectedDirectories(for:)` and
+    /// `clearCache()`. Read it to detect whether a recomputation is warranted.
+    public private(set) var invalidationVersion: UInt64 = 0
+
     public init(maxEntries: Int = 512) {
-        self.maxEntries = maxEntries
+        self.maxEntries = max(1, maxEntries)
     }
 
-    public func cachedSize(for uri: FileURI) -> Int64? {
-        cache[uri]?.size
+    /// Number of cached directory sizes (diagnostics / tests).
+    public var cachedEntryCount: Int { cache.count }
+
+    /// Number of `size(for:)` computations currently in flight (diagnostics / tests).
+    public var inFlightCount: Int { inFlight.values.reduce(0, +) }
+
+    /// Number of URIs currently tracked by the per-URI compute-generation map (diagnostics /
+    /// tests; stays bounded by cached entries plus in-flight computations).
+    public var trackedComputeGenerationCount: Int { latestComputeGeneration.count }
+
+    /// Returns the cached size while the directory's own mtime, invalidation version and compute
+    /// generation still match the values recorded at computation time.
+    ///
+    /// With `forceRefresh: true` the cached entry is bypassed and evicted, the URI's compute
+    /// generation advances so any older in-flight computation cannot write later, and `nil` is
+    /// returned so the caller recomputes (`size(for:forceRefresh: true)`). A stale entry is
+    /// always evicted and reported as `nil` instead of serving a stale size.
+    public func cachedSize(for uri: FileURI, forceRefresh: Bool = false) -> Int64? {
+        if forceRefresh {
+            removeEntry(uri)
+            _ = issueComputeGeneration(for: uri)
+            pruneBookkeepingIfUnused(uri)
+            return nil
+        }
+        guard let entry = cache[uri] else { return nil }
+        guard isFresh(entry, for: uri) else {
+            removeEntry(uri)
+            pruneBookkeepingIfUnused(uri)
+            return nil
+        }
+        touchLRU(uri)
+        return entry.size
     }
 
+    /// Drops the cached size for `uri` **and all of its ancestors**, so a nested change forces
+    /// ancestor folder sizes to be recomputed. For example, invalidating
+    /// `file:///a/b/c/file.txt` drops `/a/b/c`, `/a/b`, `/a`, and `/`.
+    ///
+    /// Bumps `invalidationVersion` and records the new version for the affected URIs only;
+    /// unrelated directories remain cached and fresh. In-flight computations for the affected
+    /// URIs are rejected when they finish.
     public func invalidate(uri: FileURI) {
-        cache.removeValue(forKey: uri)
-        lruOrder.removeAll { $0 == uri }
+        invalidationVersion &+= 1
+        invalidateChain(of: uri, version: invalidationVersion)
     }
 
+    /// Convenience for mutation batches: invalidates every affected directory for each URI (the
+    /// URI itself plus all of its ancestors) with a single `invalidationVersion` bump.
+    public func invalidateAffectedDirectories(for uris: [FileURI]) {
+        invalidationVersion &+= 1
+        let version = invalidationVersion
+        for uri in uris {
+            invalidateChain(of: uri, version: version)
+        }
+    }
+
+    /// Drops every cached size. Bumps `invalidationVersion`, starts a new cache generation and a
+    /// new compute epoch so computations that were in flight before the clear cannot repopulate
+    /// the cache with pre-clear results.
     public func clearCache() {
+        invalidationVersion &+= 1
+        cacheGeneration = invalidationVersion
         cache.removeAll()
         lruOrder.removeAll()
+        uriVersions.removeAll()
+        computeGenerationCounter &+= 1
+        computeEpoch = computeGenerationCounter
+        latestComputeGeneration.removeAll()
     }
 
-    public func size(for uri: FileURI) async throws -> Int64 {
-        if let entry = cache[uri] {
-            touchLRU(uri)
-            return entry.size
+    /// Computes (or returns a fresh cached) recursive size for `uri`.
+    ///
+    /// With `forceRefresh: true` any existing entry is evicted and the size is recomputed even
+    /// when the mtime/version still look fresh.
+    public func size(for uri: FileURI, forceRefresh: Bool = false) async throws -> Int64 {
+        if forceRefresh {
+            removeEntry(uri)
+        } else if let entry = cache[uri] {
+            if isFresh(entry, for: uri) {
+                touchLRU(uri)
+                return entry.size
+            }
+            removeEntry(uri)
         }
+
         guard let url = uri.localFileURL else {
+            pruneBookkeepingIfUnused(uri)
             throw VFSError.invalidURI(uri.rawValue)
         }
+
+        // Capture the invalidation version and issue this computation's per-URI generation before
+        // the first suspension. Only the URI's latest generation may write the cache, so a
+        // late-returning older request cannot overwrite a newer computation's result.
+        let versionAtStart = currentVersion(for: uri)
+        let requestGeneration = issueComputeGeneration(for: uri)
+        inFlight[uri, default: 0] += 1
+        defer { endInFlight(uri) }
+
+        // Capture the directory mtime before enumerating. If it changes while we walk the tree,
+        // the observed total may be inconsistent, so the result is returned but not cached.
+        let stampBefore = Self.directoryStamp(for: url)
         let total = try await Task.detached(priority: .utility) { () -> Int64 in
             var sum: Int64 = 0
             let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
@@ -1201,8 +1700,113 @@ public actor FolderSizeCalculator {
             return sum
         }.value
 
-        storeLRU(uri: uri, size: total)
+        // Instance-level test hook: runs after enumeration (the total is computed) and before the
+        // cache write, letting tests deterministically order two concurrent computations.
+        if let hook = enumerationHook {
+            await hook(uri)
+        }
+
+        // Only cache when the directory did not change during enumeration, is still a directory,
+        // was not invalidated while computing, and this request is still the URI's latest compute
+        // generation (a newer forceRefresh / cachedSize(forceRefresh:) / clearCache supersedes it).
+        if let stampBefore,
+           stampBefore == Self.directoryStamp(for: url),
+           currentVersion(for: uri) == versionAtStart,
+           isLatestComputeGeneration(requestGeneration, for: uri) {
+            storeLRU(
+                uri: uri,
+                size: total,
+                directoryStamp: stampBefore,
+                version: versionAtStart,
+                computeGeneration: requestGeneration
+            )
+        }
         return total
+    }
+
+    // MARK: - Cache Internals
+
+    private func isFresh(_ entry: CacheEntry, for uri: FileURI) -> Bool {
+        guard entry.version == currentVersion(for: uri) else { return false }
+        guard let latest = latestComputeGeneration[uri], latest == entry.computeGeneration else {
+            return false
+        }
+        guard let stored = entry.directoryStamp else { return false }
+        guard let current = Self.directoryStamp(for: uri) else { return false }
+        return current == stored
+    }
+
+    /// Current invalidation version for `uri`: the last invalidation recorded for it (or an
+    /// ancestor), or the cache generation after a `clearCache()`.
+    private func currentVersion(for uri: FileURI) -> UInt64 {
+        max(uriVersions[uri] ?? 0, cacheGeneration)
+    }
+
+    /// Starts a new monotonic compute generation for `uri` and records it as the latest. Returns
+    /// the generation the caller must still hold when it attempts to write the cache.
+    private func issueComputeGeneration(for uri: FileURI) -> UInt64 {
+        computeGenerationCounter &+= 1
+        latestComputeGeneration[uri] = computeGenerationCounter
+        return computeGenerationCounter
+    }
+
+    /// True only for a computation that is still the URI's latest generation and was started
+    /// after the most recent `clearCache()`.
+    private func isLatestComputeGeneration(_ generation: UInt64, for uri: FileURI) -> Bool {
+        generation > computeEpoch && latestComputeGeneration[uri] == generation
+    }
+
+    private func invalidateChain(of uri: FileURI, version: UInt64) {
+        var current = uri
+        var visited: Set<FileURI> = []
+        while visited.insert(current).inserted {
+            removeEntry(current)
+            uriVersions[current] = version
+            pruneBookkeepingIfUnused(current)
+            let parent = current.deletingLastPathComponent
+            if parent == current { break }
+            current = parent
+        }
+    }
+
+    /// Drops per-URI version and compute-generation bookkeeping once the URI has neither a cached
+    /// entry nor an in-flight computation. Keeps both maps bounded while preserving rejection of
+    /// in-flight computations.
+    private func pruneBookkeepingIfUnused(_ uri: FileURI) {
+        guard cache[uri] == nil, inFlight[uri] == nil else { return }
+        uriVersions.removeValue(forKey: uri)
+        latestComputeGeneration.removeValue(forKey: uri)
+    }
+
+    private func endInFlight(_ uri: FileURI) {
+        if let count = inFlight[uri] {
+            if count <= 1 {
+                inFlight.removeValue(forKey: uri)
+            } else {
+                inFlight[uri] = count - 1
+            }
+        }
+        pruneBookkeepingIfUnused(uri)
+    }
+
+    private static func directoryStamp(for uri: FileURI) -> DirectoryStamp? {
+        guard let url = uri.localFileURL else { return nil }
+        return directoryStamp(for: url)
+    }
+
+    private static func directoryStamp(for url: URL) -> DirectoryStamp? {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return DirectoryStamp(
+            seconds: Int64(info.st_mtimespec.tv_sec),
+            nanoseconds: Int64(info.st_mtimespec.tv_nsec)
+        )
+    }
+
+    private func removeEntry(_ uri: FileURI) {
+        cache.removeValue(forKey: uri)
+        lruOrder.removeAll { $0 == uri }
     }
 
     private func touchLRU(_ uri: FileURI) {
@@ -1210,12 +1814,25 @@ public actor FolderSizeCalculator {
         lruOrder.append(uri)
     }
 
-    private func storeLRU(uri: FileURI, size: Int64) {
-        cache[uri] = CacheEntry(size: size, timestamp: Date())
+    private func storeLRU(
+        uri: FileURI,
+        size: Int64,
+        directoryStamp: DirectoryStamp,
+        version: UInt64,
+        computeGeneration: UInt64
+    ) {
+        cache[uri] = CacheEntry(
+            size: size,
+            directoryStamp: directoryStamp,
+            version: version,
+            computeGeneration: computeGeneration,
+            timestamp: Date()
+        )
         touchLRU(uri)
         while lruOrder.count > maxEntries {
             let oldest = lruOrder.removeFirst()
             cache.removeValue(forKey: oldest)
+            pruneBookkeepingIfUnused(oldest)
         }
     }
 }
@@ -1282,4 +1899,3 @@ public enum FileHashCalculator {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
-

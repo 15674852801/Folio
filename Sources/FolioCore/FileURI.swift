@@ -148,14 +148,17 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
 
     public static func archive(filePath: String, innerPath: String = "") -> FileURI {
         let cleanHost = normalizePOSIXPath(filePath)
-        let encodedHost = encodePathPreservingSlashes(cleanHost)
+        let encodedHost = encodeArchivePathPreservingSlashes(cleanHost)
         let cleanInner = normalizeInnerPath(innerPath)
-        let encodedInner = encodePathPreservingSlashes(cleanInner)
+        let encodedInner = encodeArchivePathPreservingSlashes(cleanInner)
         return FileURI(rawValue: "archive://\(encodedHost)!/\(encodedInner)")
     }
 
     public static func remote(scheme: FileScheme, host: String, path: String = "/") -> FileURI {
-        let cleanPath = normalizePOSIXPath(path)
+        // S3 has no real directories: a folder is a virtual prefix ending in `/`, while a plain
+        // object key of the same name has no trailing slash. Keep the trailing slash in the raw
+        // identity so `foo` (object) and `foo/` (prefix) can never normalize to the same URI.
+        let cleanPath = normalizePOSIXPath(path, preserveTrailingSlash: scheme == .s3)
         let encodedPath = encodePathPreservingSlashes(cleanPath)
         let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return FileURI(rawValue: "\(scheme.rawValue)://\(cleanHost)\(encodedPath)")
@@ -186,6 +189,25 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
     public var isArchive: Bool { scheme == .archive }
     public var isRemote: Bool { scheme.isRemote }
 
+    /// S3 has no real directories: a URI whose path ends in `/` denotes a virtual prefix.
+    public var isS3DirectoryPrefix: Bool {
+        scheme == .s3 && path != "/" && path.hasSuffix("/")
+    }
+
+    /// Generic directory-identity helper for URI-only operations (currently S3 prefixes).
+    public var isDirectoryURI: Bool { isS3DirectoryPrefix }
+
+    /// True when both URIs address the same remote connection (same scheme and normalized
+    /// host/bookmark identity). Two bookmarks for the same protocol with different UUIDs or hosts
+    /// are different file systems and must never be treated as a same-volume rename.
+    public func isSameRemoteConnection(as other: FileURI) -> Bool {
+        guard isRemote, other.isRemote, scheme == other.scheme else { return false }
+        guard let lhs = host?.lowercased(), let rhs = other.host?.lowercased(), !lhs.isEmpty else {
+            return false
+        }
+        return lhs == rhs
+    }
+
     public var url: URL? {
         URL(string: rawValue)
     }
@@ -198,25 +220,47 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
 
     /// For `archive:///path/to/foo.zip!/dir/file.txt`, returns `/path/to/foo.zip`.
     public var archiveHostPath: String? {
-        guard scheme == .archive else { return nil }
-        let afterScheme = String(rawValue.dropFirst("archive://".count))
-        guard let bangRange = afterScheme.range(of: "!/") else {
-            return afterScheme.removingPercentEncoding ?? afterScheme
-        }
-        let encoded = String(afterScheme[..<bangRange.lowerBound])
-        return encoded.removingPercentEncoding ?? encoded
+        guard let components = archiveEncodedComponents else { return nil }
+        return components.host.removingPercentEncoding ?? components.host
     }
 
     /// For `archive:///path/to/foo.zip!/dir/file.txt`, returns `dir/file.txt` (or `""` for archive root).
     public var archiveInnerPath: String? {
+        guard let components = archiveEncodedComponents else { return nil }
+        let decoded = components.inner.removingPercentEncoding ?? components.inner
+        return Self.normalizeInnerPath(decoded)
+    }
+
+    /// Splits the raw `archive://` URI into its encoded host archive path and encoded inner path.
+    ///
+    /// New URIs encode literal `!` characters in both the host and inner paths as `%21`, so the
+    /// `!/` delimiter is unambiguous. For backward compatibility with URIs written before that
+    /// encoding existed (which could contain literal `!`), prefer the first `!/` whose host prefix
+    /// ends in a supported archive filename, falling back to the first `!/` occurrence.
+    private var archiveEncodedComponents: (host: String, inner: String)? {
         guard scheme == .archive else { return nil }
         let afterScheme = String(rawValue.dropFirst("archive://".count))
-        guard let bangRange = afterScheme.range(of: "!/") else {
-            return ""
+        var firstDelimiter: Range<String.Index>?
+        var searchStart = afterScheme.startIndex
+        while searchStart < afterScheme.endIndex,
+              let delimiter = afterScheme.range(of: "!/", range: searchStart..<afterScheme.endIndex) {
+            if firstDelimiter == nil {
+                firstDelimiter = delimiter
+            }
+            let encodedHost = String(afterScheme[..<delimiter.lowerBound])
+            let decodedHost = encodedHost.removingPercentEncoding ?? encodedHost
+            if Self.isArchiveFilename((decodedHost as NSString).lastPathComponent) {
+                return (encodedHost, String(afterScheme[delimiter.upperBound...]))
+            }
+            searchStart = delimiter.upperBound
         }
-        let encoded = String(afterScheme[bangRange.upperBound...])
-        let decoded = encoded.removingPercentEncoding ?? encoded
-        return Self.normalizeInnerPath(decoded)
+        if let firstDelimiter {
+            return (
+                String(afterScheme[..<firstDelimiter.lowerBound]),
+                String(afterScheme[firstDelimiter.upperBound...])
+            )
+        }
+        return (afterScheme, "")
     }
 
     /// For remote schemes (`sftp://host/path`), returns `host` (typically the bookmark UUID or hostname).
@@ -256,7 +300,10 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
             let remainder = rawValue.dropFirst(prefix.count)
             guard let slashIdx = remainder.firstIndex(of: "/") else { return "/" }
             let encoded = String(remainder[slashIdx...])
-            return Self.normalizePOSIXPath(encoded.removingPercentEncoding ?? encoded)
+            return Self.normalizePOSIXPath(
+                encoded.removingPercentEncoding ?? encoded,
+                preserveTrailingSlash: scheme == .s3
+            )
         }
     }
 
@@ -306,6 +353,10 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
             let p = path
             if p == "/" { return self }
             let parent = (p as NSString).deletingLastPathComponent
+            if scheme == .s3, parent != "/", !parent.isEmpty {
+                // The parent of an S3 object or prefix is always a directory prefix.
+                return FileURI.remote(scheme: scheme, host: h, path: parent + "/")
+            }
             return FileURI.remote(scheme: scheme, host: h, path: parent.isEmpty ? "/" : parent)
         }
     }
@@ -324,6 +375,11 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
             return FileURI.archive(filePath: hostPath, innerPath: nextInner)
         case .sftp, .webdav, .s3, .smb:
             let h = host ?? ""
+            if scheme == .s3 {
+                let base = path == "/" ? "" : (path.hasSuffix("/") ? String(path.dropLast()) : path)
+                let joined = "\(base)/\(trimmed)"
+                return FileURI.remote(scheme: scheme, host: h, path: isDirectory ? joined + "/" : joined)
+            }
             let base = path == "/" ? "" : path
             return FileURI.remote(scheme: scheme, host: h, path: "\(base)/\(trimmed)")
         }
@@ -409,11 +465,14 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
             if p == "/" { return result }
             let parts = p.split(separator: "/").map(String.init)
             var current = ""
-            for part in parts {
+            let isDirectoryPath = scheme == .s3 && p.hasSuffix("/")
+            for (index, part) in parts.enumerated() {
                 current += "/\(part)"
+                let isLast = index == parts.count - 1
+                let isDirectoryComponent = !isLast || isDirectoryPath
                 result.append(BreadcrumbComponent(
                     title: part,
-                    uri: FileURI.remote(scheme: scheme, host: h, path: current)
+                    uri: FileURI.remote(scheme: scheme, host: h, path: isDirectoryComponent ? current + "/" : current)
                 ))
             }
             return result
@@ -526,7 +585,13 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
                 let isFile = isTail && hasTrailingFile && !comp.isArchiveBoundary
 
                 if idx == startIndex {
-                    if isExternalHost {
+                    if comp.isArchiveBoundary {
+                        segments.append(FinderPathSegment(
+                            title: comp.title,
+                            uri: comp.uri,
+                            role: .archiveBoundary
+                        ))
+                    } else if isExternalHost {
                         segments.append(FinderPathSegment(
                             title: displayTitle(for: comp, isFileLeaf: false),
                             uri: comp.uri,
@@ -588,12 +653,16 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
 
     // MARK: - Normalization Helpers
 
-    private static func normalizePOSIXPath(_ path: String) -> String {
+    private static func normalizePOSIXPath(_ path: String, preserveTrailingSlash: Bool = false) -> String {
         if path.isEmpty { return "/" }
         var p = path
         if !p.hasPrefix("/") { p = "/\(p)" }
+        let hadTrailingSlash = p.count > 1 && p.hasSuffix("/")
         while p.count > 1 && p.hasSuffix("/") {
             p.removeLast()
+        }
+        if preserveTrailingSlash, hadTrailingSlash, p != "/" {
+            p += "/"
         }
         return p
     }
@@ -610,6 +679,15 @@ public struct FileURI: Hashable, Codable, Sendable, CustomStringConvertible, Ide
     private static func encodePathPreservingSlashes(_ path: String) -> String {
         var allowed = CharacterSet.urlPathAllowed
         allowed.insert(charactersIn: "/")
+        return path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+    }
+
+    /// Like `encodePathPreservingSlashes`, but also escapes `!` so the `!/` delimiter between an
+    /// archive's host path and its inner entry path stays unambiguous.
+    private static func encodeArchivePathPreservingSlashes(_ path: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.insert(charactersIn: "/")
+        allowed.remove(charactersIn: "!")
         return path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
     }
 

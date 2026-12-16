@@ -9,7 +9,7 @@ import FolioDesignSystem
 
 @MainActor
 @Observable
-private final class MillerColumnsStore {
+final class MillerColumnsStore {
     struct Column: Identifiable {
         let id: FileURI
         var title: String
@@ -17,6 +17,9 @@ private final class MillerColumnsStore {
         var isLoading: Bool
         var selectedURI: FileURI?
         var width: CGFloat
+        /// Explicit load error for a nested column (e.g. unreadable archive directory). When set,
+        /// the column renders an error state instead of pretending the directory is empty.
+        var errorMessage: String? = nil
     }
 
     var columns: [Column] = []
@@ -33,10 +36,29 @@ private final class MillerColumnsStore {
     var locatePulseEpoch: Int = 0
 
     private var rootURI: FileURI?
+    /// Locate command waiting for its target to stream into the root column. Exposed read-only so
+    /// headless tests can verify pending state; mutated through `submitLocate`/consume/clear.
+    private(set) var pendingLocate = BrowserPendingLocateBuffer()
     private var loadTasks: [FileURI: Task<Void, Never>] = [:]
     private var previewToken: ThumbnailRequestToken?
     private var pulseClearTask: Task<Void, Never>?
     private var lastCommandID: UUID?
+
+    /// Snapshot of the open column chain used to plan refreshes and retry decisions.
+    var refreshState: MillerColumnRefreshState {
+        MillerColumnRefreshState(
+            rootID: columns.first?.id,
+            columns: columns.map { column in
+                MillerColumnRefreshState.Column(
+                    id: column.id,
+                    isLoading: column.isLoading,
+                    errorMessage: column.errorMessage,
+                    itemCount: column.items.count,
+                    selectedURI: column.selectedURI
+                )
+            }
+        )
+    }
 
     func syncRoot(
         directoryURI: FileURI,
@@ -47,6 +69,7 @@ private final class MillerColumnsStore {
     ) {
         if rootURI != directoryURI {
             cancelAllLoads()
+            pendingLocate.clear()
             locateScrollTargetURI = nil
             locateScrollRequestID = nil
             rootURI = directoryURI
@@ -67,6 +90,12 @@ private final class MillerColumnsStore {
                 select(item: item, inColumn: 0, options: options, router: router)
             }
         } else if !columns.isEmpty {
+            let previousRootURIs = columns[0].items.map(\.uri)
+            // Root contents come from the pane's loader (which surfaces its own error state), so a
+            // successful root sync always clears any stale nested-column error on the root column.
+            if columns[0].errorMessage != nil {
+                columns[0].errorMessage = nil
+            }
             if columns[0].items != items {
                 columns[0].items = items
             }
@@ -84,6 +113,12 @@ private final class MillerColumnsStore {
                 columns = [columns[0]]
                 previewItem = nil
             }
+            // A root refresh (new/removed root entries) must also reload the currently open
+            // nested column chain so changes inside open subfolders become visible.
+            let rootStructureChanged = previousRootURIs != items.map(\.uri)
+            if rootStructureChanged, columns.count > 1 {
+                refreshOpenColumns(options: options, router: router)
+            }
         }
     }
 
@@ -95,6 +130,8 @@ private final class MillerColumnsStore {
     ) {
         guard let command, command.id != lastCommandID else { return }
         lastCommandID = command.id
+        // Any command routed through the legacy command handler supersedes a buffered locate.
+        pendingLocate.clear()
         switch command.kind {
         case .beginInlineRename(let uri):
             startInlineRename(for: uri)
@@ -106,6 +143,15 @@ private final class MillerColumnsStore {
             }
         case .locateItem(let uri):
             locateItem(uri, options: options, router: router, onLocated: onLocated)
+        case .reloadChildren:
+            // If every open nested column is already fetching fresh data (for example a refresh
+            // triggered by root items syncing in the same update), don't cancel and restart them.
+            let nested = columns.dropFirst()
+            let allNestedLoading = !nested.isEmpty
+                && nested.allSatisfy { $0.isLoading && $0.errorMessage == nil }
+            if !allNestedLoading {
+                refreshOpenColumns(options: options, router: router)
+            }
         default:
             break
         }
@@ -123,7 +169,10 @@ private final class MillerColumnsStore {
         let alreadyShowingTarget: Bool = {
             guard activeColumnIndex == 0, columns[0].selectedURI == item.uri else { return false }
             if let containerURI = BrowserFormatters.browsableTargetURI(for: item) {
-                return columns.count == 2 && columns[1].id == containerURI
+                // A failed (or still-loading) next column is never treated as already open:
+                // re-selecting the folder retries the fetch instead of showing a stale error/empty.
+                return columns.count == 2
+                    && refreshState.canReuseNextColumn(for: containerURI, afterColumn: 0)
             } else {
                 return columns.count == 1 && previewItem?.uri == item.uri
             }
@@ -137,6 +186,78 @@ private final class MillerColumnsStore {
         locateScrollRequestID = UUID()
         triggerLocatePulse(for: item.uri)
         onLocated?(item)
+    }
+
+    /// Locates `targetURI` in the root column for a multi-item selection without ever touching
+    /// the pane's selection binding. The target row gets the trail highlight and pulse; the open
+    /// column chain is kept/refreshed through the same selection logic as single locate.
+    @discardableResult
+    func locateItems(
+        targetURI: FileURI,
+        options: BrowserDisplayOptions,
+        router: VFSRouter
+    ) -> FileItem? {
+        guard !columns.isEmpty,
+              let item = columns[0].items.first(where: { $0.uri == targetURI }) else { return nil }
+
+        let alreadyShowingTarget: Bool = {
+            guard activeColumnIndex == 0, columns[0].selectedURI == item.uri else { return false }
+            if let containerURI = BrowserFormatters.browsableTargetURI(for: item) {
+                return columns.count == 2
+                    && refreshState.canReuseNextColumn(for: containerURI, afterColumn: 0)
+            } else {
+                return columns.count == 1 && previewItem?.uri == item.uri
+            }
+        }()
+
+        if !alreadyShowingTarget {
+            select(item: item, inColumn: 0, options: options, router: router)
+        }
+        locateScrollTargetURI = item.uri
+        locateScrollRequestID = UUID()
+        triggerLocatePulse(for: item.uri)
+        return item
+    }
+
+    /// Submits a locate command for the root column. Executes immediately when the target is
+    /// already displayed; otherwise buffers it until the root items contain the target (large
+    /// directories stream in over several snapshots). Returns the selection and target item when
+    /// it ran so the view can sync the pane binding / Quick Look.
+    func submitLocate(
+        _ selection: BrowserLocateSelection,
+        commandID: UUID,
+        options: BrowserDisplayOptions,
+        router: VFSRouter
+    ) -> (selection: BrowserLocateSelection, target: FileItem)? {
+        let targetPresent = columns.first?.items.contains(where: { $0.uri == selection.targetURI }) ?? false
+        guard let ready = pendingLocate.handleLocate(selection, commandID: commandID, targetPresent: targetPresent) else {
+            return nil
+        }
+        guard let target = locateItems(targetURI: ready.targetURI, options: options, router: router) else {
+            return nil
+        }
+        return (ready, target)
+    }
+
+    /// Consumes a buffered locate once the root column contains its target. Called after root
+    /// items sync; a consumed request is cleared and never replays.
+    func consumePendingLocateIfReady(
+        options: BrowserDisplayOptions,
+        router: VFSRouter
+    ) -> (selection: BrowserLocateSelection, target: FileItem)? {
+        guard pendingLocate.hasPending else { return nil }
+        let rootItems = columns.first?.items ?? []
+        let available = Set(rootItems.map(\.uri))
+        guard let ready = pendingLocate.takeReady(availableURIs: available) else { return nil }
+        guard let target = locateItems(targetURI: ready.targetURI, options: options, router: router) else {
+            return nil
+        }
+        return (ready, target)
+    }
+
+    /// Invalidates any buffered locate (newer non-locate command, `.reloadChildren`, navigation).
+    func clearPendingLocate() {
+        pendingLocate.clear()
     }
 
     func triggerLocatePulse(for uri: FileURI) {
@@ -214,15 +335,18 @@ private final class MillerColumnsStore {
                               self.columns[nextIdx].id == containerURI else { return }
                         self.columns[nextIdx].items = fetched
                         self.columns[nextIdx].isLoading = false
+                        self.columns[nextIdx].errorMessage = nil
                         self.loadTasks.removeValue(forKey: containerURI)
                     }
                 } catch {
                     if Task.isCancelled { return }
+                    let message = error.localizedDescription
                     await MainActor.run { [weak self] in
                         guard let self, self.columns.indices.contains(nextIdx),
                               self.columns[nextIdx].id == containerURI else { return }
                         self.columns[nextIdx].items = []
                         self.columns[nextIdx].isLoading = false
+                        self.columns[nextIdx].errorMessage = message
                         self.loadTasks.removeValue(forKey: containerURI)
                     }
                 }
@@ -242,6 +366,89 @@ private final class MillerColumnsStore {
             if w > maxTextW { maxTextW = w }
         }
         columns[colIdx].width = min(max(maxTextW + 78, 172), 440)
+    }
+
+    // MARK: - Column Chain Refresh
+
+    /// Items for the given URIs in the requested (highlight) order, searched across all open
+    /// columns so multi-item locate callbacks receive every highlighted item.
+    func items(forURIs uris: [FileURI]) -> [FileItem] {
+        var byURI: [FileURI: FileItem] = [:]
+        for column in columns {
+            for item in column.items where byURI[item.uri] == nil {
+                byURI[item.uri] = item
+            }
+        }
+        return uris.compactMap { byURI[$0] }
+    }
+
+    /// Reloads every currently open nested column in the chain. Failed columns are included (and
+    /// retried); each result replaces that column's items and clears any error. The root column is
+    /// supplied by the pane (`items`) and is not re-fetched here.
+    func refreshOpenColumns(options: BrowserDisplayOptions, router: VFSRouter) {
+        let columnIDsToReload = refreshState.nestedColumnIDsToReload
+        guard !columnIDsToReload.isEmpty else { return }
+        let listOptions = options.listOptions
+        for columnID in columnIDsToReload {
+            guard let idx = columns.firstIndex(where: { $0.id == columnID }) else { continue }
+            loadTasks[columnID]?.cancel()
+            columns[idx].isLoading = true
+            columns[idx].errorMessage = nil
+            loadTasks[columnID] = Task { [weak self] in
+                do {
+                    let fetched = try await router.listAllItems(at: columnID, options: listOptions)
+                    if Task.isCancelled { return }
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              let currentIdx = self.columns.firstIndex(where: { $0.id == columnID }) else { return }
+                        self.columns[currentIdx].items = fetched
+                        self.columns[currentIdx].isLoading = false
+                        self.columns[currentIdx].errorMessage = nil
+                        self.loadTasks.removeValue(forKey: columnID)
+                        self.reconcileChainAfterRefresh(columnIndex: currentIdx)
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    let message = error.localizedDescription
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              let currentIdx = self.columns.firstIndex(where: { $0.id == columnID }) else { return }
+                        // Keep an explicit failed state: a failed refresh is never cached as a
+                        // successfully loaded empty column, and a later refresh/re-select retries it.
+                        self.columns[currentIdx].items = []
+                        self.columns[currentIdx].isLoading = false
+                        self.columns[currentIdx].errorMessage = message
+                        self.loadTasks.removeValue(forKey: columnID)
+                        self.reconcileChainAfterRefresh(columnIndex: currentIdx)
+                    }
+                }
+            }
+        }
+    }
+
+    /// After a nested column reload, drops a selection that no longer exists and closes deeper
+    /// columns that depended on it. Failed columns keep their selection so retry stays easy.
+    private func reconcileChainAfterRefresh(columnIndex idx: Int) {
+        guard columns.indices.contains(idx), columns[idx].errorMessage == nil else { return }
+        guard let selected = columns[idx].selectedURI,
+              !columns[idx].items.contains(where: { $0.uri == selected }) else { return }
+        // The selected item is gone: any preview showing it, or living in a deeper column that is
+        // about to be closed, is stale.
+        let hasDeeperColumns = columns.count > idx + 1
+        if previewItem != nil, previewItem?.uri == selected || hasDeeperColumns {
+            previewItem = nil
+            previewToken?.cancel()
+            previewThumbnail = nil
+            previewIsRich = false
+        }
+        columns[idx].selectedURI = nil
+        if hasDeeperColumns {
+            for column in columns[(idx + 1)...] {
+                loadTasks[column.id]?.cancel()
+                loadTasks.removeValue(forKey: column.id)
+            }
+            columns.removeSubrange((idx + 1)...)
+        }
     }
 
     private func loadPreviewThumbnail(for item: FileItem) {
@@ -308,6 +515,35 @@ public struct MillerColumnsView: View {
         self.delegate = delegate
     }
 
+    /// Resolves copy vs. move for drops onto this view. The shared policy lives in
+    /// `BrowserDropDecision`; exposing it on each view keeps cross-view behavior testable.
+    nonisolated static func resolveDropOperation(
+        sourceURIs: [FileURI],
+        destinationURI: FileURI,
+        optionPressed: Bool,
+        destinationWritable: Bool
+    ) -> BrowserDropOperation {
+        BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
+    }
+
+    /// Resolves the view-side selection for `.locateItems` (shared resolver, exposed for tests).
+    nonisolated static func resolveLocateSelection(
+        targetURI: FileURI,
+        highlightURIs: [FileURI],
+        currentSelection: Set<FileURI>
+    ) -> BrowserLocateSelection {
+        BrowserLocateSelectionResolver.resolve(
+            targetURI: targetURI,
+            highlightURIs: highlightURIs,
+            currentSelection: currentSelection
+        )
+    }
+
     public var body: some View {
         ScrollViewReader { scrollProxy in
             ScrollView(.horizontal, showsIndicators: true) {
@@ -344,9 +580,10 @@ public struct MillerColumnsView: View {
                             onContextMenu: { clickedItem in
                                 buildMenu(for: clickedItem, in: column)
                             },
-                            onDropURIs: { sourceURIs, destURI, isCopy in
-                                delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destURI, isCopy: isCopy)
-                            }
+                            onDropURIs: { sourceURIs, destURI, optionPressed in
+                                delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destURI, optionPressed: optionPressed)
+                            },
+                            router: router
                         )
                         .frame(width: column.width)
                         .id("col-\(column.id.rawValue)")
@@ -451,56 +688,102 @@ public struct MillerColumnsView: View {
                 options: options,
                 router: router
             )
+            executePendingLocateIfReady()
         }
         .onChange(of: command) { _, newCommand in
             processCommand(newCommand)
         }
-        .onKeyPress(.space) {
-            guard store.editingURI == nil else { return .ignored }
-            let current = currentSelectedItems()
-            if !current.isEmpty {
-                delegate?.browserQuickLook(items: current)
-                return .handled
-            }
-            return .ignored
-        }
-        .onKeyPress(.downArrow) {
-            guard store.editingURI == nil else { return .ignored }
-            stepVertical(delta: 1)
-            return .handled
-        }
-        .onKeyPress(.upArrow) {
-            guard store.editingURI == nil else { return .ignored }
-            stepVertical(delta: -1)
-            return .handled
-        }
-        .onKeyPress(.rightArrow) {
-            guard store.editingURI == nil else { return .ignored }
-            stepHorizontal(delta: 1)
-            return .handled
-        }
-        .onKeyPress(.leftArrow) {
-            guard store.editingURI == nil else { return .ignored }
-            stepHorizontal(delta: -1)
-            return .handled
-        }
-        .onKeyPress(.return) {
-            guard store.editingURI == nil else { return .ignored }
-            let current = currentSelectedItems()
-            guard let first = current.first else { return .ignored }
-            if options.enterOpensItem {
-                delegate?.browserOpen(item: first)
-            } else {
-                store.startInlineRename(for: first.uri)
-            }
-            return .handled
+        .onKeyPress(phases: .down) { press in
+            handleKeyPress(press)
         }
     }
 
     // MARK: - Selection, Navigation & Menu Wiring
 
+    /// Single SwiftUI key handler for Miller: ShortcutManager-managed actions resolve dynamically
+    /// first (so custom bindings/unbound defaults win), then unmanaged arrow navigation runs.
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard store.editingURI == nil else { return .ignored }
+        if let action = BrowserViewShortcutResolver.action(
+            matchingKey: press.key,
+            modifiers: press.modifiers,
+            manager: .shared
+        ) {
+            let selected = currentSelectedItems()
+            return performShortcutPlan(
+                BrowserViewShortcutRouter.plan(for: action, selectedCount: selected.count),
+                selected: selected
+            ) ? .handled : .ignored
+        }
+        switch press.key {
+        case .downArrow:
+            stepVertical(delta: 1)
+            return .handled
+        case .upArrow:
+            stepVertical(delta: -1)
+            return .handled
+        case .rightArrow:
+            stepHorizontal(delta: 1)
+            return .handled
+        case .leftArrow:
+            stepHorizontal(delta: -1)
+            return .handled
+        default:
+            return .ignored
+        }
+    }
+
+    /// Executes the shared view-side plan for a dynamically resolved `ShortcutAction`.
+    private func performShortcutPlan(_ plan: BrowserViewShortcutPlan?, selected: [FileItem]) -> Bool {
+        guard let plan else { return false }
+        switch plan {
+        case .quickLook:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserQuickLook(items: selected)
+            return true
+        case .open:
+            guard let first = selected.first else { return false }
+            delegate?.browserOpen(item: first)
+            return true
+        case .renameInline:
+            guard selected.count == 1, let first = selected.first else { return false }
+            store.startInlineRename(for: first.uri)
+            return true
+        case .batchRename:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserRequestBatchRename(items: selected)
+            return true
+        case .cut:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCut(items: selected)
+            return true
+        case .copy:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCopy(items: selected)
+            return true
+        case .paste:
+            delegate?.browserPaste(into: directoryURI)
+            return true
+        case .copyAbsolutePath:
+            let targets = selected.isEmpty
+                ? [FileItem(uri: directoryURI, name: directoryURI.lastPathComponent, kind: .folder)]
+                : selected
+            delegate?.browserCopyAbsolutePath(items: targets, shellEscaped: false)
+            return true
+        case .showInspector:
+            guard let first = selected.first else { return false }
+            delegate?.browserShowInspector(for: first)
+            return true
+        case .moveToTrash:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserTrash(items: selected)
+            return true
+        }
+    }
+
     private func processCommand(_ incoming: BrowserViewCommand?) {
         guard let incoming else { return }
+        let rootURIsBeforeSync = store.columns.first?.items.map(\.uri)
         store.syncRoot(
             directoryURI: directoryURI,
             items: items,
@@ -508,23 +791,89 @@ public struct MillerColumnsView: View {
             options: options,
             router: router
         )
-        store.handleCommand(incoming, options: options, router: router) { locatedItem in
-            if selectedURIs != [locatedItem.uri] {
-                selectedURIs = [locatedItem.uri]
+        let isLocateCommand: Bool = {
+            switch incoming.kind {
+            case .locateItem, .locateItems:
+                return true
+            default:
+                return false
             }
-            delegate?.browserDidSelect(items: [locatedItem])
-            QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: router)
-            DispatchQueue.main.async {
-                guard isPaneActive,
-                      store.editingURI == nil,
-                      let window = NSApp.keyWindow,
-                      window.isKeyWindow,
-                      window.sheetParent == nil,
-                      window.attachedSheet == nil,
-                      !(window.firstResponder is NSTextView),
-                      !(window.firstResponder is NSTextField) else { return }
-                isBrowserFocused = true
+        }()
+        if !isLocateCommand {
+            // Any newer non-locate command (including `.reloadChildren`/navigation) supersedes a
+            // locate that is still waiting for its target to stream into the root column.
+            store.clearPendingLocate()
+        }
+        // If syncing root items above reloaded the open nested column chain, a `.reloadChildren`
+        // arriving in the same update must not cancel and restart those fresh loads.
+        let syncReloadedNestedColumns = rootURIsBeforeSync != nil
+            && rootURIsBeforeSync != items.map(\.uri)
+            && store.columns.count > 1
+        if incoming.kind == .reloadChildren, syncReloadedNestedColumns {
+            return
+        }
+        // Both `.locateItem` and `.locateItems` resolve through the same selection helper; when
+        // the target is not displayed yet the store buffers the request until the root items
+        // contain it (large directories stream in over multiple snapshots).
+        if let selection = BrowserLocateSelectionResolver.resolve(command: incoming.kind, currentSelection: selectedURIs) {
+            if let result = store.submitLocate(
+                selection,
+                commandID: incoming.id,
+                options: options,
+                router: router
+            ) {
+                applyLocate(result.selection, targetItem: result.target)
             }
+            return
+        }
+        store.handleCommand(incoming, options: options, router: router)
+    }
+
+    /// Executes a buffered locate once the root column contains its target.
+    private func executePendingLocateIfReady() {
+        guard let result = store.consumePendingLocateIfReady(options: options, router: router) else { return }
+        applyLocate(result.selection, targetItem: result.target)
+    }
+
+    /// Applies the view-side selection / delegate / Quick Look side effects for an executed locate.
+    /// Multi-item locates preserve the full highlight set and never shrink the binding to the
+    /// target; single-item locates keep the historical single-select behavior.
+    private func applyLocate(_ selection: BrowserLocateSelection, targetItem: FileItem) {
+        if selection.isMultiSelection {
+            // PaneViewModel has already selected the full highlight set. Never shrink the binding
+            // to the single located target; only sync it to the full set if it drifted.
+            let bindingChanged = selectedURIs != selection.selection
+            if bindingChanged {
+                selectedURIs = selection.selection
+            }
+            let highlightedItems = store.items(forURIs: selection.highlightURIs)
+            if !highlightedItems.isEmpty {
+                if bindingChanged {
+                    delegate?.browserDidSelect(items: highlightedItems)
+                }
+                QuickLookController.shared.updateSelectionIfVisible(items: highlightedItems, router: router)
+            }
+        } else {
+            if selectedURIs != [selection.targetURI] {
+                selectedURIs = [selection.targetURI]
+            }
+            delegate?.browserDidSelect(items: [targetItem])
+            QuickLookController.shared.updateSelectionIfVisible(items: [targetItem], router: router)
+        }
+        focusBrowserIfNeeded()
+    }
+
+    private func focusBrowserIfNeeded() {
+        DispatchQueue.main.async {
+            guard isPaneActive,
+                  store.editingURI == nil,
+                  let window = NSApp.keyWindow,
+                  window.isKeyWindow,
+                  window.sheetParent == nil,
+                  window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView),
+                  !(window.firstResponder is NSTextField) else { return }
+            isBrowserFocused = true
         }
     }
 
@@ -638,7 +987,9 @@ private struct MillerColumnPane: View {
     let onDoubleClick: (FileItem) -> Void
     let onCommitRename: (FileItem, String) -> Void
     let onContextMenu: (FileItem?) -> NSMenu
+    /// `(sourceURIs, destinationURI, optionPressed)` — forwarded to the option-aware delegate method.
     let onDropURIs: ([FileURI], FileURI, Bool) -> Void
+    let router: VFSRouter
 
     @State private var lastConsumedScrollRequestID: UUID?
 
@@ -674,6 +1025,25 @@ private struct MillerColumnPane: View {
                         .foregroundStyle(FolioColors.textTertiary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage = column.errorMessage {
+                // A failed nested load must never masquerade as an empty folder.
+                VStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 18, weight: .light))
+                        .foregroundStyle(FolioColors.gitDeleted)
+                    Text("无法载入")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(FolioColors.textSecondary)
+                    Text(errorMessage)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(FolioColors.textTertiary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(NativeRightClickHost { onContextMenu(nil) })
             } else if column.items.isEmpty {
                 VStack(spacing: 6) {
                     Text("空文件夹")
@@ -771,7 +1141,8 @@ private struct MillerColumnPane: View {
 
     private func handleSwiftUIDrop(providers: [NSItemProvider], destination: FileURI) -> Bool {
         guard !providers.isEmpty else { return false }
-        let isCopy = NSEvent.modifierFlags.contains(.option)
+        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destination, using: router)
         Task { @MainActor in
             var uris: [FileURI] = []
             for provider in providers {
@@ -781,8 +1152,14 @@ private struct MillerColumnPane: View {
                     uris.append(parsed)
                 }
             }
-            guard BrowserFormatters.isValidDrop(sourceURIs: uris, into: destination, isCopy: isCopy) else { return }
-            onDropURIs(uris, destination, isCopy)
+            let operation = MillerColumnsView.resolveDropOperation(
+                sourceURIs: uris,
+                destinationURI: destination,
+                optionPressed: optionPressed,
+                destinationWritable: destinationWritable
+            )
+            guard BrowserFormatters.isValidDrop(sourceURIs: uris, into: destination, operation: operation) else { return }
+            onDropURIs(uris, destination, optionPressed)
         }
         return true
     }

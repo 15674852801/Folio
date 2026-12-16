@@ -4,11 +4,56 @@ import FolioCore
 import FolioDesignSystem
 import FolioTerminalAndSystem
 
+/// Pure, testable presentation state for the transfer-coordination dialog / notice in
+/// `UpdateSheet`.
+///
+/// Extracted from the view's `@State` so the R2-14 flow can be verified without rendering
+/// SwiftUI: a deferred install (`.needsUserDecision`) re-presents the wait / cancel / postpone
+/// dialog, `.postponed` keeps transfers untouched, and `.blocked` surfaces the coordinator's
+/// guidance notice.
+struct UpdateCoordinationPresentationState: Equatable {
+    var coordinationActivity: UpdateRestartTransferActivity?
+    var pendingInstallRelease: GitHubReleaseInfo?
+    var isShowingTransferCoordinationDialog: Bool = false
+    var coordinationNotice: String?
+
+    mutating func apply(_ result: UpdateInstallResolution, release: GitHubReleaseInfo) {
+        switch result {
+        case .needsUserDecision(let activity):
+            coordinationActivity = activity
+            pendingInstallRelease = release
+            coordinationNotice = nil
+            isShowingTransferCoordinationDialog = true
+        case .proceeded:
+            coordinationActivity = nil
+            pendingInstallRelease = nil
+            coordinationNotice = nil
+            isShowingTransferCoordinationDialog = false
+        case .postponed:
+            coordinationActivity = nil
+            pendingInstallRelease = nil
+            coordinationNotice = "已暂缓更新，当前传输任务未受影响；可随时重新点击「立即下载并更新」。"
+            isShowingTransferCoordinationDialog = false
+        case .blocked(let activity, let reason):
+            coordinationActivity = activity
+            pendingInstallRelease = nil
+            coordinationNotice = reason
+            isShowingTransferCoordinationDialog = false
+        }
+    }
+}
+
 /// High-craft native Software Update & Release Notes sheet (`560×490pt`).
 /// Pure GPU opaque palette — zero `NSVisualEffectView`, zero `CABackdropLayer`, zero `SDFLayer`.
 public struct UpdateSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable public var updateManager: GitHubUpdateManager
+
+    /// Workspace whose transfer queue must be drained before an in-app update may replace the
+    /// app and terminate the process. `nil` resolves `WorkspaceViewModel.shared` lazily.
+    public var workspace: WorkspaceViewModel?
+    /// Optional injected coordinator (tests/previews). Production builds one from `workspace`.
+    public var coordinator: UpdateRestartCoordinator?
 
     private enum NotesTab: String, CaseIterable, Identifiable {
         case latest = "当前 / 最新说明"
@@ -17,9 +62,17 @@ public struct UpdateSheet: View {
     }
 
     @State private var selectedTab: NotesTab = .latest
+    @State private var coordination = UpdateCoordinationPresentationState()
+    @State private var isCoordinatingTransfer = false
 
-    public init(updateManager: GitHubUpdateManager = .shared) {
+    public init(
+        updateManager: GitHubUpdateManager = .shared,
+        workspace: WorkspaceViewModel? = nil,
+        coordinator: UpdateRestartCoordinator? = nil
+    ) {
         self.updateManager = updateManager
+        self.workspace = workspace
+        self.coordinator = coordinator
     }
 
     public var body: some View {
@@ -35,10 +88,114 @@ public struct UpdateSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(FolioColors.canvas)
 
+            if let coordinationNotice = coordination.coordinationNotice {
+                coordinationNoticeBar(coordinationNotice)
+            }
+
             bottomActionBar
         }
         .frame(width: 560, height: 490)
         .background(FolioColors.canvas)
+        .confirmationDialog(
+            "有传输任务正在进行",
+            isPresented: $coordination.isShowingTransferCoordinationDialog,
+            titleVisibility: .visible,
+            presenting: coordination.pendingInstallRelease
+        ) { release in
+            Button("等待传输完成后再更新") {
+                Task { @MainActor in
+                    await applyCoordinationChoice(.waitForTransfers, release: release)
+                }
+            }
+            Button("取消传输并立即更新", role: .destructive) {
+                Task { @MainActor in
+                    await applyCoordinationChoice(.cancelTransfersAndUpdate, release: release)
+                }
+            }
+            Button("暂不更新", role: .cancel) {
+                Task { @MainActor in
+                    await applyCoordinationChoice(.postpone, release: release)
+                }
+            }
+        } message: { _ in
+            Text(
+                coordination.coordinationActivity?.summaryText
+                    ?? "立即安装更新并重启会中断当前正在进行的传输任务。请选择如何处理这些任务。"
+            )
+        }
+    }
+
+    // MARK: - Update / Transfer Coordination
+
+    /// Resolves the coordinator that gates install/restart on the active transfer queue.
+    @MainActor
+    private func resolvedCoordinator() -> UpdateRestartCoordinator {
+        if let coordinator { return coordinator }
+        let workspace = workspace ?? WorkspaceViewModel.shared
+        return UpdateRestartCoordinator(
+            transferEngine: workspace.transferEngine,
+            install: { [updateManager] release, preInstallGate in
+                await updateManager.downloadAndInstallUpdate(release, preInstallGate: preInstallGate)
+            }
+        )
+    }
+
+    @MainActor
+    private func beginInstall(_ release: GitHubReleaseInfo) async {
+        guard !isCoordinatingTransfer else { return }
+        coordination.coordinationNotice = nil
+        let result = await resolvedCoordinator().requestInstall(release)
+        handleInstallResolution(result, release: release)
+    }
+
+    @MainActor
+    private func applyCoordinationChoice(_ choice: UpdateRestartChoice, release: GitHubReleaseInfo) async {
+        guard !isCoordinatingTransfer else { return }
+        switch choice {
+        case .waitForTransfers:
+            coordination.coordinationNotice = "正在等待传输任务完成，完成后将自动继续更新…"
+        case .cancelTransfersAndUpdate:
+            coordination.coordinationNotice = "正在安全取消传输任务并等待清理完成，随后将立即更新…"
+        case .postpone:
+            coordination.coordinationNotice = nil
+        }
+        isCoordinatingTransfer = true
+        let result = await resolvedCoordinator().resolve(choice, release: release)
+        isCoordinatingTransfer = false
+        handleInstallResolution(result, release: release)
+    }
+
+    @MainActor
+    private func handleInstallResolution(_ result: UpdateInstallResolution, release: GitHubReleaseInfo) {
+        coordination.apply(result, release: release)
+    }
+
+    private func coordinationNoticeBar(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            if isCoordinatingTransfer {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.7)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(FolioColors.gitModified)
+            }
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(FolioColors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(FolioColors.canvasAlt)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(FolioColors.borderSubtle)
+                .frame(height: 0.5)
+        }
     }
 
     // MARK: - 1. Hero Header
@@ -556,16 +713,18 @@ public struct UpdateSheet: View {
                     updateManager.skipVersion(release)
                 }
                 .controlSize(.regular)
+                .disabled(isCoordinatingTransfer)
 
                 Button {
-                    Task {
-                        await updateManager.downloadAndInstallUpdate(release)
+                    Task { @MainActor in
+                        await beginInstall(release)
                     }
                 } label: {
                     Label("立即下载并更新", systemImage: "arrow.down.circle.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
+                .disabled(isCoordinatingTransfer)
             } else if case .downloading = updateManager.state {
                 Button("取消下载") {
                     updateManager.cancelDownload()
@@ -589,6 +748,7 @@ public struct UpdateSheet: View {
             }
             .keyboardShortcut(.cancelAction)
             .controlSize(.regular)
+            .disabled(isCoordinatingTransfer)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)

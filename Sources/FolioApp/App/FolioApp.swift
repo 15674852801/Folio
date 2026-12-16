@@ -54,14 +54,14 @@ private struct FolioMenuCommands: Commands {
         // File Menu Additions (Tabs, New Folder/File, Open, Batch Rename, Trash)
         CommandGroup(after: .newItem) {
             Button("新建标签页") {
-                workspace.openNewTab()
+                workspace.performShortcut(.newTab)
             }
-            .keyboardShortcut("t", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .newTab))
 
             Button("关闭标签页") {
-                workspace.closeActiveTab()
+                workspace.performShortcut(.closeTab)
             }
-            .keyboardShortcut("w", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .closeTab))
             .disabled(workspace.tabs.count <= 1)
 
             Button("关闭其他标签页") {
@@ -80,17 +80,17 @@ private struct FolioMenuCommands: Commands {
             .disabled(!workspace.canCloseAllTabs)
 
             Button("恢复已关闭的标签页") {
-                workspace.reopenClosedTab()
+                workspace.performShortcut(.reopenClosedTab)
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .reopenClosedTab))
             .disabled(workspace.closedTabs.isEmpty)
 
             Divider()
 
             Button("新建文件夹") {
-                workspace.createNewFolder()
+                workspace.performShortcut(.newFolder)
             }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .newFolder))
 
             Menu("新建文件") {
                 ForEach(NewFileTemplateKind.allCases) { tpl in
@@ -101,23 +101,29 @@ private struct FolioMenuCommands: Commands {
             }
 
             Button("快速新建 Markdown 文档") {
-                workspace.createNewFile(template: .markdown)
+                workspace.performShortcut(.newFile)
             }
-            .keyboardShortcut("n", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .newFile))
 
             Divider()
 
             Button("打开选中项") {
-                if let item = workspace.activePane.primarySelectedItem {
-                    workspace.openItem(item)
+                // In Efficiency preset, openItem defaults to bare Return. Forward Return to the
+                // first responder while editing text (inline rename, overlay input, sheets) so the
+                // menu key equivalent can never steal Return from text editing.
+                if isTextEditingFirstResponder(),
+                   workspace.shortcutManager.shortcut(for: .openItem).modifiers.isEmpty {
+                    NSApp.sendAction(#selector(NSResponder.insertNewline(_:)), to: nil, from: nil)
+                } else {
+                    workspace.performShortcut(.openItem)
                 }
             }
-            .keyboardShortcut("o", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .openItem))
 
             Button("显示简介 / 展开 Inspector") {
-                workspace.showInspector = true
+                workspace.performShortcut(.showInspectorInfo)
             }
-            .keyboardShortcut("i", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .showInspectorInfo))
 
             Button("制作副本") {
                 workspace.duplicateItems(workspace.activePane.selectedItems)
@@ -125,9 +131,9 @@ private struct FolioMenuCommands: Commands {
             .keyboardShortcut("d", modifiers: .command)
 
             Button("批量重命名…") {
-                workspace.openBatchRename()
+                workspace.performShortcut(.batchRename)
             }
-            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .batchRename))
 
             Divider()
 
@@ -135,10 +141,10 @@ private struct FolioMenuCommands: Commands {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(#selector(NSResponder.deleteToBeginningOfLine(_:)), to: nil, from: nil)
                 } else if isBrowserWindowFocused() {
-                    workspace.trashItems(workspace.activePane.selectedItems)
+                    workspace.performShortcut(.moveToTrash)
                 }
             }
-            .keyboardShortcut(.delete, modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .moveToTrash))
         }
 
         // Undo / Redo & True Cmd+X Cut / Copy / Paste / Copy Absolute Path
@@ -148,20 +154,20 @@ private struct FolioMenuCommands: Commands {
             Button(workspace.undoManager.undoActionTitle ?? "撤销") {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
-                } else if isBrowserWindowFocused(), workspace.undoManager.canUndo {
-                    workspace.performUndo()
+                } else if isBrowserWindowFocused() {
+                    workspace.performShortcut(.undo)
                 }
             }
-            .keyboardShortcut("z", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .undo))
 
             Button(workspace.undoManager.redoActionTitle ?? "重做") {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
-                } else if isBrowserWindowFocused(), workspace.undoManager.canRedo {
-                    workspace.performRedo()
+                } else if isBrowserWindowFocused() {
+                    workspace.performShortcut(.redo)
                 }
             }
-            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .redo))
         }
 
         CommandGroup(replacing: .pasteboard) {
@@ -169,28 +175,33 @@ private struct FolioMenuCommands: Commands {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
                 } else if isBrowserWindowFocused() {
-                    workspace.cutItems(workspace.activePane.selectedItems)
+                    workspace.performShortcut(.cutItems)
                 }
             }
-            .keyboardShortcut("x", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .cutItems))
+            // Keep the shortcut alive for text editing (terminal / sheets / rename fields) and only
+            // disable the file-cut action when the browser window itself has focus and the current
+            // selection cannot be cut (e.g. read-only archive entries). The action path in
+            // `WorkspaceViewModel.cutItems` also rejects non-movable selections.
+            .disabled(isBrowserWindowFocused() && !isTextEditingFirstResponder() && !workspace.canCutSelection)
 
             Button("复制") {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
                 } else if isBrowserWindowFocused() {
-                    workspace.copyItems(workspace.activePane.selectedItems)
+                    workspace.performShortcut(.copyItems)
                 }
             }
-            .keyboardShortcut("c", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .copyItems))
 
             Button("粘贴") {
                 if isTextEditingFirstResponder() {
                     NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
                 } else if isBrowserWindowFocused() {
-                    workspace.paste()
+                    workspace.performShortcut(.pasteItems)
                 }
             }
-            .keyboardShortcut("v", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .pasteItems))
 
             Button("全选") {
                 if isTextEditingFirstResponder() {
@@ -204,10 +215,9 @@ private struct FolioMenuCommands: Commands {
             Divider()
 
             Button("复制绝对路径") {
-                let items = workspace.activePane.selectedItems
-                workspace.copyAbsolutePaths(items.map(\.uri), shellEscaped: false)
+                workspace.performShortcut(.copyAbsolutePath)
             }
-            .keyboardShortcut("c", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .copyAbsolutePath))
 
             Button("复制 Shell 转义路径") {
                 let items = workspace.activePane.selectedItems
@@ -219,55 +229,41 @@ private struct FolioMenuCommands: Commands {
         // View Menu (3 Views, Dual-Pane, Sidebar, Inspector, Terminal, Hidden Files, Density, Tree Guides)
         CommandMenu("视图") {
             Button("列表视图（Windows 层级详情）") {
-                withAnimation(FolioMotion.snappySpring) {
-                    workspace.viewMode = .list
-                }
+                workspace.performShortcut(.viewList)
             }
-            .keyboardShortcut("1", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .viewList))
 
             Button("图标网格视图") {
-                withAnimation(FolioMotion.snappySpring) {
-                    workspace.viewMode = .grid
-                }
+                workspace.performShortcut(.viewGrid)
             }
-            .keyboardShortcut("2", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .viewGrid))
 
             Button("分栏视图 (Miller Columns)") {
-                withAnimation(FolioMotion.snappySpring) {
-                    workspace.viewMode = .columns
-                }
+                workspace.performShortcut(.viewColumns)
             }
-            .keyboardShortcut("3", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .viewColumns))
 
             Divider()
 
             Button(workspace.activeTab.isDualPane ? "切回单栏模式" : "切换左右双栏模式") {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.toggleDualPane()
-                }
+                workspace.performShortcut(.toggleDualPane)
             }
-            .keyboardShortcut("\\", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .toggleDualPane))
 
             Button(workspace.showSidebar ? "隐藏左侧栏" : "显示左侧栏") {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showSidebar.toggle()
-                }
+                workspace.performShortcut(.toggleSidebar)
             }
-            .keyboardShortcut("s", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .toggleSidebar))
 
             Button(workspace.showInspector ? "隐藏右侧 Inspector" : "显示右侧 Inspector") {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showInspector.toggle()
-                }
+                workspace.performShortcut(.toggleInspector)
             }
-            .keyboardShortcut("i", modifiers: [.command, .option])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .toggleInspector))
 
             Button(workspace.showTerminal ? "收起底部同步终端" : "展开底部同步终端") {
-                withAnimation(FolioMotion.panelSpring) {
-                    workspace.showTerminal.toggle()
-                }
+                workspace.performShortcut(.toggleTerminal)
             }
-            .keyboardShortcut("j", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .toggleTerminal))
 
             Button(workspace.showPathBar ? "隐藏路径栏" : "显示路径栏") {
                 withAnimation(FolioMotion.panelSpring) {
@@ -279,9 +275,9 @@ private struct FolioMenuCommands: Commands {
             Divider()
 
             Button(workspace.showHiddenFiles ? "隐藏点文件" : "显示隐藏文件") {
-                workspace.showHiddenFiles.toggle()
+                workspace.performShortcut(.toggleHiddenFiles)
             }
-            .keyboardShortcut(".", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .toggleHiddenFiles))
 
             Button(workspace.showTreeGuides ? "隐藏树状层级引导线" : "显示树状层级引导线") {
                 workspace.showTreeGuides.toggle()
@@ -317,53 +313,51 @@ private struct FolioMenuCommands: Commands {
         // Go / Navigation Menu
         CommandMenu("前往") {
             Button("后退") {
-                workspace.activePane.goBack()
+                workspace.performShortcut(.goBack)
             }
-            .keyboardShortcut("[", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .goBack))
             .disabled(!workspace.activePane.canGoBack)
 
             Button("前进") {
-                workspace.activePane.goForward()
+                workspace.performShortcut(.goForward)
             }
-            .keyboardShortcut("]", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .goForward))
             .disabled(!workspace.activePane.canGoForward)
 
             Button("返回上级目录") {
-                workspace.activePane.goUp()
+                workspace.performShortcut(.goUp)
             }
-            .keyboardShortcut(.upArrow, modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .goUp))
             .disabled(!workspace.activePane.canGoUp)
 
             Divider()
 
             Button("前往路径 / 编辑路径…") {
-                workspace.openGoToPath()
+                workspace.performShortcut(.focusAddressBar)
             }
-            .keyboardShortcut("l", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .focusAddressBar))
 
             Button("前往路径…") {
-                workspace.openGoToPath()
+                workspace.performShortcut(.goToFolder)
             }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .goToFolder))
 
             Button("当前目录瞬时过滤") {
-                workspace.activePane.isSpotlightMode = false
-                workspace.activePane.filterFocusTrigger += 1
+                workspace.performShortcut(.filterCurrentFolder)
             }
-            .keyboardShortcut("f", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .filterCurrentFolder))
 
             Button("Spotlight 全局搜索") {
-                workspace.activePane.isSpotlightMode = true
-                workspace.activePane.filterFocusTrigger += 1
+                workspace.performShortcut(.spotlightSearch)
             }
-            .keyboardShortcut("f", modifiers: [.command, .shift])
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .spotlightSearch))
 
             Divider()
 
             Button("全局命令面板…") {
-                workspace.toggleCommandPalette()
+                workspace.performShortcut(.commandPalette)
             }
-            .keyboardShortcut("k", modifiers: .command)
+            .keyboardShortcut(workspace.shortcutManager.keyboardShortcut(for: .commandPalette))
 
             Button("连接远程服务器…") {
                 workspace.editingRemoteBookmark = nil

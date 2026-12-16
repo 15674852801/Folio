@@ -269,12 +269,15 @@ public enum BrowserContextMenuBuilder {
         menu.addItem(.separator())
 
         if !isBlankArea {
+            // Cut requires the move capability on every target: read-only archive entries (and any
+            // other non-movable provider) must never be offered "剪切". Copy stays enabled.
+            let canCutItems = !isReadOnly && VFSRouter.shared.canCut(uris: items.map(\.uri))
             menu.addItem(makeItem(
                 title: "剪切",
                 symbol: "scissors",
                 keyEquivalent: "x",
                 modifiers: [.command],
-                isEnabled: !isReadOnly,
+                isEnabled: canCutItems,
                 trampoline: trampoline
             ) { [weak delegate] in
                 delegate?.browserCut(items: items)
@@ -412,7 +415,10 @@ public enum BrowserContextMenuBuilder {
 
             menu.addItem(.separator())
 
-            let supportsTrash = items.allSatisfy { VolumeManager.supportsTrash(for: $0.uri) }
+            // Trash support must come from the provider + volume capability (not the mount point
+            // alone): remote VFS items (SFTP/WebDAV/S3/SMB) and no-Trash mounted volumes are never
+            // offered "移至废纸篓" and instead surface the direct permanent-delete path.
+            let supportsTrash = items.allSatisfy { VFSRouter.shared.supportsTrash(for: $0.uri) }
 
             if supportsTrash {
                 let trashItem = makeItem(

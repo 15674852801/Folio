@@ -24,8 +24,6 @@ public final class QuickLookController: NSObject {
     public static let shared = QuickLookController()
 
     private var previewItems: [FolioQLPreviewItem] = []
-    private var materializationTask: Task<Void, Never>?
-    private var lastRequestedURIs: [FileURI] = []
 
     /// Optional status hook (`true` while downloading/extracting a remote or archive file before preview).
     public var onMaterializationStateChanged: (@MainActor (Bool, String?) -> Void)?
@@ -34,83 +32,82 @@ public final class QuickLookController: NSObject {
         QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
     }
 
+    private lazy var coordinator: QuickLookRequestCoordinator<FolioQLPreviewItem> = makeCoordinator()
+
     private override init() {
         super.init()
     }
 
+    // MARK: - Request Coordinator Wiring
+
+    private func makeCoordinator() -> QuickLookRequestCoordinator<FolioQLPreviewItem> {
+        QuickLookRequestCoordinator(
+            hooks: .init(
+                isPanelVisible: { [weak self] in
+                    self?.isPanelVisible ?? false
+                },
+                show: { [weak self] items, bringFront in
+                    guard let self else { return }
+                    self.previewItems = items
+                    self.showOrReloadPanel(bringFront: bringFront)
+                },
+                clear: { [weak self] in
+                    guard let self else { return }
+                    self.previewItems = []
+                    // Reload with zero items so an empty selection cannot keep showing a previous
+                    // preview while the panel's live-update channel stays open for the next selection.
+                    if QLPreviewPanel.sharedPreviewPanelExists() {
+                        QLPreviewPanel.shared().reloadData()
+                    }
+                },
+                hide: { [weak self] in
+                    self?.orderOutPanel()
+                },
+                progress: { [weak self] active, name in
+                    self?.onMaterializationStateChanged?(active, name)
+                }
+            ),
+            resolveLocal: { items in
+                items.compactMap { item -> FolioQLPreviewItem? in
+                    guard let url = item.uri.localFileURL else { return nil }
+                    return FolioQLPreviewItem(url: url, title: item.name)
+                }
+            },
+            materialize: { items, router in
+                var materialized: [FolioQLPreviewItem] = []
+                for item in items {
+                    if Task.isCancelled { break }
+                    do {
+                        let localURL = try await router.materializeToLocalTemp(uri: item.uri)
+                        materialized.append(FolioQLPreviewItem(url: localURL, title: item.name))
+                    } catch {
+                        continue
+                    }
+                }
+                return materialized
+            }
+        )
+    }
+
+    // MARK: - Public API
+
     /// Toggles `QLPreviewPanel` when Space is pressed.
     public func togglePreview(for items: [FileItem], router: VFSRouter = .shared) {
-        if isPanelVisible {
-            closePreview()
-        } else {
-            preview(items: items, router: router)
-        }
+        coordinator.toggle(items: items, router: router)
     }
 
     /// Opens `QLPreviewPanel` for the given items, materializing archive/remote files asynchronously.
     public func preview(items: [FileItem], router: VFSRouter = .shared) {
-        guard !items.isEmpty else { return }
-        materializationTask?.cancel()
-        lastRequestedURIs = items.map(\.uri)
-
-        // Fast path: all selected items are local files.
-        let allLocal = items.allSatisfy { $0.uri.isLocal }
-        if allLocal {
-            let resolved = items.compactMap { item -> FolioQLPreviewItem? in
-                guard let url = item.uri.localFileURL else { return nil }
-                return FolioQLPreviewItem(url: url, title: item.name)
-            }
-            guard !resolved.isEmpty else { return }
-            self.previewItems = resolved
-            showOrReloadPanel(bringFront: true)
-            return
-        }
-
-        // Async path: stream archive/remote files into temp preview cache before showing panel.
-        let nonFolderItems = items.filter { !$0.isDirectory }
-        let targets = nonFolderItems.isEmpty ? items : nonFolderItems
-        let requestedURIs = lastRequestedURIs
-
-        onMaterializationStateChanged?(true, targets.first?.name)
-
-        materializationTask = Task { [weak self] in
-            var materialized: [FolioQLPreviewItem] = []
-            for item in targets {
-                if Task.isCancelled { return }
-                do {
-                    let localURL = try await router.materializeToLocalTemp(uri: item.uri)
-                    materialized.append(FolioQLPreviewItem(url: localURL, title: item.name))
-                } catch {
-                    continue
-                }
-            }
-            guard let self, !Task.isCancelled, self.lastRequestedURIs == requestedURIs else { return }
-            self.onMaterializationStateChanged?(false, nil)
-            guard !materialized.isEmpty else { return }
-            self.previewItems = materialized
-            self.showOrReloadPanel(bringFront: true)
-        }
+        coordinator.preview(items: items, router: router)
     }
 
     /// Live-updates an already visible `QLPreviewPanel` as selection moves with arrow keys.
     public func updateSelectionIfVisible(items: [FileItem], router: VFSRouter = .shared) {
-        guard isPanelVisible else { return }
-        guard !items.isEmpty else {
-            previewItems = []
-            QLPreviewPanel.shared().reloadData()
-            return
-        }
-        let uris = items.map(\.uri)
-        guard uris != lastRequestedURIs else { return }
-        preview(items: items, router: router)
+        coordinator.updateSelectionIfVisible(items: items, router: router)
     }
 
     public func closePreview() {
-        materializationTask?.cancel()
-        onMaterializationStateChanged?(false, nil)
-        if QLPreviewPanel.sharedPreviewPanelExists() {
-            QLPreviewPanel.shared().orderOut(nil)
-        }
+        coordinator.closePreview()
     }
 
     /// Connects a `QLPreviewPanel` handed over by an `NSResponder`'s `beginPreviewPanelControl(_:)`.
@@ -138,6 +135,12 @@ public final class QuickLookController: NSObject {
         panel.currentPreviewItemIndex = 0
         if bringFront && !panel.isVisible {
             panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func orderOutPanel() {
+        if QLPreviewPanel.sharedPreviewPanelExists() {
+            QLPreviewPanel.shared().orderOut(nil)
         }
     }
 }

@@ -29,17 +29,15 @@ private enum InspectorDateFormatters {
 
 // MARK: - Inspector View
 
-private struct InspectorLoadKey: Equatable {
-    let selectedURI: FileURI?
-    let directoryURI: FileURI
-}
-
 public struct InspectorView: View {
     public let item: FileItem?
     public let currentDirectoryURI: FileURI
     public let currentDirectoryFolderCount: Int
     public let currentDirectoryFileCount: Int
     public let selectedCount: Int
+    /// Pane refresh epoch (`PaneViewModel.refreshEpoch`), bumped after refreshes/mutations. It is
+    /// part of the load identity so a same-URI refresh re-runs async loads with `forceRefresh`.
+    public let refreshEpoch: UInt64
     public let router: VFSRouter
 
     public let onCopyAbsolutePath: (FileURI) -> Void
@@ -59,6 +57,12 @@ public struct InspectorView: View {
     @State private var computedDirectorySize: Int64?
     @State private var isComputingDirectorySize = false
     @State private var directorySizeTask: Task<Void, Never>?
+    /// Monotonic selection/directory generation; async results are applied only when their
+    /// token is still current, so stale loads can never overwrite a newer selection.
+    @State private var requestGate = InspectorRequestGate()
+    /// Key of the most recent load that actually started; used to derive whether a key change
+    /// requires a forced folder-size refresh.
+    @State private var lastLoadKey: InspectorLoadKey?
     @State private var isPlayingAudio = false
     @State private var audioPlayer: AVPlayer?
 
@@ -68,6 +72,7 @@ public struct InspectorView: View {
         currentDirectoryFolderCount: Int = 0,
         currentDirectoryFileCount: Int = 0,
         selectedCount: Int,
+        refreshEpoch: UInt64 = 0,
         router: VFSRouter = .shared,
         onCopyAbsolutePath: @escaping (FileURI) -> Void,
         onOpenInNewTab: @escaping (FileURI) -> Void,
@@ -81,6 +86,7 @@ public struct InspectorView: View {
         self.currentDirectoryFolderCount = currentDirectoryFolderCount
         self.currentDirectoryFileCount = currentDirectoryFileCount
         self.selectedCount = selectedCount
+        self.refreshEpoch = refreshEpoch
         self.router = router
         self.onCopyAbsolutePath = onCopyAbsolutePath
         self.onOpenInNewTab = onOpenInNewTab
@@ -88,6 +94,12 @@ public struct InspectorView: View {
         self.onToggleTag = onToggleTag
         self.onOpenArchiveOrFolder = onOpenArchiveOrFolder
         self.onToast = onToast
+    }
+
+    /// Full load identity: selection, current directory, same-URI content fingerprint, and pane
+    /// refresh epoch. Any change re-runs `.task(id:)` and opens a new request generation.
+    private var loadKey: InspectorLoadKey {
+        InspectorLoadKey(item: item, directoryURI: currentDirectoryURI, refreshEpoch: refreshEpoch)
     }
 
     public var body: some View {
@@ -136,30 +148,55 @@ public struct InspectorView: View {
                 .frame(width: 0.5)
         }
         .animation(FolioMotion.smoothFade, value: item?.uri ?? currentDirectoryURI)
-        .task(id: InspectorLoadKey(selectedURI: item?.uri, directoryURI: currentDirectoryURI)) {
+        .task(id: loadKey) {
             stopAudioPlayback()
             directorySizeTask?.cancel()
             directorySizeTask = nil
+
+            let key = loadKey
+            let previousKey = lastLoadKey
+            let wasDirectorySizeActive = computedDirectorySize != nil || isComputingDirectorySize
+            let directive = key.refreshDirective(
+                comparedTo: previousKey,
+                wasDirectorySizeActive: wasDirectorySizeActive
+            )
+            lastLoadKey = key
+
+            // New selection/directory/refresh generation: every result carrying an older token is
+            // stale, including results for the same URI started before a refresh epoch bump.
+            let token = requestGate.begin(selectedURI: key.selectedURI, directoryURI: key.directoryURI)
             sha256Hash = nil
             isComputingHash = false
             computedFolderSize = nil
             isComputingFolderSize = false
             computedDirectorySize = nil
             isComputingDirectorySize = false
+            currentDirectoryItem = nil
 
             if let item {
-                currentDirectoryItem = nil
-                await loadPreview(for: item)
-                await loadFolderSizeIfNeeded(for: item)
+                await loadPreview(for: item, token: token)
+                guard isCurrent(token) else { return }
+                await loadFolderSizeIfNeeded(
+                    for: item,
+                    token: token,
+                    forceRefresh: directive.forceSizeRefresh
+                )
             } else {
                 previewContent = .idle
-                await loadCurrentDirectoryMetadata(for: currentDirectoryURI)
+                await loadCurrentDirectoryMetadata(
+                    for: currentDirectoryURI,
+                    token: token,
+                    forceRefresh: directive.forceSizeRefresh,
+                    recomputeDirectorySize: directive.recomputeDirectorySize
+                )
             }
         }
         .onDisappear {
             stopAudioPlayback()
             directorySizeTask?.cancel()
             directorySizeTask = nil
+            // Invalidate in-flight results so nothing writes state while the inspector is away.
+            requestGate.invalidate()
         }
     }
 
@@ -863,7 +900,14 @@ public struct InspectorView: View {
 
     // MARK: - Async Loaders
 
-    private func loadPreview(for item: FileItem?) async {
+    /// True when `token` still belongs to the latest selection/directory generation. Every
+    /// async completion must pass this check before writing any `@State`.
+    private func isCurrent(_ token: InspectorRequestToken) -> Bool {
+        requestGate.isCurrent(token)
+    }
+
+    private func loadPreview(for item: FileItem?, token: InspectorRequestToken) async {
+        guard isCurrent(token), !Task.isCancelled else { return }
         guard let item else {
             previewContent = .idle
             return
@@ -906,7 +950,8 @@ public struct InspectorView: View {
                 return
             }
 
-            if Task.isCancelled { return }
+            // Materializing a remote file suspends; re-check before doing further work or writes.
+            guard isCurrent(token), !Task.isCancelled else { return }
 
             if imageExts.contains(ext) {
                 let loaded = await Task.detached(priority: .userInitiated) { () -> (NSImage, CGSize)? in
@@ -915,6 +960,7 @@ public struct InspectorView: View {
                     let pxSize = CGSize(width: rep?.pixelsWide ?? Int(img.size.width), height: rep?.pixelsHigh ?? Int(img.size.height))
                     return (img, pxSize)
                 }.value
+                guard isCurrent(token), !Task.isCancelled else { return }
                 if let (img, pxSize) = loaded {
                     previewContent = .image(img, pixelSize: pxSize)
                 } else {
@@ -924,6 +970,7 @@ public struct InspectorView: View {
                 let pages = await Task.detached(priority: .userInitiated) {
                     PDFDocument(url: localURL)?.pageCount ?? 0
                 }.value
+                guard isCurrent(token), !Task.isCancelled else { return }
                 if pages > 0 {
                     previewContent = .pdf(url: localURL, pageCount: pages)
                 } else {
@@ -931,9 +978,11 @@ public struct InspectorView: View {
                 }
             } else if markdownExts.contains(ext) {
                 let text = await readTextPrefix(url: localURL, maxBytes: 48 * 1024)
+                guard isCurrent(token), !Task.isCancelled else { return }
                 previewContent = .markdown(raw: text)
             } else if codeExts.contains(ext) || item.name.lowercased() == "dockerfile" || item.name.lowercased() == "makefile" {
                 let text = await readTextPrefix(url: localURL, maxBytes: 48 * 1024)
+                guard isCurrent(token), !Task.isCancelled else { return }
                 previewContent = .code(text: text, language: ext.isEmpty ? "text" : ext)
             } else if videoExts.contains(ext) || audioExts.contains(ext) {
                 let isVideo = videoExts.contains(ext)
@@ -943,6 +992,7 @@ public struct InspectorView: View {
                 if isVideo, let track = try? await asset.loadTracks(withMediaType: .video).first {
                     dims = try? await track.load(.naturalSize)
                 }
+                guard isCurrent(token), !Task.isCancelled else { return }
                 previewContent = .media(
                     url: localURL,
                     durationSeconds: duration.isFinite ? duration : 0,
@@ -953,23 +1003,42 @@ public struct InspectorView: View {
                 previewContent = .generic(symbol: FolioIcons.symbolName(for: item), subtitle: item.typeDescription)
             }
         } catch {
+            guard isCurrent(token), !Task.isCancelled else { return }
             previewContent = .generic(symbol: FolioIcons.symbolName(for: item), subtitle: item.typeDescription)
         }
     }
 
-    private func loadCurrentDirectoryMetadata(for uri: FileURI) async {
+    private func loadCurrentDirectoryMetadata(
+        for uri: FileURI,
+        token: InspectorRequestToken,
+        forceRefresh: Bool,
+        recomputeDirectorySize: Bool
+    ) async {
+        guard isCurrent(token), !Task.isCancelled else { return }
         if uri.isLocal, let localURL = uri.localFileURL {
             let loaded = await Task.detached(priority: .userInitiated) {
                 LocalFileProvider.buildFileItem(from: localURL)
             }.value
-            if Task.isCancelled { return }
+            guard isCurrent(token), !Task.isCancelled else { return }
             currentDirectoryItem = loaded
-            if let cached = await FolderSizeCalculator.shared.cachedSize(for: uri), !Task.isCancelled {
+
+            if recomputeDirectorySize {
+                // The refresh epoch changed while a directory size was displayed/computed for
+                // this directory: recompute with `forceRefresh` under the new token instead of
+                // clearing to the manual button or serving a stale cached value.
+                computeCurrentDirectorySize(forceRefresh: true, token: token)
+                return
+            }
+
+            // On a forced refresh the cached size must not be served; passing forceRefresh also
+            // evicts any stale entry so the next read recomputes.
+            if let cached = await FolderSizeCalculator.shared.cachedSize(for: uri, forceRefresh: forceRefresh) {
+                guard isCurrent(token), !Task.isCancelled else { return }
                 computedDirectorySize = cached
             }
         } else if uri.isArchive {
             let loaded = try? await router.metadata(for: uri)
-            if Task.isCancelled { return }
+            guard isCurrent(token), !Task.isCancelled else { return }
             currentDirectoryItem = loaded
         } else {
             currentDirectoryItem = nil
@@ -977,56 +1046,84 @@ public struct InspectorView: View {
     }
 
     private func refreshCurrentDirectoryLocalMetadata(for uri: FileURI) {
-        guard uri.isLocal, let localURL = uri.localFileURL else { return }
+        guard uri == currentDirectoryURI, uri.isLocal, let localURL = uri.localFileURL else { return }
         if let updated = LocalFileProvider.buildFileItem(from: localURL) {
             currentDirectoryItem = updated
         }
     }
 
-    private func computeCurrentDirectorySize() {
+    /// Computes the current directory's recursive size. Manual button invocations use the
+    /// current request token without forcing; a refresh-epoch change calls this with
+    /// `forceRefresh: true` and the new generation's token.
+    private func computeCurrentDirectorySize(
+        forceRefresh: Bool = false,
+        token: InspectorRequestToken? = nil
+    ) {
         let targetURI = currentDirectoryURI
-        guard targetURI.isLocal else { return }
+        guard targetURI.isLocal,
+              let token = token ?? requestGate.current,
+              token.directoryURI == targetURI else { return }
         directorySizeTask?.cancel()
         isComputingDirectorySize = true
         directorySizeTask = Task {
-            let computed = try? await FolderSizeCalculator.shared.size(for: targetURI)
+            let computed = try? await FolderSizeCalculator.shared.size(for: targetURI, forceRefresh: forceRefresh)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if self.currentDirectoryURI == targetURI {
-                    self.computedDirectorySize = computed
-                    self.isComputingDirectorySize = false
-                }
+                // Only apply/clear flags when this is still the active selection generation;
+                // a cancelled/deselected task must not flip the spinner of a newer selection.
+                guard self.requestGate.isCurrent(token) else { return }
+                self.computedDirectorySize = computed
+                self.isComputingDirectorySize = false
             }
         }
     }
 
-    private func loadFolderSizeIfNeeded(for item: FileItem?) async {
+    private func loadFolderSizeIfNeeded(
+        for item: FileItem?,
+        token: InspectorRequestToken,
+        forceRefresh: Bool
+    ) async {
+        guard isCurrent(token), !Task.isCancelled else { return }
         guard let item, item.isDirectory, item.uri.isLocal, item.size == nil else { return }
-        if let cached = await FolderSizeCalculator.shared.cachedSize(for: item.uri) {
+        // `forceRefresh` (epoch bump or same-URI size/mtime change) bypasses the cache entirely so
+        // deep in-place changes that did not touch the directory's own mtime are recomputed.
+        let cached: Int64? = forceRefresh
+            ? nil
+            : await FolderSizeCalculator.shared.cachedSize(for: item.uri)
+        if let cached {
+            guard isCurrent(token), !Task.isCancelled else { return }
             computedFolderSize = cached
             return
         }
+        guard isCurrent(token), !Task.isCancelled else { return }
         isComputingFolderSize = true
-        defer { isComputingFolderSize = false }
-        if let computed = try? await FolderSizeCalculator.shared.size(for: item.uri) {
+        let computed = try? await FolderSizeCalculator.shared.size(for: item.uri, forceRefresh: forceRefresh)
+        // Stale tasks return without touching `isComputingFolderSize`: the newer generation
+        // owns the flag (its prefix already reset it).
+        guard isCurrent(token), !Task.isCancelled else { return }
+        if let computed {
             computedFolderSize = computed
         }
+        isComputingFolderSize = false
     }
 
     private func computeSHA256(for item: FileItem) {
+        guard let token = requestGate.current,
+              token.selectedURI == item.uri,
+              token.directoryURI == currentDirectoryURI else { return }
         isComputingHash = true
         let targetURI = item.uri
         Task {
             do {
                 let digest = try await FileHashCalculator.sha256(for: targetURI, router: router)
                 await MainActor.run {
-                    if self.item?.uri == targetURI {
-                        self.sha256Hash = digest
-                        self.isComputingHash = false
-                    }
+                    guard self.item?.uri == targetURI, self.requestGate.isCurrent(token) else { return }
+                    self.sha256Hash = digest
+                    self.isComputingHash = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.item?.uri == targetURI, self.requestGate.isCurrent(token) else { return }
                     self.isComputingHash = false
                     self.onToast("计算 SHA-256 失败：\(error.localizedDescription)")
                 }

@@ -312,6 +312,31 @@ public final class ConflictResolver {
         return parent.appendingPathComponent(fallback, isDirectory: isDirectory)
     }
 
+    /// Throwing variant of `uniqueKeepBothURI` that uses a three-state existence probe.
+    /// A failed probe (timeout, auth error, network failure) aborts the search instead of being
+    /// mistaken for "name is free", so a conflicted name can never be silently overwritten.
+    public static func uniqueKeepBothURIThrowing(
+        for uri: FileURI,
+        isDirectory: Bool = false,
+        probe: (FileURI) async throws -> Bool
+    ) async throws -> FileURI {
+        let parent = uri.deletingLastPathComponent
+        let originalName = uri.lastPathComponent
+        let (stem, extSuffix) = splitStemAndExtension(name: originalName, isDirectory: isDirectory)
+
+        for counter in 2...10_000 {
+            let candidateName = "\(stem) \(counter)\(extSuffix)"
+            let candidateURI = parent.appendingPathComponent(candidateName, isDirectory: isDirectory)
+            let occupied = try await probe(candidateURI)
+            if !occupied {
+                return candidateURI
+            }
+        }
+
+        let fallback = "\(stem) \(UUID().uuidString.prefix(8))\(extSuffix)"
+        return parent.appendingPathComponent(fallback, isDirectory: isDirectory)
+    }
+
     nonisolated static func splitStemAndExtension(name: String, isDirectory: Bool) -> (stem: String, extWithDot: String) {
         if isDirectory {
             return (name, "")

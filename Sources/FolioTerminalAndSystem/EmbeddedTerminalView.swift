@@ -493,6 +493,9 @@ private final class FolioTerminalTextView: NSTextView {
 
     private func pasteFromClipboard() {
         guard let str = NSPasteboard.general.string(forType: .string), !str.isEmpty else { return }
+        // `sendInput` only enqueues into the bounded PTY write queue, which is drained
+        // asynchronously on its own serial queue: large pastes never block the main thread even
+        // when the foreground process is not currently reading its input.
         session?.sendInput(str)
     }
 

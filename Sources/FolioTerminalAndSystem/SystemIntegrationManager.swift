@@ -213,7 +213,37 @@ public final class SystemIntegrationManager {
     public static let shared = SystemIntegrationManager()
 
     /// Bundle identifier registered when Folio takes over macOS default folder viewing.
+    /// Kept as the fallback constant for source compatibility (and for CLI/test/non-.app runs where
+    /// `Bundle.main.bundleIdentifier` is unavailable).
     public static let folioBundleIdentifier = "com.folio.filemanager"
+
+    /// Resolves the bundle identifier of the running (or injected) app bundle so `NSFileViewer`
+    /// registration, LaunchServices lookups and update-bundle validation always agree with the
+    /// actual `CFBundleIdentifier` written by `scripts/build-app.sh` (including custom
+    /// `FOLIO_BUNDLE_ID` builds).
+    ///
+    /// Only real `.app` bundles are trusted. Under `swift test` the main bundle can be the
+    /// `*.xctest` bundle (whose `Contents/Info.plist` declares a non-nil `CFBundleIdentifier` such
+    /// as `filework.FolioTerminalAndSystemTests`), and CLI/dev executables are not `.app` bundles
+    /// at all; both must deterministically fall back to `folioBundleIdentifier`
+    /// (`com.folio.filemanager`) instead of leaking a test/runner identifier into system settings.
+    public static func resolvedBundleIdentifier(for bundle: Bundle = .main) -> String {
+        guard bundle.bundleURL.pathExtension.lowercased() == "app" else {
+            return folioBundleIdentifier
+        }
+        if let identifier = bundle.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !identifier.isEmpty {
+            return identifier
+        }
+        return folioBundleIdentifier
+    }
+
+    /// Bundle identifier of the currently running app (`Bundle.main`), with the
+    /// `folioBundleIdentifier` fallback for test/CLI/non-`.app` runs (and for test bundles whose
+    /// `Info.plist` is not a real `.app`).
+    public static var currentBundleIdentifier: String {
+        resolvedBundleIdentifier(for: .main)
+    }
 
     /// Deep-link URL directly to macOS Privacy & Security -> Full Disk Access.
     public static let fullDiskAccessSettingsURL = URL(
@@ -259,6 +289,11 @@ public final class SystemIntegrationManager {
     /// Directory where users can place arbitrary files to appear in the New File template menu.
     public let customTemplatesDirectory: URL
 
+    /// Bundle identifier used for every system integration write/read (`NSFileViewer`,
+    /// LaunchServices registration and stale-instance lookup). Resolved from the injected
+    /// `bundle`, falling back to `folioBundleIdentifier`.
+    public let bundleIdentifier: String
+
     @ObservationIgnored
     private let userDefaults: UserDefaults
 
@@ -267,6 +302,19 @@ public final class SystemIntegrationManager {
 
     @ObservationIgnored
     private let fullDiskAccessProbe: (@Sendable () -> FullDiskAccessStatus)?
+
+    /// Test seam: replaces `/usr/bin/defaults` invocations when provided.
+    @ObservationIgnored
+    private let defaultsCommandRunner: (([String]) -> (exitCode: Int32, stdout: String, stderr: String))?
+
+    /// Test seam: replaces the in-process `UserDefaults.standard.persistentDomain(forName: .globalDomain)`
+    /// read when provided (returning `nil` forces the `defaults read -g` fallback path).
+    @ObservationIgnored
+    private let globalDefaultsProvider: (() -> [String: Any]?)?
+
+    /// Test seam: replaces the real `lsregister -f` LaunchServices refresh when provided.
+    @ObservationIgnored
+    private let launchServicesRegistrar: ((URL) -> Void)?
 
     public static let builtInTemplates: [FileTemplate] = [
         FileTemplate(
@@ -317,11 +365,18 @@ public final class SystemIntegrationManager {
         userDefaults: UserDefaults = .standard,
         bundle: Bundle = .main,
         fullDiskAccessProbe: (@Sendable () -> FullDiskAccessStatus)? = nil,
-        currentIdentity: AppBinaryIdentity? = nil
+        currentIdentity: AppBinaryIdentity? = nil,
+        defaultsCommandRunner: (([String]) -> (exitCode: Int32, stdout: String, stderr: String))? = nil,
+        globalDefaultsProvider: (() -> [String: Any]?)? = nil,
+        launchServicesRegistrar: ((URL) -> Void)? = nil
     ) {
         self.userDefaults = userDefaults
         self.bundle = bundle
+        self.bundleIdentifier = Self.resolvedBundleIdentifier(for: bundle)
         self.fullDiskAccessProbe = fullDiskAccessProbe
+        self.defaultsCommandRunner = defaultsCommandRunner
+        self.globalDefaultsProvider = globalDefaultsProvider
+        self.launchServicesRegistrar = launchServicesRegistrar
         self.currentBinaryIdentity = currentIdentity ?? AppBinaryIdentity.resolve(for: bundle)
 
         if let customTemplatesDirectory {
@@ -347,12 +402,20 @@ public final class SystemIntegrationManager {
 
     // MARK: - NSFileViewer System Replacement
 
-    /// Checks whether global `NSFileViewer` is currently configured to `com.folio.filemanager`.
+    /// Checks whether global `NSFileViewer` is currently configured to this app's bundle identifier.
     public func refreshDefaultFileViewerStatus() {
-        let globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        // Note: an injected provider returning `nil` means "treat the global domain as unread /
+        // fall through to `defaults read`", so it must not be coalesced with `??` (a double
+        // optional would fall back to the real user domain instead).
+        let globalDomain: [String: Any]?
+        if let globalDefaultsProvider {
+            globalDomain = globalDefaultsProvider()
+        } else {
+            globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        }
         if let configured = globalDomain?["NSFileViewer"] as? String, !configured.isEmpty {
             currentFileViewerBundleID = configured
-            isDefaultFileViewer = (configured == Self.folioBundleIdentifier)
+            isDefaultFileViewer = (configured == bundleIdentifier)
             return
         }
 
@@ -361,16 +424,17 @@ public final class SystemIntegrationManager {
         if result.exitCode == 0 {
             let value = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             currentFileViewerBundleID = value.isEmpty ? nil : value
-            isDefaultFileViewer = (value == Self.folioBundleIdentifier)
+            isDefaultFileViewer = (value == bundleIdentifier)
         } else {
             currentFileViewerBundleID = nil
             isDefaultFileViewer = false
         }
     }
 
-    /// One-click sets Folio as the system-wide default `NSFileViewer` (`defaults write -g NSFileViewer -string com.folio.filemanager`).
+    /// One-click sets Folio as the system-wide default `NSFileViewer`
+    /// (`defaults write -g NSFileViewer -string <current bundle identifier>`).
     public func enableAsDefaultFileViewer() throws {
-        let result = runDefaults(["write", "-g", "NSFileViewer", "-string", Self.folioBundleIdentifier])
+        let result = runDefaults(["write", "-g", "NSFileViewer", "-string", bundleIdentifier])
         guard result.exitCode == 0 else {
             throw SystemIntegrationError.commandFailed(result.stderr.isEmpty ? "无法写入 NSFileViewer" : result.stderr)
         }
@@ -583,7 +647,7 @@ public final class SystemIntegrationManager {
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let currentApp = NSRunningApplication.current
         let running = NSRunningApplication.runningApplications(
-            withBundleIdentifier: Self.folioBundleIdentifier
+            withBundleIdentifier: bundleIdentifier
         )
         let fm = FileManager.default
         let snapshots = running.map { app in
@@ -647,7 +711,7 @@ public final class SystemIntegrationManager {
         }
     }
 
-    internal static func buildRelaunchScript(targetPID: Int32, appPath: String) -> String {
+    nonisolated internal static func buildRelaunchScript(targetPID: Int32, appPath: String) -> String {
         let quotedPath = "'" + appPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
         return """
         #!/bin/bash
@@ -992,7 +1056,11 @@ public final class SystemIntegrationManager {
     }
 
     private func registerCurrentAppBundleWithLaunchServices() {
-        let bundleURL = Bundle.main.bundleURL
+        let bundleURL = bundle.bundleURL
+        if let launchServicesRegistrar {
+            launchServicesRegistrar(bundleURL)
+            return
+        }
         guard bundleURL.pathExtension.lowercased() == "app" else { return }
         let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
         guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else { return }
@@ -1007,6 +1075,9 @@ public final class SystemIntegrationManager {
     }
 
     private func runDefaults(_ arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+        if let defaultsCommandRunner {
+            return defaultsCommandRunner(arguments)
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
         process.arguments = arguments

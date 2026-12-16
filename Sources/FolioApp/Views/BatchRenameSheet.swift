@@ -16,6 +16,11 @@ public struct BatchRenameSheet: View {
     @State private var plan: BatchRenamePlan
     @State private var isExecuting = false
     @State private var executionError: String?
+    @State private var sequenceRangeError: String?
+
+    /// Sane bounds for user-entered sequence start/step values. This keeps interactive input far
+    /// away from `Int` overflow; the engine additionally guards programmatic specs against overflow.
+    private static let sequenceValueLimit = 1_000_000_000
 
     public init(
         items: [FileItem],
@@ -113,23 +118,32 @@ public struct BatchRenameSheet: View {
                         }
                     }
                     .frame(width: 170)
+                    .onChange(of: spec.sequence.placement) { _, newPlacement in
+                        if newPlacement == .none {
+                            sequenceRangeError = nil
+                        }
+                    }
 
                     if spec.sequence.placement != .none {
                         HStack(spacing: 4) {
                             Text("起始")
-                            TextField("", value: $spec.sequence.start, format: .number)
+                            TextField("", value: startBinding, format: .number)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 48)
                         }
                         HStack(spacing: 4) {
                             Text("步长")
-                            TextField("", value: $spec.sequence.step, format: .number)
+                            TextField("", value: stepBinding, format: .number)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 44)
                         }
                         HStack(spacing: 4) {
                             Text("位数")
-                            Stepper("\(spec.sequence.padding)", value: $spec.sequence.padding, in: 1...8)
+                            Stepper(
+                                "\(spec.sequence.padding)",
+                                value: $spec.sequence.padding,
+                                in: SequenceOptions.paddingRange
+                            )
                                 .frame(width: 78)
                         }
                         HStack(spacing: 4) {
@@ -141,6 +155,12 @@ public struct BatchRenameSheet: View {
                     }
                 }
                 .font(.system(size: 11.5))
+
+                if let sequenceRangeError, spec.sequence.placement != .none {
+                    Text(sequenceRangeError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(FolioColors.gitDeleted)
+                }
 
                 // Token Quick Insert Buttons
                 HStack(spacing: 6) {
@@ -194,6 +214,12 @@ public struct BatchRenameSheet: View {
 
             if let regexErr = plan.regexValidationError {
                 Text("正则表达式语法错误：\(regexErr)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(FolioColors.gitDeleted)
+            }
+
+            if let overflowMessage = plan.sequenceOverflowMessage {
+                Text("序号溢出：\(overflowMessage)")
                     .font(.system(size: 11.5))
                     .foregroundStyle(FolioColors.gitDeleted)
             }
@@ -267,6 +293,7 @@ public struct BatchRenameSheet: View {
             HStack {
                 Button("重置规则") {
                     spec = BatchRenameSpec()
+                    sequenceRangeError = nil
                 }
                 Spacer()
                 Button("取消") {
@@ -310,6 +337,38 @@ public struct BatchRenameSheet: View {
                 .font(FolioTypography.monoPath(12))
         }
         .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Sequence Input Validation
+
+    private var startBinding: Binding<Int> {
+        Binding(
+            get: { spec.sequence.start },
+            set: { newValue in
+                let clamped = Self.clampSequenceValue(newValue)
+                spec.sequence.start = clamped
+                sequenceRangeError = clamped == newValue
+                    ? nil
+                    : "起始值需在 -1,000,000,000 ~ 1,000,000,000 之间，已自动调整为 \(clamped)"
+            }
+        )
+    }
+
+    private var stepBinding: Binding<Int> {
+        Binding(
+            get: { spec.sequence.step },
+            set: { newValue in
+                let clamped = Self.clampSequenceValue(newValue)
+                spec.sequence.step = clamped
+                sequenceRangeError = clamped == newValue
+                    ? nil
+                    : "步长需在 -1,000,000,000 ~ 1,000,000,000 之间，已自动调整为 \(clamped)"
+            }
+        )
+    }
+
+    private static func clampSequenceValue(_ value: Int) -> Int {
+        min(max(value, -sequenceValueLimit), sequenceValueLimit)
     }
 
     private func applyRename() {

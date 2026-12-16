@@ -114,15 +114,31 @@ public struct TransferQueuePopover: View {
 
                 Spacer(minLength: 4)
 
-                Button(job.status.isPaused ? "继续" : "暂停") {
-                    engine.togglePause(jobID: job.id)
+                if job.isPausable {
+                    Button(job.status.isPaused ? "继续" : "暂停") {
+                        engine.togglePause(jobID: job.id)
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(FolioColors.accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(FolioColors.accentSoft))
+                    .buttonStyle(.plain)
+                } else {
+                    // Subprocess-backed compress / non-ZIP extract cannot be suspended; show a
+                    // non-interactive affordance instead of a pause button that would do nothing.
+                    HStack(spacing: 3) {
+                        Image(systemName: "pause.circle")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text("不可暂停")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(FolioColors.textTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(FolioColors.hover.opacity(0.6)))
+                    .help("外部压缩/解压进程不支持暂停，可随时取消")
                 }
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(FolioColors.accent)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(FolioColors.accentSoft))
-                .buttonStyle(.plain)
 
                 Button {
                     engine.cancel(jobID: job.id)
@@ -162,7 +178,7 @@ public struct TransferQueuePopover: View {
                         .truncationMode(.middle)
                 }
                 Spacer()
-                if job.status.isPaused {
+                if job.status.isPaused, job.isPausable {
                     Text("已暂停")
                 } else if job.status == .waitingForConflict {
                     Text("等待冲突确认")
@@ -212,7 +228,8 @@ public struct TransferQueuePopover: View {
 
             if case .completed = job.status {
                 Button {
-                    onRevealDestination(job.destinationDirectory)
+                    // Prefer the actual committed destination (auto-uniqued on conflict).
+                    onRevealDestination(job.resultingDestinations.first ?? job.destinationDirectory)
                 } label: {
                     Image(systemName: "arrow.right.circle")
                         .font(.system(size: 12))

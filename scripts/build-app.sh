@@ -1,6 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Build and sign Folio.app (non-sandboxed macOS app bundle).
+#
+# Usage:
+#   ./scripts/build-app.sh [debug|release]
+#
+# Optional environment variables:
+#   FOLIO_VERSION               App marketing version (default: 1.4.1)
+#   FOLIO_BUILD                 App build number (default: 9)
+#   FOLIO_BUNDLE_ID             CFBundleIdentifier (default: com.folio.filemanager)
+#   FOLIO_GITHUB_REPO           GitHub owner/repo for in-app updater (default: 15674852801/Folio)
+#   FOLIO_ARCH                  Build architecture: native arch (default), arm64, x86_64, or universal
+#   FOLIO_SIGN_IDENTITY         "auto" (default), "-" (force ad-hoc), or an explicit codesign identity
+#                               In "auto" mode:
+#                                 - release builds automatically use the first valid "Developer ID Application:" cert
+#                                   (falling back to ad-hoc unless FOLIO_REQUIRE_DEVELOPER_ID=1)
+#                                 - debug builds use ad-hoc ("-") for fast local iteration
+#                               An explicit identity is verified against the Keychain
+#                               (`security find-identity -v -p codesigning`) before building;
+#                               missing/invalid identities fail fast.
+#   FOLIO_TEAM_ID               Optional Team ID filter when auto-detecting Developer ID cert (e.g. Z977ZC8MXN)
+#   FOLIO_REQUIRE_DEVELOPER_ID  Set to 1 to fail if no Developer ID Application certificate is installed
+#   FOLIO_ENTITLEMENTS          Path to entitlements plist (default: scripts/Folio.entitlements)
+#   FOLIO_SKIP_LSREGISTER       Set to 1 to skip LaunchServices registration (used during release packaging)
+#   FOLIO_SECURITY_BIN          Optional override for `security` (default: /usr/bin/security)
+#   FOLIO_APP_BUNDLE_PATH       Output `.app` bundle path (default: build/Folio.app under the repo
+#                               root). Must be an absolute '<name>.app' path; an existing target
+#                               is only replaced when it is a verified Folio bundle (matching
+#                               CFBundleIdentifier/CFBundleExecutable). Symlinks, ordinary/other
+#                               directories, `/`, `$HOME`, and the repo root are rejected before
+#                               compiling and re-checked immediately before removal.
+#                               package-release.sh passes an isolated per-invocation temp path so
+#                               concurrent arm64/x86_64 packaging never shares a bundle.
+#   FOLIO_SWIFT_BIN / FOLIO_ICONUTIL_BIN / FOLIO_CODESIGN_BIN / FOLIO_XATTR_BIN
+#                               Optional tool path overrides for build/test harnesses
+#                               (defaults: real macOS toolchain tools)
+#   FOLIO_PLISTBUDDY_BIN        Plist reader used to verify an existing bundle
+#                               (default: /usr/libexec/PlistBuddy; FOLIO_PLUTIL_BIN fallback)
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_CONFIG="${1:-debug}"
 if [[ "$BUILD_CONFIG" != "debug" && "$BUILD_CONFIG" != "release" ]]; then
@@ -8,24 +46,153 @@ if [[ "$BUILD_CONFIG" != "debug" && "$BUILD_CONFIG" != "release" ]]; then
   exit 1
 fi
 
-export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
-SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
+HOST_ARCH="$(/usr/bin/uname -m)"
+TARGET_ARCH="${FOLIO_ARCH:-$HOST_ARCH}"
+case "$TARGET_ARCH" in
+  arm64|x86_64|universal) ;;
+  *)
+    echo "ERROR: Unsupported FOLIO_ARCH '$TARGET_ARCH' (expected arm64, x86_64, or universal)" >&2
+    exit 1
+    ;;
+esac
+
+# shellcheck source=lib/signing.sh
+source "$ROOT_DIR/scripts/lib/signing.sh"
+# shellcheck source=lib/release-artifacts.sh
+source "$ROOT_DIR/scripts/lib/release-artifacts.sh"
 
 APP_NAME="Folio"
-BUNDLE_ID="com.folio.filemanager"
-FOLIO_VERSION="${FOLIO_VERSION:-1.4.0}"
-FOLIO_BUILD="${FOLIO_BUILD:-8}"
+BUNDLE_ID="${FOLIO_BUNDLE_ID:-com.folio.filemanager}"
+FOLIO_VERSION="${FOLIO_VERSION:-1.4.1}"
+FOLIO_BUILD="${FOLIO_BUILD:-9}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
-APP_BUNDLE="$ROOT_DIR/build/${APP_NAME}.app"
+ENTITLEMENTS_PATH="${FOLIO_ENTITLEMENTS:-$ROOT_DIR/scripts/Folio.entitlements}"
+SIGN_IDENTITY_REQ="${FOLIO_SIGN_IDENTITY:-auto}"
+REQUIRE_DEVELOPER_ID="${FOLIO_REQUIRE_DEVELOPER_ID:-0}"
+
+APP_BUNDLE="${FOLIO_APP_BUNDLE_PATH:-$ROOT_DIR/build/${APP_NAME}.app}"
+PLUTIL_BIN="${FOLIO_PLUTIL_BIN:-/usr/bin/plutil}"
+ICONUTIL_BIN="${FOLIO_ICONUTIL_BIN:-/usr/bin/iconutil}"
+CODESIGN_BIN="${FOLIO_CODESIGN_BIN:-/usr/bin/codesign}"
+XATTR_BIN="${FOLIO_XATTR_BIN:-/usr/bin/xattr}"
+
+# Fail fast before any compile or destructive operation: never `rm -rf` an arbitrary directory or
+# a non-Folio `.app` supplied via FOLIO_APP_BUNDLE_PATH.
+if ! folio_validate_app_bundle_path "$APP_BUNDLE" "$BUNDLE_ID" "$APP_NAME" "$ROOT_DIR"; then
+  exit 1
+fi
+
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "==> Building FolioApp ($BUILD_CONFIG, v${FOLIO_VERSION} build ${FOLIO_BUILD}) via CommandLineTools Swift..."
-cd "$ROOT_DIR"
-"$SWIFT_BIN" build -c "$BUILD_CONFIG" --product FolioApp
+# Resolve signing identity up front (verified against the Keychain) so missing/invalid
+# identities fail fast before compiling.
+RESOLVED_SIGN_IDENTITY="-"
+SIGNING_MODE="ad-hoc"
 
-BIN_DIR="$("$SWIFT_BIN" build -c "$BUILD_CONFIG" --show-bin-path)"
+if [[ "$SIGN_IDENTITY_REQ" == "-" ]]; then
+  if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+    echo "ERROR: FOLIO_REQUIRE_DEVELOPER_ID=1 conflicts with FOLIO_SIGN_IDENTITY='-'." >&2
+    exit 1
+  fi
+  RESOLVED_SIGN_IDENTITY="-"
+  SIGNING_MODE="ad-hoc"
+elif [[ "$SIGN_IDENTITY_REQ" == "auto" ]]; then
+  if [[ "$BUILD_CONFIG" == "release" || "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+    DETECTED_DEV_ID="$(folio_find_developer_id_identity "${FOLIO_TEAM_ID:-}")"
+    if [[ -n "$DETECTED_DEV_ID" ]]; then
+      RESOLVED_SIGN_IDENTITY="$DETECTED_DEV_ID"
+      SIGNING_MODE="developer-id"
+    elif [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+      echo "ERROR: No 'Developer ID Application' certificate found in Keychain." >&2
+      echo "       Run './scripts/check-signing.sh' for setup instructions." >&2
+      exit 1
+    else
+      echo "==> Warning: No 'Developer ID Application' certificate found; falling back to ad-hoc signature."
+      RESOLVED_SIGN_IDENTITY="-"
+      SIGNING_MODE="ad-hoc"
+    fi
+  else
+    RESOLVED_SIGN_IDENTITY="-"
+    SIGNING_MODE="ad-hoc"
+  fi
+else
+  # Explicit FOLIO_SIGN_IDENTITY: verify it actually exists and is valid in the Keychain.
+  if folio_verify_explicit_identity "$SIGN_IDENTITY_REQ"; then
+    RESOLVED_SIGN_IDENTITY="$FOLIO_IDENTITY_CN"
+    SIGNING_MODE="developer-id"
+  else
+    case "$FOLIO_IDENTITY_STATUS" in
+      not-developer-id)
+        if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+          echo "ERROR: FOLIO_REQUIRE_DEVELOPER_ID=1 requires a 'Developer ID Application' identity, got: $SIGN_IDENTITY_REQ" >&2
+          exit 1
+        fi
+        RESOLVED_SIGN_IDENTITY="${FOLIO_IDENTITY_CN:-$SIGN_IDENTITY_REQ}"
+        SIGNING_MODE="custom"
+        ;;
+      invalid)
+        echo "ERROR: FOLIO_SIGN_IDENTITY exists in Keychain but is not valid (untrusted or expired): $SIGN_IDENTITY_REQ" >&2
+        echo "       Run './scripts/check-signing.sh' for setup instructions." >&2
+        exit 1
+        ;;
+      *)
+        echo "ERROR: FOLIO_SIGN_IDENTITY not found in Keychain (security find-identity -v -p codesigning): $SIGN_IDENTITY_REQ" >&2
+        echo "       Run './scripts/check-signing.sh' for setup instructions." >&2
+        exit 1
+        ;;
+    esac
+  fi
+fi
+
+if [[ "$SIGNING_MODE" != "ad-hoc" ]]; then
+  if [[ ! -f "$ENTITLEMENTS_PATH" ]]; then
+    echo "ERROR: Entitlements file not found at $ENTITLEMENTS_PATH" >&2
+    exit 1
+  fi
+  "$PLUTIL_BIN" -lint "$ENTITLEMENTS_PATH" >/dev/null
+fi
+
+# Resolve Swift toolchain (prefer CommandLineTools Swift where present; keep DEVELOPER_DIR scoped to swift calls
+# so codesign / xcrun / Xcode tooling remain unaffected).
+SWIFT_DEVELOPER_DIR=""
+SWIFT_BIN=""
+if [[ -n "${FOLIO_SWIFT_BIN:-}" ]]; then
+  SWIFT_BIN="$FOLIO_SWIFT_BIN"
+elif [[ -x "/Library/Developer/CommandLineTools/usr/bin/swift" ]]; then
+  SWIFT_DEVELOPER_DIR="/Library/Developer/CommandLineTools"
+  SWIFT_BIN="/Library/Developer/CommandLineTools/usr/bin/swift"
+else
+  SWIFT_BIN="$(/usr/bin/xcrun --find swift 2>/dev/null || command -v swift || true)"
+fi
+if [[ -z "$SWIFT_BIN" || ! -x "$SWIFT_BIN" ]]; then
+  echo "ERROR: Swift toolchain not found. Install Xcode or Command Line Tools." >&2
+  exit 1
+fi
+
+run_swift() {
+  if [[ -n "$SWIFT_DEVELOPER_DIR" ]]; then
+    DEVELOPER_DIR="$SWIFT_DEVELOPER_DIR" "$SWIFT_BIN" "$@"
+  else
+    "$SWIFT_BIN" "$@"
+  fi
+}
+
+echo "==> Building FolioApp ($BUILD_CONFIG, v${FOLIO_VERSION} build ${FOLIO_BUILD}, arch=${TARGET_ARCH})..."
+cd "$ROOT_DIR"
+
+if [[ "$TARGET_ARCH" == "universal" ]]; then
+  run_swift build -c "$BUILD_CONFIG" --arch arm64 --arch x86_64 --product FolioApp
+  BIN_DIR="$(run_swift build -c "$BUILD_CONFIG" --arch arm64 --arch x86_64 --show-bin-path)"
+elif [[ "$TARGET_ARCH" != "$HOST_ARCH" ]]; then
+  run_swift build -c "$BUILD_CONFIG" --arch "$TARGET_ARCH" --product FolioApp
+  BIN_DIR="$(run_swift build -c "$BUILD_CONFIG" --arch "$TARGET_ARCH" --show-bin-path)"
+else
+  run_swift build -c "$BUILD_CONFIG" --product FolioApp
+  BIN_DIR="$(run_swift build -c "$BUILD_CONFIG" --show-bin-path)"
+fi
+
 EXECUTABLE_SRC="$BIN_DIR/FolioApp"
 if [[ ! -f "$EXECUTABLE_SRC" ]]; then
   echo "ERROR: Built executable not found at $EXECUTABLE_SRC" >&2
@@ -33,6 +200,12 @@ if [[ ! -f "$EXECUTABLE_SRC" ]]; then
 fi
 
 echo "==> Assembling non-sandboxed app bundle at $APP_BUNDLE..."
+# Defensive re-check immediately before the only `rm -rf` of the bundle: an invalid target that
+# appeared during compilation must never be deleted.
+if ! folio_validate_app_bundle_path "$APP_BUNDLE" "$BUNDLE_ID" "$APP_NAME" "$ROOT_DIR"; then
+  exit 1
+fi
+mkdir -p "$(dirname "$APP_BUNDLE")"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
@@ -168,8 +341,8 @@ for (px, filename) in sizes {
 SWIFT
 
 echo "==> Generating AppIcon.icns..."
-"$SWIFT_BIN" "$ICON_TMP/gen_icon.swift" "$ICONSET_DIR"
-/usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+run_swift "$ICON_TMP/gen_icon.swift" "$ICONSET_DIR"
+"$ICONUTIL_BIN" -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 
 echo "==> Writing Info.plist..."
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -271,9 +444,36 @@ EOF
 
 echo -n "APPL????" > "$CONTENTS_DIR/PkgInfo"
 
-if command -v codesign >/dev/null 2>&1; then
+# Strip Finder/provenance extended attributes so codesign never fails with "resource fork / detritus not allowed"
+"$XATTR_BIN" -cr "$APP_BUNDLE" 2>/dev/null || true
+
+if [[ "$SIGNING_MODE" == "ad-hoc" ]]; then
   echo "==> Applying ad-hoc code signature (non-sandboxed)..."
-  codesign --force --deep --sign - "$APP_BUNDLE" 2>&1 || true
+  "$CODESIGN_BIN" --force --deep --sign - "$APP_BUNDLE"
+else
+  echo "==> Signing Folio.app with Hardened Runtime & secure timestamp..."
+  echo "    Identity:     $RESOLVED_SIGN_IDENTITY"
+  echo "    Entitlements: $ENTITLEMENTS_PATH"
+  # Sign inside-out (executable first, then bundle) per Apple notarization best practices
+  "$CODESIGN_BIN" --force --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS_PATH" \
+    --sign "$RESOLVED_SIGN_IDENTITY" \
+    "$MACOS_DIR/$APP_NAME"
+  "$CODESIGN_BIN" --force --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS_PATH" \
+    --sign "$RESOLVED_SIGN_IDENTITY" \
+    "$APP_BUNDLE"
+fi
+
+echo "==> Verifying code signature..."
+"$CODESIGN_BIN" --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+if [[ "$SIGNING_MODE" != "ad-hoc" ]]; then
+  SIGN_INFO="$("$CODESIGN_BIN" -dv --verbose=2 "$APP_BUNDLE" 2>&1)"
+  if ! printf '%s\n' "$SIGN_INFO" | /usr/bin/grep -q "runtime"; then
+    echo "ERROR: Hardened Runtime flag not found on signed bundle!" >&2
+    printf '%s\n' "$SIGN_INFO" >&2
+    exit 1
+  fi
 fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -282,4 +482,4 @@ if [[ "${FOLIO_SKIP_LSREGISTER:-0}" != "1" && -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
-echo "==> Done! App bundle created at: $APP_BUNDLE"
+echo "==> Done! App bundle created at: $APP_BUNDLE (signing: $SIGNING_MODE)"

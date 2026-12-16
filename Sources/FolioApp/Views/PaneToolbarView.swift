@@ -20,6 +20,10 @@ public struct PaneToolbarView: View {
     public let isListMode: Bool
     public let showTreeGuides: Bool
     public let groupByKind: Bool
+    /// Manual filename-encoding override for the archive currently being browsed (`.auto` by
+    /// default). Only rendered when `currentURI.isArchive` and `onChangeArchiveEncoding` is set.
+    public let archiveEncoding: ArchiveFilenameEncodingOverride?
+    public let onChangeArchiveEncoding: ((ArchiveFilenameEncodingOverride) -> Void)?
     public let onExpandAll: () -> Void
     public let onCollapseAll: () -> Void
     public let onToggleTreeGuides: () -> Void
@@ -49,6 +53,8 @@ public struct PaneToolbarView: View {
         isListMode: Bool = false,
         showTreeGuides: Bool = true,
         groupByKind: Bool = true,
+        archiveEncoding: ArchiveFilenameEncodingOverride? = nil,
+        onChangeArchiveEncoding: ((ArchiveFilenameEncodingOverride) -> Void)? = nil,
         onExpandAll: @escaping () -> Void = {},
         onCollapseAll: @escaping () -> Void = {},
         onToggleTreeGuides: @escaping () -> Void = {},
@@ -68,6 +74,8 @@ public struct PaneToolbarView: View {
         self.isListMode = isListMode
         self.showTreeGuides = showTreeGuides
         self.groupByKind = groupByKind
+        self.archiveEncoding = archiveEncoding
+        self.onChangeArchiveEncoding = onChangeArchiveEncoding
         self.onExpandAll = onExpandAll
         self.onCollapseAll = onCollapseAll
         self.onToggleTreeGuides = onToggleTreeGuides
@@ -210,6 +218,13 @@ public struct PaneToolbarView: View {
                 .buttonStyle(ToolbarIconButtonStyle(isActive: false, horizontalPadding: iconPadX, verticalPadding: 4, cornerRadius: 6, isCapsule: false))
                 .help("前往路径 / 定位文件 (⌘⇧G)")
 
+                if currentURI.isArchive, let onChangeArchiveEncoding {
+                    archiveEncodingMenu(
+                        current: archiveEncoding ?? .auto,
+                        onChange: onChangeArchiveEncoding
+                    )
+                }
+
                 searchFilterCapsule
             }
             .fixedSize(horizontal: true, vertical: false)
@@ -307,6 +322,50 @@ public struct PaneToolbarView: View {
     }
 
     // MARK: - Git Pill & Filter / Spotlight Capsule
+
+    /// Compact menu to override the filename encoding used to decode this archive's member names.
+    /// Lives in the right-hand control cluster so it stays available in narrow dual-pane toolbars
+    /// without stealing width from the folder title.
+    private func archiveEncodingMenu(
+        current: ArchiveFilenameEncodingOverride,
+        onChange: @escaping (ArchiveFilenameEncodingOverride) -> Void
+    ) -> some View {
+        Menu {
+            ForEach(ArchiveFilenameEncodingOverride.allCases) { option in
+                Button {
+                    onActivatePane()
+                    onChange(option)
+                } label: {
+                    if option == current {
+                        Label(option.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(option.displayName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "textformat.abc")
+                    .font(.system(size: 10.5, weight: .medium))
+                Text(current.shortDisplayName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(current == .auto ? FolioColors.textSecondary : FolioColors.accent)
+            .padding(.horizontal, isDualPane ? 4.5 : 5.5)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(current == .auto ? Color.clear : FolioColors.accentSoft)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("归档文件名编码：\(current.displayName)（文件名乱码时可手动切换）")
+    }
 
     private func gitBranchPill(_ git: GitRepoSummary) -> some View {
         HStack(spacing: 3.5) {

@@ -316,6 +316,18 @@ private struct SystemIntegrationSettingsTab: View {
     @State private var statusAlertMessage: String?
     @State private var showLocalPermissionGuide = false
 
+    /// Objective inline permission hint shared with `PostUpdatePermissionSheet`'s detected-state
+    /// vocabulary. `SettingsView` never hardcodes a specific upgrade path or promises future
+    /// authorization persistence; ad-hoc vs Developer ID builds and recorded version changes are
+    /// reflected by `PostUpdatePermissionSettingsHint`.
+    private var permissionSettingsHint: PostUpdatePermissionSettingsHint {
+        PostUpdatePermissionSettingsHint.make(
+            prompt: systemIntegration.makeCurrentPermissionGuidePrompt(),
+            isAdHocSigned: systemIntegration.isCurrentBundleAdHocSigned,
+            needsAttention: systemIntegration.needsPostUpdatePermissionAttention
+        )
+    }
+
     var body: some View {
         Form {
             Section("替代系统默认文件查看器 (NSFileViewer)") {
@@ -339,7 +351,7 @@ private struct SystemIntegrationSettingsTab: View {
                     Button("一键设为默认文件管理器") {
                         do {
                             try systemIntegration.enableAsDefaultFileViewer()
-                            statusAlertMessage = "已写入 NSFileViewer = com.folio.filemanager（重启相关应用后即刻生效）"
+                            statusAlertMessage = "已写入 NSFileViewer = \(workspace.systemIntegration.bundleIdentifier)（重启相关应用后即刻生效）"
                         } catch {
                             statusAlertMessage = error.localizedDescription
                         }
@@ -399,10 +411,10 @@ private struct SystemIntegrationSettingsTab: View {
                             .font(.system(size: 13.5))
                             .foregroundStyle(FolioColors.gitModified)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("检测到更新后旧权限已失效")
+                            Text(permissionSettingsHint.title)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(FolioColors.textPrimary)
-                            Text("开源未公证版升级后，请在系统设置中先选中旧 Folio 点「−」删除，再点「+」重新添加当前应用。")
+                            Text(permissionSettingsHint.detail)
                                 .font(.system(size: 11))
                                 .foregroundStyle(FolioColors.textSecondary)
                         }
@@ -423,9 +435,14 @@ private struct SystemIntegrationSettingsTab: View {
                     )
                 } else if !systemIntegration.hasFullDiskAccess {
                     HStack(alignment: .center, spacing: 8) {
-                        Text("提示：若系统设置中 Folio 开关已开启但此处仍显示未授权（常见于更新版本后），请先选中 Folio 点「−」移除，再点「+」重新添加。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(FolioColors.textSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(permissionSettingsHint.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(FolioColors.textPrimary)
+                            Text(permissionSettingsHint.detail)
+                                .font(.system(size: 11))
+                                .foregroundStyle(FolioColors.textSecondary)
+                        }
                         Spacer(minLength: 6)
                         Button("定位 Folio.app") {
                             _ = systemIntegration.revealCurrentAppInFinder()
@@ -637,7 +654,7 @@ private struct AboutAndUpdatesSettingsTab: View {
         }
         .formStyle(.grouped)
         .sheet(isPresented: $showLocalUpdateSheet) {
-            UpdateSheet(updateManager: updateManager)
+            UpdateSheet(updateManager: updateManager, workspace: workspace)
         }
     }
 

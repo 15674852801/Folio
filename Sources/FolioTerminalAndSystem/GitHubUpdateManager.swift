@@ -186,6 +186,7 @@ public enum GitHubUpdateError: LocalizedError, Sendable {
     case checksumMismatch(expected: String, actual: String)
     case extractionFailed(String)
     case invalidApplicationBundle(String)
+    case incompatibleExecutableArchitecture(executable: String, detected: String, expected: String)
     case installScriptFailed(String)
 
     public var errorDescription: String? {
@@ -200,6 +201,8 @@ public enum GitHubUpdateError: LocalizedError, Sendable {
             return "解压更新包失败：\(detail)"
         case .invalidApplicationBundle(let detail):
             return "更新包校验未通过：\(detail)"
+        case .incompatibleExecutableArchitecture(let executable, let detected, let expected):
+            return "更新包可执行文件架构校验失败：\(executable)（检测到：\(detected)；当前设备需要：\(expected) 架构），已中止替换，旧版本保持不变。"
         case .installScriptFailed(let detail):
             return "启动原地替换脚本失败：\(detail)"
         }
@@ -228,6 +231,17 @@ private struct RawGitHubReleaseDTO: Decodable {
         case htmlURL = "html_url"
         case assets
     }
+}
+
+/// Architecture marker parsed from a release asset filename.
+///
+/// - `arm64` / `aarch64` => arm64-only
+/// - `x86_64` / `x86-64` / `amd64` / `x64` / `intel` => x86_64-only
+/// - `universal` (or both an arm64 and an x86_64 marker) => universal (compatible with both)
+public enum UpdateAssetArchitecture: String, Sendable, Equatable {
+    case arm64
+    case x86_64
+    case universal
 }
 
 /// Parsed metadata for a GitHub Release with architecture-aware update asset selection.
@@ -265,11 +279,7 @@ public struct GitHubReleaseInfo: Identifiable, Hashable, Sendable {
     }
 
     public static var currentArchitecture: String {
-        #if arch(arm64)
-        return "arm64"
-        #else
-        return "x86_64"
-        #endif
+        RuntimeArchitecture.current.rawValue
     }
 
     /// Decodes a single GitHub Release JSON object.
@@ -334,13 +344,42 @@ public struct GitHubReleaseInfo: Identifiable, Hashable, Sendable {
         return standard.date(from: string)
     }
 
-    /// Selects the highest-priority downloadable macOS package for automatic installation:
-    /// 1. `.zip` matching `architecture` (`arm64` / `x86_64`)
-    /// 2. `.zip` containing `universal`
-    /// 3. Any `.zip`
-    /// 4. `.dmg` matching `architecture`
-    /// 5. `.dmg` containing `universal`
-    /// 6. Any `.dmg`
+    /// Parses the architecture marker embedded in a release asset filename (case-insensitive).
+    /// Returns `nil` for architecture-neutral ("generic") assets.
+    ///
+    /// Markers: `arm64` / `aarch64` => `.arm64`; `x86_64` / `x86-64` / `amd64` / `x64` / `intel`
+    /// => `.x86_64`; `universal` (or both ARM and Intel markers) => `.universal`.
+    /// `x64` / `intel` only match as standalone tokens so e.g. `x86_64` is never misread and
+    /// unrelated words are not treated as architecture markers.
+    public static func assetArchitectureTag(for filename: String) -> UpdateAssetArchitecture? {
+        let lower = filename.lowercased()
+        let hasUniversal = lower.contains("universal")
+        let hasArm64 = lower.contains("arm64") || lower.contains("aarch64")
+        let hasX86_64 = lower.contains("x86_64")
+            || lower.contains("x86-64")
+            || lower.contains("amd64")
+            || containsStandaloneMarker(lower, marker: "x64")
+            || containsStandaloneMarker(lower, marker: "intel")
+
+        if hasUniversal { return .universal }
+        if hasArm64 && hasX86_64 { return .universal }
+        if hasArm64 { return .arm64 }
+        if hasX86_64 { return .x86_64 }
+        return nil
+    }
+
+    /// Selects the highest-priority downloadable macOS package for automatic installation.
+    ///
+    /// Policy (strict architecture safety):
+    /// - Assets explicitly tagged with an architecture are the only candidates when the release
+    ///   contains any architecture-tagged asset (generic assets are never used as a fallback then).
+    /// - Among tagged assets compatible with the host CPU, rank:
+    ///   arch-specific `.zip` > universal `.zip` > arch-specific `.dmg` > universal `.dmg`.
+    /// - If the release has architecture-tagged assets but none are compatible with the host CPU,
+    ///   returns `nil` so the updater surfaces the explicit "no compatible package" error instead
+    ///   of installing a wrong-architecture build.
+    /// - Only when the release has NO architecture-tagged assets at all, fall back to
+    ///   generic `.zip` > generic `.dmg`.
     public func selectPreferredUpdateAsset(
         architecture: String = Self.currentArchitecture
     ) -> GitHubReleaseAsset? {
@@ -348,24 +387,37 @@ public struct GitHubReleaseInfo: Identifiable, Hashable, Sendable {
         let zips = candidates.filter { $0.name.lowercased().hasSuffix(".zip") }
         let dmgs = candidates.filter { $0.name.lowercased().hasSuffix(".dmg") }
 
-        let targetArch = architecture.lowercased()
+        let tagged: [(asset: GitHubReleaseAsset, tag: UpdateAssetArchitecture)] = candidates.compactMap { asset in
+            guard let tag = Self.assetArchitectureTag(for: asset.name) else { return nil }
+            return (asset, tag)
+        }
 
-        if let match = zips.first(where: { Self.matchesArchitecture($0.name, architecture: targetArch) }) {
-            return match
+        // No architecture-tagged assets at all: generic fallback (ZIP > DMG).
+        if tagged.isEmpty {
+            return zips.first ?? dmgs.first
         }
-        if let match = zips.first(where: { $0.name.lowercased().contains("universal") }) {
-            return match
+
+        let host = RuntimeArchitecture(identifier: architecture)
+        let compatible = tagged.filter { Self.isCompatible(tag: $0.tag, host: host) }
+        guard !compatible.isEmpty else { return nil }
+
+        let hostMarker: UpdateAssetArchitecture? = host.map { $0 == .arm64 ? .arm64 : .x86_64 }
+        let compatibleZips = compatible.filter { $0.asset.name.lowercased().hasSuffix(".zip") }
+        let compatibleDMGs = compatible.filter { $0.asset.name.lowercased().hasSuffix(".dmg") }
+
+        if let hostMarker, let match = compatibleZips.first(where: { $0.tag == hostMarker }) {
+            return match.asset
         }
-        if let match = zips.first {
-            return match
+        if let match = compatibleZips.first(where: { $0.tag == .universal }) {
+            return match.asset
         }
-        if let match = dmgs.first(where: { Self.matchesArchitecture($0.name, architecture: targetArch) }) {
-            return match
+        if let hostMarker, let match = compatibleDMGs.first(where: { $0.tag == hostMarker }) {
+            return match.asset
         }
-        if let match = dmgs.first(where: { $0.name.lowercased().contains("universal") }) {
-            return match
+        if let match = compatibleDMGs.first(where: { $0.tag == .universal }) {
+            return match.asset
         }
-        return dmgs.first
+        return nil
     }
 
     /// Matches a checksum manifest asset (`SHA256SUMS.txt`, `checksums.txt`, or `*sha256*.txt`).
@@ -380,16 +432,26 @@ public struct GitHubReleaseInfo: Identifiable, Hashable, Sendable {
     }
 
     /// Preferred `.dmg` disk image asset for manual download / backup.
+    ///
+    /// Excludes wrong-architecture DMGs and ranks arch-specific > universal; a generic DMG is only
+    /// used when the release has no architecture-tagged DMG at all.
     public var preferredDMGAsset: GitHubReleaseAsset? {
         let dmgs = installableAssets.filter { $0.name.lowercased().hasSuffix(".dmg") }
-        let arch = Self.currentArchitecture.lowercased()
-        if let match = dmgs.first(where: { Self.matchesArchitecture($0.name, architecture: arch) }) {
-            return match
+        let tagged: [(asset: GitHubReleaseAsset, tag: UpdateAssetArchitecture)] = dmgs.compactMap { asset in
+            guard let tag = Self.assetArchitectureTag(for: asset.name) else { return nil }
+            return (asset, tag)
         }
-        if let match = dmgs.first(where: { $0.name.lowercased().contains("universal") }) {
-            return match
+        guard !tagged.isEmpty else {
+            return dmgs.first
         }
-        return dmgs.first
+
+        let host = RuntimeArchitecture.current
+        let hostMarker: UpdateAssetArchitecture = host == .arm64 ? .arm64 : .x86_64
+        let compatible = tagged.filter { Self.isCompatible(tag: $0.tag, host: host) }
+        if let match = compatible.first(where: { $0.tag == hostMarker }) {
+            return match.asset
+        }
+        return compatible.first(where: { $0.tag == .universal })?.asset
     }
 
     private var installableAssets: [GitHubReleaseAsset] {
@@ -400,16 +462,40 @@ public struct GitHubReleaseInfo: Identifiable, Hashable, Sendable {
         }
     }
 
-    private static func matchesArchitecture(_ filename: String, architecture: String) -> Bool {
-        let lower = filename.lowercased()
-        if lower.contains(architecture) {
+    private static func isCompatible(
+        tag: UpdateAssetArchitecture,
+        host: RuntimeArchitecture?
+    ) -> Bool {
+        switch tag {
+        case .universal:
             return true
+        case .arm64:
+            return host == .arm64
+        case .x86_64:
+            return host == .x86_64
         }
-        if architecture == "arm64" {
-            return lower.contains("aarch64")
-        }
-        if architecture == "x86_64" {
-            return lower.contains("x86-64") || lower.contains("amd64") || lower.contains("x64")
+    }
+
+    /// Returns true when `marker` appears in `lower` as a standalone token (not embedded inside a
+    /// longer alphanumeric token). Used for short markers such as `x64` and `intel` that could
+    /// otherwise match substrings of unrelated words or composites (e.g. `x86_64`).
+    private static func containsStandaloneMarker(_ lower: String, marker: String) -> Bool {
+        var searchStart = lower.startIndex
+        while let range = lower.range(of: marker, range: searchStart..<lower.endIndex) {
+            let beforeOK: Bool = {
+                guard range.lowerBound > lower.startIndex else { return true }
+                let previous = lower[lower.index(before: range.lowerBound)]
+                return !previous.isLetter && !previous.isNumber
+            }()
+            let afterOK: Bool = {
+                guard range.upperBound < lower.endIndex else { return true }
+                let next = lower[range.upperBound]
+                return !next.isLetter && !next.isNumber
+            }()
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = lower.index(after: range.lowerBound)
         }
         return false
     }
@@ -506,9 +592,47 @@ public enum UpdateState: Equatable, Sendable {
     }
 }
 
+/// Outcome of an in-app install attempt (`GitHubUpdateManager.downloadAndInstallUpdate`).
+public enum UpdateInstallOutcome: Equatable, Sendable {
+    /// The detached replacement script was launched and the app is terminating/relaunching.
+    case launched
+    /// The pre-install gate held because transfer activity appeared after the download/validation
+    /// finished: nothing was replaced or terminated, staging was cleaned, and `state` is back to
+    /// `.updateAvailable(release)`.
+    case deferredForTransfers
+    /// The attempt was cancelled (user cancelled the download or a newer download superseded it).
+    case cancelled
+    /// The attempt failed before launch; `state` carries the user-facing failure message.
+    case failed(String)
+}
+
 // MARK: - Non-Isolated Streaming Download Coordinator
 
-private final class ActiveDownloadController: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// Description of a single in-flight download, supplied to the injectable controller factory.
+struct UpdateDownloadRequest: Sendable {
+    let downloadID: UUID
+    let url: URL
+    let destinationURL: URL
+    let expectedSize: Int64
+    let userAgent: String
+}
+
+/// Abstraction over the streaming download used by `GitHubUpdateManager`.
+///
+/// Production always uses `ActiveDownloadController` (native `URLSession` download task with
+/// progress reporting). Tests can inject a deterministic fake via
+/// `GitHubUpdateManager.downloadControllerFactory` to drive cancellation/completion orderings.
+protocol UpdateDownloadControlling: AnyObject, Sendable {
+    func download(from url: URL, userAgent: String) async throws -> URL
+    func cancel()
+}
+
+typealias UpdateDownloadControllerFactory = (
+    UpdateDownloadRequest,
+    @escaping @Sendable (Double, Int64, Int64, Double) -> Void
+) -> any UpdateDownloadControlling
+
+private final class ActiveDownloadController: NSObject, URLSessionDownloadDelegate, UpdateDownloadControlling, @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
     private var task: URLSessionDownloadTask?
@@ -722,7 +846,6 @@ public final class GitHubUpdateManager {
     }
 
     private static let defaultRepositorySlug = "15674852801/Folio"
-    private static let expectedBundleIdentifier = SystemIntegrationManager.folioBundleIdentifier
     private static let automaticCheckInterval: TimeInterval = 24 * 60 * 60
 
     public let repositorySlug: String
@@ -730,6 +853,11 @@ public final class GitHubUpdateManager {
     public let currentVersionString: String
     public let currentVersion: SemanticVersion
     public let currentBuildNumber: String
+    /// Bundle identifier expected inside a downloaded update bundle. Resolved from the injected
+    /// running `bundle` (`Bundle.main.bundleIdentifier` for the real app), falling back to
+    /// `SystemIntegrationManager.folioBundleIdentifier` for test/CLI/non-`.app` runs. Custom
+    /// `FOLIO_BUNDLE_ID` builds therefore only accept updates built with the same identifier.
+    public let expectedBundleIdentifier: String
 
     public var state: UpdateState = .idle
     public var availableUpdate: GitHubReleaseInfo?
@@ -787,8 +915,46 @@ public final class GitHubUpdateManager {
     private let bundle: Bundle
     private let defaults: UserDefaults
     private let apiSession: URLSession
-    private var activeDownloadController: ActiveDownloadController?
-    private var isDownloadCancelled = false
+
+    /// Test seam: injects a deterministic download controller. Production leaves this `nil` and
+    /// uses `ActiveDownloadController` backed by `URLSession`.
+    @ObservationIgnored
+    var downloadControllerFactory: UpdateDownloadControllerFactory?
+
+    /// Unique id of the download generation that currently owns the download slot. Late progress
+    /// callbacks, error handlers and cleanup from a cancelled/superseded generation compare against
+    /// this id and become no-ops, so an immediate retry is never clobbered by the old task.
+    @ObservationIgnored
+    internal private(set) var activeDownloadIdentifier: UUID?
+
+    /// Controller of the download currently owning the download slot (internal for lifecycle/race tests).
+    @ObservationIgnored
+    internal private(set) var activeDownloadController: (any UpdateDownloadControlling)?
+
+    /// Test seam: overrides launching the detached replacement script. Production leaves this
+    /// `nil` and writes + launches the real `folio-apply-update.sh` via
+    /// `launchDetachedReplacementScript(targetAppURL:newAppURL:stagingDir:)`.
+    @ObservationIgnored
+    internal var replacementLaunchHandler: (@MainActor (_ targetAppURL: URL, _ newAppURL: URL, _ stagingDir: URL) throws -> Void)?
+
+    /// Test seam: overrides recording the pre-update version / Full Disk Access handoff marker
+    /// just before termination. Production leaves this `nil` and uses
+    /// `SystemIntegrationManager.shared` + `recordPendingInAppUpdate`.
+    @ObservationIgnored
+    internal var pendingUpdateRecorder: (@MainActor (_ fromVersion: String, _ targetVersion: String) -> Void)?
+
+    /// Test seam: overrides the final "terminate the app for relaunch" step. Production leaves
+    /// this `nil` and calls `SystemIntegrationManager.terminateApplicationForRelaunch`; tests
+    /// inject a closure so they can assert termination happened without killing the test runner.
+    @ObservationIgnored
+    internal var terminationHandler: (@MainActor () -> Void)?
+
+    /// Test seam: overrides the root directory under which per-update staging directories
+    /// (`FolioUpdate-<UUID>`) are created. Production leaves this `nil` and uses
+    /// `FileManager.default.temporaryDirectory`; tests point it at a temp root to assert that
+    /// deferred/failed attempts clean up their staging directory deterministically.
+    @ObservationIgnored
+    internal var stagingRootDirectoryOverride: URL?
 
     public init(
         bundle: Bundle = .main,
@@ -797,6 +963,7 @@ public final class GitHubUpdateManager {
     ) {
         self.bundle = bundle
         self.defaults = userDefaults
+        self.expectedBundleIdentifier = SystemIntegrationManager.resolvedBundleIdentifier(for: bundle)
 
         let info = bundle.infoDictionary
         let configuredRepo = (info?["FolioGitHubRepository"] as? String)?
@@ -907,33 +1074,59 @@ public final class GitHubUpdateManager {
     // MARK: - Download, Verify & Atomic In-Place Install
 
     /// Downloads the preferred release package, verifies its SHA-256 checksum if `SHA256SUMS.txt`
-    /// is published, extracts & validates `Folio.app`, and performs an atomic in-place swap & relaunch.
-    public func downloadAndInstallUpdate(_ release: GitHubReleaseInfo) async {
-        guard !state.isBusy else { return }
-
-        guard let asset = release.selectPreferredUpdateAsset() else {
-            state = .failed(
-                message: "该版本未提供兼容当前架构（\(GitHubReleaseInfo.currentArchitecture)）的安装包，请前往 Releases 页面手动下载。",
-                canOpenReleasePage: true
-            )
-            return
+    /// is published, extracts & validates `Folio.app`, consults the optional `preInstallGate`
+    /// immediately before installation, and performs an atomic in-place swap & relaunch.
+    ///
+    /// - Parameter preInstallGate: Consulted after download, SHA-256 verification and extraction /
+    ///   validation, and before launching the replacement script, recording the pending-update
+    ///   handoff marker or terminating the app. It is the final safety check against transfers that
+    ///   were started while the download was in flight (e.g. after the update sheet was closed):
+    ///   return `true` to continue, or `false` to defer. When the gate defers, nothing is replaced
+    ///   or terminated, staging is cleaned up, state returns to `.updateAvailable(release)` and
+    ///   the outcome is `.deferredForTransfers`.
+    /// - Returns: What happened. `.launched` means the replacement script was started and the app
+    ///   is terminating; `.deferredForTransfers` means the gate held; `.cancelled` / `.failed`
+    ///   mean the attempt ended before launch.
+    @discardableResult
+    public func downloadAndInstallUpdate(
+        _ release: GitHubReleaseInfo,
+        preInstallGate: (@MainActor () async -> Bool)? = nil
+    ) async -> UpdateInstallOutcome {
+        guard !state.isBusy else {
+            return .failed("当前已有更新任务正在进行，未重复启动安装。")
         }
 
-        isDownloadCancelled = false
-        let stagingDir = FileManager.default.temporaryDirectory
+        guard let asset = release.selectPreferredUpdateAsset() else {
+            let message = "该版本未提供兼容当前架构（\(GitHubReleaseInfo.currentArchitecture)）的安装包，请前往 Releases 页面手动下载。"
+            state = .failed(message: message, canOpenReleasePage: true)
+            return .failed(message)
+        }
+
+        // Every download attempt owns a unique generation id. All async callbacks/cleanup from an
+        // older (cancelled) download compare against `activeDownloadIdentifier` and become no-ops,
+        // so an immediate retry can never have its state or controller clobbered by the old task.
+        let downloadID = UUID()
+        let stagingRoot = stagingRootDirectoryOverride ?? FileManager.default.temporaryDirectory
+        let stagingDir = stagingRoot
             .appendingPathComponent("FolioUpdate-\(UUID().uuidString)", isDirectory: true)
 
         do {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         } catch {
-            state = .failed(message: "无法创建临时更新目录：\(error.localizedDescription)", canOpenReleasePage: true)
-            return
+            let message = "无法创建临时更新目录：\(error.localizedDescription)"
+            state = .failed(message: message, canOpenReleasePage: true)
+            return .failed(message)
         }
 
         let downloadedFileURL = stagingDir.appendingPathComponent(asset.name)
         var preserveStagingDirectory = false
         defer {
-            activeDownloadController = nil
+            // Only the generation that still owns the download slot may clear shared state; a
+            // cancelled generation must never clear a newer download's controller.
+            if activeDownloadIdentifier == downloadID {
+                activeDownloadIdentifier = nil
+                activeDownloadController = nil
+            }
             if !preserveStagingDirectory {
                 try? FileManager.default.removeItem(at: stagingDir)
             }
@@ -948,40 +1141,67 @@ public final class GitHubUpdateManager {
             bytesPerSecond: 0
         )
 
-        let controller = ActiveDownloadController(
+        let onProgress: @Sendable (Double, Int64, Int64, Double) -> Void = { [weak self] progress, received, total, rate in
+            Task { @MainActor [weak self] in
+                // Stale progress from a cancelled/superseded generation must never touch state.
+                guard let self, self.activeDownloadIdentifier == downloadID else { return }
+                guard case .downloading(let activeRelease, _, _, _, _) = self.state,
+                      activeRelease.id == release.id else { return }
+                self.state = .downloading(
+                    release: release,
+                    progress: progress,
+                    receivedBytes: received,
+                    totalBytes: total,
+                    bytesPerSecond: rate
+                )
+            }
+        }
+
+        let request = UpdateDownloadRequest(
+            downloadID: downloadID,
+            url: asset.browserDownloadURL,
             destinationURL: downloadedFileURL,
             expectedSize: asset.size,
-            onProgress: { [weak self] progress, received, total, rate in
-                Task { @MainActor [weak self] in
-                    guard let self, !self.isDownloadCancelled else { return }
-                    self.state = .downloading(
-                        release: release,
-                        progress: progress,
-                        receivedBytes: received,
-                        totalBytes: total,
-                        bytesPerSecond: rate
-                    )
-                }
-            }
+            userAgent: userAgentHeader
         )
+
+        let controller: any UpdateDownloadControlling
+        if let downloadControllerFactory {
+            controller = downloadControllerFactory(request, onProgress)
+        } else {
+            controller = ActiveDownloadController(
+                destinationURL: downloadedFileURL,
+                expectedSize: asset.size,
+                onProgress: onProgress
+            )
+        }
+        activeDownloadIdentifier = downloadID
         activeDownloadController = controller
 
         do {
             _ = try await controller.download(from: asset.browserDownloadURL, userAgent: userAgentHeader)
         } catch {
-            if isDownloadCancelled || (error as? URLError)?.code == .cancelled {
+            // A cancelled/superseded generation must never overwrite the newer download's state.
+            guard activeDownloadIdentifier == downloadID else { return .cancelled }
+            activeDownloadIdentifier = nil
+            activeDownloadController = nil
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 state = .updateAvailable(release)
-                return
+                return .cancelled
+            } else {
+                let message = localizedNetworkError(error)
+                state = .failed(message: message, canOpenReleasePage: true)
+                return .failed(message)
             }
-            state = .failed(message: localizedNetworkError(error), canOpenReleasePage: true)
-            return
         }
 
+        // Cancel requested while the final bytes were being delivered: `cancelDownload()` already
+        // restored `.updateAvailable`, and a retry may already own the active download slot.
+        guard activeDownloadIdentifier == downloadID else { return .cancelled }
+
+        // The transfer finished for the active generation; release the controller but keep the
+        // generation id so late callbacks from older generations stay filtered out.
         activeDownloadController = nil
-        if isDownloadCancelled {
-            state = .updateAvailable(release)
-            return
-        }
 
         // 2. Strict SHA-256 verification when checksum manifest is provided
         if let checksumAsset = release.checksumAsset {
@@ -993,8 +1213,9 @@ public final class GitHubUpdateManager {
                     checksumAsset: checksumAsset
                 )
             } catch {
-                state = .failed(message: localizedNetworkError(error), canOpenReleasePage: true)
-                return
+                let message = localizedNetworkError(error)
+                state = .failed(message: message, canOpenReleasePage: true)
+                return .failed(message)
             }
         }
 
@@ -1008,11 +1229,24 @@ public final class GitHubUpdateManager {
                 stagingDir: stagingDir
             )
         } catch {
-            state = .failed(message: error.localizedDescription, canOpenReleasePage: true)
-            return
+            let message = error.localizedDescription
+            state = .failed(message: message, canOpenReleasePage: true)
+            return .failed(message)
         }
 
-        // 4. Install in-place (or reveal extracted .app in development/non-bundle runs)
+        // 4. Final pre-install gate (R2-14): transfer activity may have appeared while the download,
+        //    verification and extraction were running (for example the update sheet was closed and
+        //    the user started a copy). Never launch the replacement script or terminate while
+        //    transfers are active; defer and let the coordinator re-prompt the user.
+        if let preInstallGate {
+            let allowed = await preInstallGate()
+            guard allowed else {
+                state = .updateAvailable(release)
+                return .deferredForTransfers
+            }
+        }
+
+        // 5. Install in-place (or reveal extracted .app in development/non-bundle runs)
         state = .installing(release: release)
 
         let currentBundleURL = bundle.bundleURL
@@ -1024,49 +1258,62 @@ public final class GitHubUpdateManager {
         guard runningFromAppBundle else {
             preserveStagingDirectory = true
             NSWorkspace.shared.activateFileViewerSelecting([extractedAppURL])
-            state = .failed(
-                message: "当前处于开发调试模式（非 .app 应用包），已将校验通过的 \(extractedAppURL.lastPathComponent) 解压并为您定位，请手动运行或替换正式应用。",
-                canOpenReleasePage: false
-            )
-            return
+            let message = "当前处于开发调试模式（非 .app 应用包），已将校验通过的 \(extractedAppURL.lastPathComponent) 解压并为您定位，请手动运行或替换正式应用。"
+            state = .failed(message: message, canOpenReleasePage: false)
+            return .failed(message)
         }
 
         do {
-            try launchDetachedReplacementScript(
-                targetAppURL: currentBundleURL,
-                newAppURL: extractedAppURL,
-                stagingDir: stagingDir
-            )
+            if let replacementLaunchHandler {
+                try replacementLaunchHandler(currentBundleURL, extractedAppURL, stagingDir)
+            } else {
+                try launchDetachedReplacementScript(
+                    targetAppURL: currentBundleURL,
+                    newAppURL: extractedAppURL,
+                    stagingDir: stagingDir
+                )
+            }
             preserveStagingDirectory = true
         } catch {
-            state = .failed(message: error.localizedDescription, canOpenReleasePage: true)
-            return
+            let message = error.localizedDescription
+            state = .failed(message: message, canOpenReleasePage: true)
+            return .failed(message)
         }
 
         // Record pre-update version & Full Disk Access state so the relaunched version
         // can proactively guide the user if macOS invalidates ad-hoc TCC permissions.
-        let hadFullDiskAccess = SystemIntegrationManager.shared.refreshFullDiskAccessStatus().isGranted
-            || defaults.bool(forKey: "folio.fda.wasPreviouslyGranted")
-        SystemIntegrationManager.recordPendingInAppUpdate(
-            fromVersion: currentVersionString,
-            targetVersion: release.version.description,
-            hadFullDiskAccess: hadFullDiskAccess,
-            in: defaults
-        )
+        if let pendingUpdateRecorder {
+            pendingUpdateRecorder(currentVersionString, release.version.description)
+        } else {
+            let hadFullDiskAccess = SystemIntegrationManager.shared.refreshFullDiskAccessStatus().isGranted
+                || defaults.bool(forKey: "folio.fda.wasPreviouslyGranted")
+            SystemIntegrationManager.recordPendingInAppUpdate(
+                fromVersion: currentVersionString,
+                targetVersion: release.version.description,
+                hadFullDiskAccess: hadFullDiskAccess,
+                in: defaults
+            )
+        }
 
         // Give the detached bash helper a brief moment to initialize, then cleanly dismiss
         // any attached modal sheets (UpdateSheet) and terminate Folio so the updater swaps cleanly.
         try? await Task.sleep(for: .milliseconds(120))
-        SystemIntegrationManager.terminateApplicationForRelaunch(userDefaults: defaults)
+        if let terminationHandler {
+            terminationHandler()
+        } else {
+            SystemIntegrationManager.terminateApplicationForRelaunch(userDefaults: defaults)
+        }
+        return .launched
     }
 
     public func cancelDownload() {
-        isDownloadCancelled = true
+        guard case .downloading(let release, _, _, _, _) = state else { return }
+        // Detach the cancelled generation before cancelling so its late error/cleanup callbacks
+        // are ignored and an immediate retry can claim the download slot.
+        activeDownloadIdentifier = nil
         activeDownloadController?.cancel()
         activeDownloadController = nil
-        if case .downloading(let release, _, _, _, _) = state {
-            state = .updateAvailable(release)
-        }
+        state = .updateAvailable(release)
     }
 
     // MARK: - GitHub API Requests
@@ -1215,12 +1462,19 @@ public final class GitHubUpdateManager {
         }
     }
 
-    private func extractAndValidateApp(
+    /// Extracts the downloaded archive into `stagingDir`, locates the `.app`, verifies its bundle
+    /// identifier matches the expected running identifier, and validates that its main executable
+    /// contains a Mach-O slice for `expectedArchitecture` before returning the app URL.
+    ///
+    /// Internal (not private) so lifecycle tests can exercise the extraction + validation pipeline
+    /// directly with synthetic bundles and both expected architectures.
+    internal func extractAndValidateApp(
         archiveURL: URL,
         assetName: String,
-        stagingDir: URL
+        stagingDir: URL,
+        expectedArchitecture: RuntimeArchitecture = .current
     ) async throws -> URL {
-        let expectedBundleID = Self.expectedBundleIdentifier
+        let expectedBundleID = expectedBundleIdentifier
 
         return try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -1297,8 +1551,45 @@ public final class GitHubUpdateManager {
                 throw GitHubUpdateError.invalidApplicationBundle("新版应用缺少可执行文件 \(executableName)")
             }
 
+            // Native Mach-O header check: never replace a healthy install with an executable built
+            // for the wrong CPU architecture (e.g. an Intel Mac picking an arm64 zip).
+            try Self.validateExecutableArchitecture(
+                executableURL: URL(fileURLWithPath: execPath),
+                expectedArchitecture: expectedArchitecture
+            )
+
             return appURL
         }.value
+    }
+
+    /// Validates that the Mach-O executable at `executableURL` contains a slice for
+    /// `expectedArchitecture` (defaults to the current runtime architecture).
+    ///
+    /// Throws `GitHubUpdateError.incompatibleExecutableArchitecture` when the file is not a valid
+    /// Mach-O/Fat binary or only contains other architectures.
+    nonisolated internal static func validateExecutableArchitecture(
+        executableURL: URL,
+        expectedArchitecture: RuntimeArchitecture = .current
+    ) throws {
+        let executableName = executableURL.lastPathComponent
+        let info: MachOBinaryArchitectureInfo
+        do {
+            info = try MachOArchitectureInspector.inspect(fileAt: executableURL)
+        } catch {
+            throw GitHubUpdateError.incompatibleExecutableArchitecture(
+                executable: executableName,
+                detected: "无法解析 Mach-O 头（\(error.localizedDescription)）",
+                expected: expectedArchitecture.rawValue
+            )
+        }
+
+        guard info.supports(expectedArchitecture) else {
+            throw GitHubUpdateError.incompatibleExecutableArchitecture(
+                executable: executableName,
+                detected: info.detectedDescription,
+                expected: expectedArchitecture.rawValue
+            )
+        }
     }
 
     nonisolated private static func locateAppBundle(in rootDirectory: URL) -> URL? {
@@ -1338,7 +1629,7 @@ public final class GitHubUpdateManager {
         return nil
     }
 
-    internal static func buildReplacementScript(
+    nonisolated internal static func buildReplacementScript(
         targetPID: Int32,
         targetAppPath: String,
         newAppPath: String,
@@ -1352,10 +1643,160 @@ public final class GitHubUpdateManager {
         TARGET_APP=\(shellQuote(targetAppPath))
         NEW_APP=\(shellQuote(newAppPath))
         STAGING_DIR=\(shellQuote(stagingDirPath))
+        SELF="$0"
         PARENT_DIR="$(dirname "$TARGET_APP")"
-        BACKUP_APP="${TARGET_APP}.folio-backup-$$"
-        BACKUP_CONTENTS="${TARGET_APP}.folio-contents-backup-$$"
-        LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        # The staging directory name is unique per update run (FolioUpdate-<UUID>) and identical in
+        # the parent and the elevated helper, so backup paths stay stable across both invocations.
+        RUN_ID="$(basename "$STAGING_DIR")"
+        BACKUP_APP="${TARGET_APP}.folio-backup-${RUN_ID}"
+        BACKUP_CONTENTS="${TARGET_APP}.folio-contents-backup-${RUN_ID}"
+        DISCARD_APP="${TARGET_APP}.folio-failed-backup-${RUN_ID}"
+        DISCARD_CONTENTS="${TARGET_APP}.folio-failed-contents-${RUN_ID}"
+
+        # Tool paths are environment-overridable so tests can run this real script quickly with
+        # mock launch / health / registration commands and without opening GUI apps.
+        LSREGISTER="${FOLIO_UPDATE_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+        OPEN_BIN="${FOLIO_UPDATE_OPEN_BIN:-/usr/bin/open}"
+        # Liveness uses `ps -axo pid=,command=` plus a literal prefix match on the executable path
+        # (never a regex, so `( ) + . [ ]` and spaces in the app path are safe). macOS ships `ps`
+        # at /bin/ps; prefer /usr/bin/ps when a system provides it there.
+        if [ -n "${FOLIO_UPDATE_PS_BIN:-}" ]; then
+          PS_BIN="$FOLIO_UPDATE_PS_BIN"
+        elif [ -x /usr/bin/ps ]; then
+          PS_BIN="/usr/bin/ps"
+        else
+          PS_BIN="/bin/ps"
+        fi
+        OSASCRIPT_BIN="${FOLIO_UPDATE_OSASCRIPT_BIN:-/usr/bin/osascript}"
+        HEALTH_SECONDS="${FOLIO_UPDATE_HEALTH_SECONDS:-3}"
+        LAUNCH_DELAY_SECONDS="${FOLIO_UPDATE_LAUNCH_DELAY_SECONDS:-0.3}"
+        FORCE_ELEVATION="${FOLIO_UPDATE_FORCE_ELEVATION:-0}"
+
+        # --- Filesystem-only operations shared by the direct path and the elevated helper. ---
+        # When replacing an existing .app bundle, swap only `Contents/` inside the existing
+        # `.app` wrapper so its APFS inode stays unchanged and macOS Dock's pinned tile keeps
+        # matching `/Applications/Folio.app` instead of spawning a second tile in recent-apps.
+        # The previous bundle is retained as a backup until the new version is confirmed healthy.
+        replace_direct() {
+          if [ -d "$TARGET_APP/Contents" ] && [ -d "$NEW_APP/Contents" ]; then
+            mv "$TARGET_APP/Contents" "$BACKUP_CONTENTS" || return 1
+            if [ "${FOLIO_UPDATE_SIMULATE_SWAP_FAILURE:-}" = "second-move" ]; then
+              # Test seam: emulate the second atomic move failing after the backup moved aside.
+              if [ -e "$BACKUP_CONTENTS" ]; then
+                mv "$BACKUP_CONTENTS" "$TARGET_APP/Contents" 2>/dev/null || true
+              fi
+              return 1
+            fi
+            if ! mv "$NEW_APP/Contents" "$TARGET_APP/Contents"; then
+              if [ -e "$BACKUP_CONTENTS" ]; then
+                mv "$BACKUP_CONTENTS" "$TARGET_APP/Contents" 2>/dev/null || true
+              fi
+              return 1
+            fi
+          else
+            if [ -e "$TARGET_APP" ]; then
+              mv "$TARGET_APP" "$BACKUP_APP" || return 1
+            fi
+            if [ "${FOLIO_UPDATE_SIMULATE_SWAP_FAILURE:-}" = "second-move" ]; then
+              if [ -e "$BACKUP_APP" ]; then
+                mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+              fi
+              return 1
+            fi
+            if ! mv "$NEW_APP" "$TARGET_APP"; then
+              if [ -e "$BACKUP_APP" ]; then
+                mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+              fi
+              return 1
+            fi
+          fi
+          /usr/bin/touch "$TARGET_APP" 2>/dev/null || true
+          /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+          return 0
+        }
+
+        # Atomically restores the retained backup. On any restoration failure the freshly installed
+        # contents are put back so the target bundle is never left without a Contents/ directory.
+        rollback_direct() {
+          if [ -e "$BACKUP_CONTENTS" ]; then
+            if [ -e "$TARGET_APP/Contents" ]; then
+              mv "$TARGET_APP/Contents" "$DISCARD_CONTENTS" || return 1
+            fi
+            if ! mv "$BACKUP_CONTENTS" "$TARGET_APP/Contents"; then
+              if [ -e "$DISCARD_CONTENTS" ]; then
+                mv "$DISCARD_CONTENTS" "$TARGET_APP/Contents" 2>/dev/null || true
+              fi
+              return 1
+            fi
+            rm -rf "$DISCARD_CONTENTS" 2>/dev/null || true
+            /usr/bin/touch "$TARGET_APP" 2>/dev/null || true
+            return 0
+          fi
+          if [ -e "$BACKUP_APP" ]; then
+            if [ -e "$TARGET_APP" ]; then
+              mv "$TARGET_APP" "$DISCARD_APP" || return 1
+            fi
+            if ! mv "$BACKUP_APP" "$TARGET_APP"; then
+              if [ -e "$DISCARD_APP" ]; then
+                mv "$DISCARD_APP" "$TARGET_APP" 2>/dev/null || true
+              fi
+              return 1
+            fi
+            rm -rf "$DISCARD_APP" 2>/dev/null || true
+            /usr/bin/touch "$TARGET_APP" 2>/dev/null || true
+            return 0
+          fi
+          return 1
+        }
+
+        cleanup_backup_direct() {
+          rm -rf "$BACKUP_CONTENTS" "$BACKUP_APP" 2>/dev/null || true
+          return 0
+        }
+
+        # Elevation helpers re-invoke this same script as root for exactly one filesystem-only
+        # operation. This keeps the atomic swap / rollback logic in a single tested place.
+        if [ "${1:-}" = "--privileged-op" ]; then
+          case "${2:-}" in
+            swap) replace_direct ;;
+            rollback) rollback_direct ;;
+            cleanup) cleanup_backup_direct ;;
+            *) exit 1 ;;
+          esac
+          exit $?
+        fi
+
+        can_write_direct() {
+          if [ "$FORCE_ELEVATION" = "1" ]; then
+            return 1
+          fi
+          [ -w "$PARENT_DIR" ] || return 1
+          [ ! -e "$TARGET_APP" ] && return 0
+          [ -w "$TARGET_APP" ] || return 1
+          [ ! -e "$TARGET_APP/Contents" ] || [ -w "$TARGET_APP/Contents" ]
+        }
+
+        run_privileged() {
+          local op="$1"
+          if can_write_direct; then
+            case "$op" in
+              swap) replace_direct ;;
+              rollback) rollback_direct ;;
+              cleanup) cleanup_backup_direct ;;
+              *) return 1 ;;
+            esac
+            return $?
+          fi
+          # Native macOS administrator authorization dialog when replacing protected directories.
+          "$OSASCRIPT_BIN" - "$SELF" "$op" <<'APPLESCRIPT'
+        on run argv
+          set scriptPath to item 1 of argv
+          set op to item 2 of argv
+          set cmd to "/bin/bash " & quoted form of scriptPath & " --privileged-op " & quoted form of op
+          do shell script cmd with administrator privileges
+        end run
+        APPLESCRIPT
+        }
 
         # 1. Wait for current Folio process to exit cleanly (up to 8s), then escalate to SIGTERM/SIGKILL
         #    so an old instance with an open modal sheet can never linger or leave duplicate Dock icons.
@@ -1378,67 +1819,76 @@ public final class GitHubUpdateManager {
           fi
         fi
 
-        # 2. Atomic in-place replacement with automatic backup & rollback.
-        #    When replacing an existing .app bundle, swap only `Contents/` inside the existing
-        #    `.app` wrapper so its APFS inode stays unchanged and macOS Dock's pinned tile keeps
-        #    matching `/Applications/Folio.app` instead of spawning a second tile in recent-apps.
-        replace_direct() {
-          if [ -d "$TARGET_APP/Contents" ] && [ -d "$NEW_APP/Contents" ]; then
-            mv "$TARGET_APP/Contents" "$BACKUP_CONTENTS" || return 1
-            if ! mv "$NEW_APP/Contents" "$TARGET_APP/Contents"; then
-              if [ -e "$BACKUP_CONTENTS" ]; then
-                mv "$BACKUP_CONTENTS" "$TARGET_APP/Contents" 2>/dev/null || true
-              fi
-              return 1
-            fi
-            rm -rf "$BACKUP_CONTENTS" 2>/dev/null || true
-          else
-            if [ -e "$TARGET_APP" ]; then
-              mv "$TARGET_APP" "$BACKUP_APP" || return 1
-            fi
-            if ! mv "$NEW_APP" "$TARGET_APP"; then
-              if [ -e "$BACKUP_APP" ]; then
-                mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
-              fi
-              return 1
-            fi
-            rm -rf "$BACKUP_APP" 2>/dev/null || true
-          fi
-          /usr/bin/touch "$TARGET_APP" 2>/dev/null || true
-          /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-          return 0
-        }
-
-        if [ -w "$PARENT_DIR" ] && { [ ! -e "$TARGET_APP" ] || { [ -w "$TARGET_APP" ] && { [ ! -e "$TARGET_APP/Contents" ] || [ -w "$TARGET_APP/Contents" ]; }; }; }; then
-          replace_direct
-          STATUS=$?
-        else
-          # Elevate via native macOS administrator authorization dialog when replacing protected directories (e.g. /Applications)
-          /usr/bin/osascript - "$TARGET_APP" "$NEW_APP" "$BACKUP_APP" "$BACKUP_CONTENTS" <<'APPLESCRIPT'
-        on run argv
-          set targetApp to quoted form of item 1 of argv
-          set newApp to quoted form of item 2 of argv
-          set backupApp to quoted form of item 3 of argv
-          set backupContents to quoted form of item 4 of argv
-          set targetContents to quoted form of ((item 1 of argv) & "/Contents")
-          set newContents to quoted form of ((item 2 of argv) & "/Contents")
-          set cmd to "if [ -d " & targetContents & " ] && [ -d " & newContents & " ]; then /bin/mv " & targetContents & " " & backupContents & " && if ! /bin/mv " & newContents & " " & targetContents & "; then [ -e " & backupContents & " ] && /bin/mv " & backupContents & " " & targetContents & "; exit 1; fi && /bin/rm -rf " & backupContents & "; else if [ -e " & targetApp & " ]; then /bin/mv " & targetApp & " " & backupApp & "; fi && if ! /bin/mv " & newApp & " " & targetApp & "; then [ -e " & backupApp & " ] && /bin/mv " & backupApp & " " & targetApp & "; exit 1; fi && /bin/rm -rf " & backupApp & "; fi && (/usr/bin/touch " & targetApp & " || true) && (/usr/bin/xattr -dr com.apple.quarantine " & targetApp & " || true)"
-          do shell script cmd with administrator privileges
-        end run
-        APPLESCRIPT
-          STATUS=$?
-        fi
-
-        # 3. Refresh LaunchServices metadata, relaunch Folio as a single instance, and clean staging
-        if [ "$STATUS" -eq 0 ]; then
+        refresh_launch_services() {
           if [ -x "$LSREGISTER" ]; then
             "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
           fi
-          sleep 0.3
-          /usr/bin/open "$TARGET_APP"
+        }
+
+        # 2. Atomic in-place replacement, retaining the previous bundle as a rollback backup.
+        if ! run_privileged swap; then
+          # Swap failure (second move, permission/elevation failure, …): restore the previous bundle
+          # if a backup was left behind (replace_direct already rolls back its own second-move
+          # failure; this covers interrupted elevated swaps), refresh LaunchServices and relaunch
+          # the old app so the user is never left without a running Folio.
+          if [ -e "$BACKUP_CONTENTS" ] || [ -e "$BACKUP_APP" ]; then
+            run_privileged rollback || true
+          fi
+          refresh_launch_services
+          "$OPEN_BIN" "$TARGET_APP" >/dev/null 2>&1 || true
+          rm -rf "$STAGING_DIR" 2>/dev/null || true
+          exit 1
         fi
+
+        refresh_launch_services
+        sleep "$LAUNCH_DELAY_SECONDS" 2>/dev/null || true
+
+        # Literal process liveness check (no regex): `ps -axo pid=,command=` prints
+        # "  <pid> <command>"; strip the PID and match the command with a quoted literal prefix.
+        # `case` patterns treat the quoted prefix as literal characters, so `( ) + . [ ]` and
+        # spaces in `$TARGET_APP` cannot be interpreted as pattern syntax.
+        process_is_alive() {
+          local line pid command
+          while read -r pid line; do
+            [ -z "${line:-}" ] && continue
+            command="$line"
+            case "$command" in
+              "$TARGET_APP/Contents/MacOS/"*) return 0 ;;
+            esac
+          done < <("$PS_BIN" -axo pid=,command= 2>/dev/null)
+          return 1
+        }
+
+        # 3. Launch the new version and confirm it is actually alive after a short settle window:
+        #    `open` must exit 0 AND a process whose command line literally starts with the replaced
+        #    app's `Contents/MacOS/` path must still be running. An app that crashes immediately is
+        #    not healthy.
+        launch_and_confirm_health() {
+          if ! "$OPEN_BIN" "$TARGET_APP"; then
+            return 1
+          fi
+          sleep "$HEALTH_SECONDS" 2>/dev/null || true
+          process_is_alive
+        }
+
+        if launch_and_confirm_health; then
+          # New version confirmed healthy: only now discard the old backup and staging directory.
+          run_privileged cleanup || true
+          rm -rf "$STAGING_DIR" 2>/dev/null || true
+          exit 0
+        fi
+
+        # 4. New version failed to launch or crashed immediately: atomically restore the previous
+        #    bundle and relaunch it. Exit 2 = rolled back; exit 3 = rollback could not be performed.
+        if run_privileged rollback; then
+          refresh_launch_services
+          "$OPEN_BIN" "$TARGET_APP" >/dev/null 2>&1 || true
+          rm -rf "$STAGING_DIR" 2>/dev/null || true
+          exit 2
+        fi
+
         rm -rf "$STAGING_DIR" 2>/dev/null || true
-        exit "$STATUS"
+        exit 3
         """
     }
 

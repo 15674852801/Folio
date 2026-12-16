@@ -47,6 +47,35 @@ public struct IconGridView: View {
         self.delegate = delegate
     }
 
+    /// Resolves copy vs. move for drops onto this view. The shared policy lives in
+    /// `BrowserDropDecision`; exposing it on each view keeps cross-view behavior testable.
+    nonisolated static func resolveDropOperation(
+        sourceURIs: [FileURI],
+        destinationURI: FileURI,
+        optionPressed: Bool,
+        destinationWritable: Bool
+    ) -> BrowserDropOperation {
+        BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
+    }
+
+    /// Resolves the view-side selection for `.locateItems` (shared resolver, exposed for tests).
+    nonisolated static func resolveLocateSelection(
+        targetURI: FileURI,
+        highlightURIs: [FileURI],
+        currentSelection: Set<FileURI>
+    ) -> BrowserLocateSelection {
+        BrowserLocateSelectionResolver.resolve(
+            targetURI: targetURI,
+            highlightURIs: highlightURIs,
+            currentSelection: currentSelection
+        )
+    }
+
     public var body: some View {
         ZStack {
             IconGridRepresentable(
@@ -198,6 +227,7 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
     private var isPaneActive: Bool = true
     private var options: BrowserDisplayOptions = BrowserDisplayOptions()
     private var lastHandledCommandID: UUID?
+    private var pendingLocate = BrowserPendingLocateBuffer()
 
     private var isSyncingSelection = false
     private var hasInitialized = false
@@ -257,6 +287,10 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         self.isPaneActive = isPaneActive
         self.options = options
 
+        if dirChanged {
+            pendingLocate.clear()
+        }
+
         if sizeChanged || densityChanged {
             let savedOrigin = dirChanged ? nil : currentScrollOrigin()
             flowLayout?.itemSize = IconGridRepresentable.cardSize(for: iconSize)
@@ -280,8 +314,16 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             isSyncingSelection = false
 
             let willLocateTarget: Bool = {
-                guard let command, command.id != lastHandledCommandID,
-                      case .locateItem(let targetURI) = command.kind else { return false }
+                guard let command, command.id != lastHandledCommandID else { return false }
+                let targetURI: FileURI
+                switch command.kind {
+                case .locateItem(let uri):
+                    targetURI = uri
+                case .locateItems(let uri, _):
+                    targetURI = uri
+                default:
+                    return false
+                }
                 return items.contains(where: { $0.uri == targetURI })
             }()
 
@@ -319,7 +361,17 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
 
         if let command, command.id != lastHandledCommandID {
             lastHandledCommandID = command.id
-            handleCommand(command.kind)
+            switch command.kind {
+            case .locateItem, .locateItems:
+                break // The locate handler supersedes any older pending request itself.
+            default:
+                // Any newer non-locate command (including `.reloadChildren`/navigation) supersedes
+                // a locate that is still waiting for its target to stream into the grid.
+                pendingLocate.clear()
+            }
+            handleCommand(command.kind, commandID: command.id)
+        } else {
+            executePendingLocateIfReady()
         }
     }
 
@@ -352,7 +404,7 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         scrollView.reflectScrolledClipView(clipView)
     }
 
-    private func handleCommand(_ kind: BrowserViewCommand.Kind) {
+    private func handleCommand(_ kind: BrowserViewCommand.Kind, commandID: UUID) {
         switch kind {
         case .beginInlineRename(let uri):
             beginInlineRename(for: uri)
@@ -364,7 +416,9 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         case .scrollToItem(let uri):
             scrollToItem(uri)
         case .locateItem(let uri):
-            locateItem(uri)
+            locateItem(uri, commandID: commandID)
+        case .locateItems(let targetURI, let highlightURIs):
+            locateItems(targetURI: targetURI, highlightURIs: highlightURIs, commandID: commandID)
         }
     }
 
@@ -374,30 +428,64 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         collectionView.scrollToItems(at: [IndexPath(item: idx, section: 0)], scrollPosition: .centeredVertically)
     }
 
-    func locateItem(_ uri: FileURI) {
-        guard let collectionView,
-              let idx = items.firstIndex(where: { $0.uri == uri }) else { return }
-        let ip = IndexPath(item: idx, section: 0)
-        let locatedItem = items[idx]
+    func locateItem(_ uri: FileURI, commandID: UUID = UUID()) {
+        let selection = BrowserLocateSelectionResolver.resolveLocateItem(
+            targetURI: uri,
+            currentSelection: selectedURIsBinding.wrappedValue
+        )
+        submitLocateSelection(selection, commandID: commandID)
+    }
 
-        if collectionView.selectionIndexPaths != [ip] {
+    func locateItems(targetURI: FileURI, highlightURIs: [FileURI], commandID: UUID = UUID()) {
+        let selection = IconGridView.resolveLocateSelection(
+            targetURI: targetURI,
+            highlightURIs: highlightURIs,
+            currentSelection: selectedURIsBinding.wrappedValue
+        )
+        submitLocateSelection(selection, commandID: commandID)
+    }
+
+    /// Runs a locate immediately when its target is already displayed; otherwise buffers it until
+    /// a later items update brings the target in (large directories stream in batches).
+    private func submitLocateSelection(_ selection: BrowserLocateSelection, commandID: UUID) {
+        let targetPresent = items.contains(where: { $0.uri == selection.targetURI })
+        if let ready = pendingLocate.handleLocate(selection, commandID: commandID, targetPresent: targetPresent) {
+            performLocate(ready)
+        }
+    }
+
+    /// Executes a buffered locate once the target appears in the displayed items. A consumed
+    /// request never replays; stale requests are cleared by newer commands and directory changes.
+    private func executePendingLocateIfReady() {
+        guard pendingLocate.hasPending else { return }
+        let available = Set(items.map(\.uri))
+        guard let ready = pendingLocate.takeReady(availableURIs: available) else { return }
+        performLocate(ready)
+    }
+
+    private func performLocate(_ selection: BrowserLocateSelection) {
+        guard let collectionView,
+              let idx = items.firstIndex(where: { $0.uri == selection.targetURI }) else { return }
+        let ip = IndexPath(item: idx, section: 0)
+        let targetURI = selection.targetURI
+
+        // Select EVERY highlighted cell in the native collection view. Multi-selection is
+        // preserved and the pane binding is never shrunk to only the target.
+        var selectionIndexPaths = Set<IndexPath>()
+        for (itemIdx, item) in items.enumerated() where selection.selection.contains(item.uri) {
+            selectionIndexPaths.insert(IndexPath(item: itemIdx, section: 0))
+        }
+        if selectionIndexPaths.isEmpty {
+            selectionIndexPaths.insert(ip)
+        }
+        if collectionView.selectionIndexPaths != selectionIndexPaths {
             isSyncingSelection = true
-            collectionView.selectionIndexPaths = [ip]
+            collectionView.selectionIndexPaths = selectionIndexPaths
             isSyncingSelection = false
         }
 
-        if selectedURIsBinding.wrappedValue != [uri] {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.selectedURIsBinding.wrappedValue != [uri] {
-                    self.isSyncingSelection = true
-                    self.selectedURIsBinding.wrappedValue = [uri]
-                    self.isSyncingSelection = false
-                }
-                self.delegate?.browserDidSelect(items: [locatedItem])
-                QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: self.router)
-            }
-        }
+        let highlightedItems = BrowserLocateSelectionResolver.highlightedItems(from: items, for: selection)
+        scheduleLocateSelectionSync(selection, highlightedItems: highlightedItems)
 
         collectionView.layoutSubtreeIfNeeded()
         collectionView.scrollToItems(at: [ip], scrollPosition: .centeredVertically)
@@ -415,7 +503,7 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         } else {
             DispatchQueue.main.async { [weak self, weak collectionView] in
                 guard let self, let collectionView,
-                      let currentIdx = self.items.firstIndex(where: { $0.uri == uri }) else { return }
+                      let currentIdx = self.items.firstIndex(where: { $0.uri == targetURI }) else { return }
                 let currentIP = IndexPath(item: currentIdx, section: 0)
                 collectionView.layoutSubtreeIfNeeded()
                 collectionView.scrollToItems(at: [currentIP], scrollPosition: .centeredVertically)
@@ -439,6 +527,32 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
                   !(window.firstResponder is NSTextView),
                   !(window.firstResponder is NSTextField) else { return }
             window.makeFirstResponder(collectionView)
+        }
+    }
+
+    /// Syncs the pane binding to the resolved highlight set only when it differs, and updates
+    /// Quick Look with ALL highlighted items for multi-item locates (never just the target).
+    private func scheduleLocateSelectionSync(
+        _ selection: BrowserLocateSelection,
+        highlightedItems: [FileItem]
+    ) {
+        guard selection.isMultiSelection || selectedURIsBinding.wrappedValue != selection.selection else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let current = self.selectedURIsBinding.wrappedValue
+            if current != selection.selection {
+                self.isSyncingSelection = true
+                self.selectedURIsBinding.wrappedValue = selection.selection
+                self.isSyncingSelection = false
+                if !highlightedItems.isEmpty {
+                    self.delegate?.browserDidSelect(items: highlightedItems)
+                    QuickLookController.shared.updateSelectionIfVisible(items: highlightedItems, router: self.router)
+                }
+            } else if selection.isMultiSelection, !highlightedItems.isEmpty {
+                QuickLookController.shared.updateSelectionIfVisible(items: highlightedItems, router: self.router)
+            }
         }
     }
 
@@ -600,17 +714,22 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             proposedDropOperation.pointee = .on
         }
 
-        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
-        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
-        let isCopy = isOptionCopy || isCrossScheme
+        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        let operation = IconGridView.resolveDropOperation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
 
-        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, operation: operation) else {
             setDropHighlight(nil)
             return []
         }
 
         setDropHighlight(highlightIP)
-        return isCopy ? .copy : .move
+        return operation == .copy ? .copy : .move
     }
 
     func collectionView(
@@ -632,15 +751,20 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
             destinationURI = currentDirectoryURI
         }
 
-        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
-        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
-        let isCopy = isOptionCopy || isCrossScheme
+        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        let operation = IconGridView.resolveDropOperation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
 
-        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, operation: operation) else {
             return false
         }
 
-        delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+        delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, optionPressed: optionPressed)
         return true
     }
 
@@ -706,89 +830,77 @@ final class IconGridCoordinator: NSObject, NSCollectionViewDataSource, NSCollect
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let selected = selectedItems()
 
-        if event.keyCode == 49 && mods.isEmpty {
-            if !selected.isEmpty { delegate?.browserQuickLook(items: selected) }
+        // ShortcutManager-managed actions resolve dynamically first so custom bindings and
+        // unbound defaults take effect (old hardcoded key combos must not fire).
+        if let action = BrowserViewShortcutResolver.action(for: event) {
+            return performShortcutPlan(
+                BrowserViewShortcutRouter.plan(for: action, selectedCount: selected.count),
+                selected: selected
+            )
+        }
+
+        // Cmd+D -> Duplicate (not a ShortcutAction; kept as an unmanaged view shortcut).
+        if mods == .command && chars == "d" && !selected.isEmpty {
+            delegate?.browserDuplicate(items: selected)
             return true
         }
 
-        if (event.keyCode == 36 || event.keyCode == 76) && mods.isEmpty {
+        // Cmd+Option+Delete -> Permanent Delete (not a ShortcutAction; kept unmanaged).
+        if event.keyCode == 51 && mods == [.command, .option] && !selected.isEmpty {
+            delegate?.browserDeletePermanently(items: selected)
+            return true
+        }
+
+        return false
+    }
+
+    /// Executes the shared view-side plan for a dynamically resolved `ShortcutAction`, invoking
+    /// the same delegate methods/helpers the hardcoded handlers used to call.
+    private func performShortcutPlan(_ plan: BrowserViewShortcutPlan?, selected: [FileItem]) -> Bool {
+        guard let plan else { return false }
+        switch plan {
+        case .quickLook:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserQuickLook(items: selected)
+            return true
+        case .open:
             guard let first = selected.first else { return false }
-            if options.enterOpensItem {
-                delegate?.browserOpen(item: first)
-            } else if selected.count == 1 {
-                beginInlineRename(for: first.uri)
-            }
+            delegate?.browserOpen(item: first)
             return true
-        }
-
-        if event.keyCode == 120 && mods.isEmpty {
-            if selected.count == 1, let first = selected.first {
-                beginInlineRename(for: first.uri)
-                return true
-            }
-            if selected.count > 1 {
-                delegate?.browserRequestBatchRename(items: selected)
-                return true
-            }
-        }
-
-        if mods == .command && chars == "o" {
-            for item in selected { delegate?.browserOpen(item: item) }
+        case .renameInline:
+            guard selected.count == 1, let first = selected.first else { return false }
+            beginInlineRename(for: first.uri)
             return true
-        }
-
-        if mods == [.command, .option] && chars == "c" {
+        case .batchRename:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserRequestBatchRename(items: selected)
+            return true
+        case .cut:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCut(items: selected)
+            return true
+        case .copy:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCopy(items: selected)
+            return true
+        case .paste:
+            delegate?.browserPaste(into: currentDirectoryURI)
+            return true
+        case .copyAbsolutePath:
             let targets = selected.isEmpty
                 ? [FileItem(uri: currentDirectoryURI, name: currentDirectoryURI.lastPathComponent, kind: .folder)]
                 : selected
             delegate?.browserCopyAbsolutePath(items: targets, shellEscaped: false)
             return true
-        }
-
-        if mods == .command {
-            switch chars {
-            case "c":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserCopy(items: selected)
-                return true
-            case "x":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserCut(items: selected)
-                return true
-            case "v":
-                delegate?.browserPaste(into: currentDirectoryURI)
-                return true
-            case "d":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserDuplicate(items: selected)
-                return true
-            case "i":
-                if let first = selected.first {
-                    delegate?.browserShowInspector(for: first)
-                    return true
-                }
-            default:
-                break
-            }
-        }
-
-        if mods == [.command, .shift] && chars == "r" && !selected.isEmpty {
-            delegate?.browserRequestBatchRename(items: selected)
+        case .showInspector:
+            guard let first = selected.first else { return false }
+            delegate?.browserShowInspector(for: first)
+            return true
+        case .moveToTrash:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserTrash(items: selected)
             return true
         }
-
-        if event.keyCode == 51 && !selected.isEmpty {
-            if mods == .command {
-                delegate?.browserTrash(items: selected)
-                return true
-            }
-            if mods == [.command, .option] {
-                delegate?.browserDeletePermanently(items: selected)
-                return true
-            }
-        }
-
-        return false
     }
 }
 

@@ -1,5 +1,22 @@
 import Foundation
 
+/// Shared recognition of weak fallback remote content-version tokens.
+///
+/// Remote providers without an ETag/strong identity emit `webdav:<mtime>:<size>` or
+/// `s3:<mtime>:<size>`, where `<mtime>` is a `timeIntervalSince1970` value (often with a decimal
+/// fraction, e.g. `1704164645.0`, or `-1` when unknown) and `<size>` is an integer (`-1` when
+/// unknown). Any code that decides whether a token is a strong ETag must use this rule; parsing
+/// the timestamp with `Int64` would miss decimal timestamps and misclassify them as strong (R7-01).
+enum RemoteWeakIdentityRule {
+    static func isFallbackTimestampAndSize(_ suffix: Substring) -> Bool {
+        let parts = suffix.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        guard let timestamp = Double(parts[0]), timestamp.isFinite else { return false }
+        return Int64(parts[1]) != nil
+    }
+}
+
+
 // MARK: - macOS Finder Color Tags
 
 public enum TagColor: String, Codable, Sendable, CaseIterable, Hashable, Identifiable {
@@ -176,6 +193,18 @@ public enum FileKind: String, Codable, Sendable, Hashable {
         }
     }
 
+    /// Physical on-disk container semantics used by transfer/copy engines. Application bundles
+    /// (`.app`) and packages (`.bundle`, `.rtfd`, …) are directories on disk even though the
+    /// browser presents them as a single openable item.
+    public var isPhysicalDirectory: Bool {
+        switch self {
+        case .folder, .volume, .application, .package:
+            return true
+        default:
+            return false
+        }
+    }
+
     public var isBrowsableContainer: Bool {
         switch self {
         case .folder, .volume, .archive:
@@ -198,6 +227,18 @@ public enum FileKind: String, Codable, Sendable, Hashable {
         case .unknown: return "文件"
         }
     }
+}
+
+/// Reliability classification for a `FileItem.fileIdentity` token (R3-06).
+/// - `strong`: a stable identity/version that proves the object is the same instance/version
+///   (local `dev:ino:birthtime`, remote ETag/version ID, stable provider identity).
+/// - `weak`: only metadata-derived info (`size + mtime`); a same-size/same-time replacement cannot
+///   be distinguished from an in-place edit, so it must never authorize automatic deletion.
+/// - `unknown`: no identity could be obtained.
+public enum FileIdentityStrength: String, Codable, Sendable, Hashable {
+    case strong
+    case weak
+    case unknown
 }
 
 public struct FileItem: Identifiable, Hashable, Codable, Sendable {
@@ -224,6 +265,13 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
     public let iCloudStatus: ICloudStatus
     public let gitStatus: GitFileStatus?
     public let childCount: Int?
+    /// Stable identity/version token for change detection. Local files use `(st_dev, st_ino)`;
+    /// remote providers use the strongest token available (ETag / mtime+size / stable ID).
+    /// `nil` means the provider cannot supply a reliable identity.
+    public let fileIdentity: String?
+    /// Optional explicit classification of `fileIdentity`. When `nil`, a present token defaults to
+    /// `.strong` and a missing token to `.unknown` (see `effectiveIdentityStrength`).
+    public let fileIdentityStrength: FileIdentityStrength?
 
     public init(
         uri: FileURI,
@@ -246,7 +294,9 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
         customTagNames: [String] = [],
         iCloudStatus: ICloudStatus = .notApplicable,
         gitStatus: GitFileStatus? = nil,
-        childCount: Int? = nil
+        childCount: Int? = nil,
+        fileIdentity: String? = nil,
+        fileIdentityStrength: FileIdentityStrength? = nil
     ) {
         self.uri = uri
         self.name = name
@@ -269,9 +319,43 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
         self.iCloudStatus = iCloudStatus
         self.gitStatus = gitStatus
         self.childCount = childCount
+        self.fileIdentity = fileIdentity
+        self.fileIdentityStrength = fileIdentityStrength
     }
 
-    public var isDirectory: Bool { kind.isDirectoryLike }
+    /// Effective identity strength: explicit classification wins. Otherwise infer from the legacy
+    /// token shape so mocks/providers written before R3 still get conservative treatment:
+    /// - `meta:<kind>:<size>:<mtime>` and `sftp:<date>:<size>` are metadata-only → `.weak`;
+    /// - `webdav:` / `s3:` tokens whose suffix is `<mtime>:<size>` are fallback metadata → `.weak`;
+    /// - other tokens (local `dev:ino:birth`, provider UUIDs, ETags) → `.strong`;
+    /// - no token → `.unknown`.
+    public var effectiveIdentityStrength: FileIdentityStrength {
+        if let fileIdentityStrength { return fileIdentityStrength }
+        guard let token = fileIdentity, !token.isEmpty else { return .unknown }
+        if token.hasPrefix("meta:") || token.hasPrefix("sftp:") {
+            return .weak
+        }
+        if token.hasPrefix("webdav:") || token.hasPrefix("s3:") {
+            let suffix = token.dropFirst(token.hasPrefix("webdav:") ? 7 : 3)
+            if RemoteWeakIdentityRule.isFallbackTimestampAndSize(suffix) {
+                return .weak
+            }
+        }
+        return .strong
+    }
+
+    /// Browser / presentation semantics: whether the item is navigable as a folder in the UI.
+    public var isBrowsableFolder: Bool { kind.isDirectoryLike }
+    public var isDirectory: Bool { isBrowsableFolder }
+    /// True when the item is a symbolic link, whether the provider set `isSymlink` or only the
+    /// `.symlink` kind. Copy/move code must never treat it as a regular file (R3-14).
+    public var isSymbolicLink: Bool { isSymlink || kind == .symlink }
+    /// Physical storage semantics: true for folders, volumes, application bundles and packages.
+    /// Transfer engines use this to recurse into `.app` / `.bundle` trees instead of streaming
+    /// them as a single regular file.
+    public var isPhysicalDirectory: Bool { kind.isPhysicalDirectory }
+    /// True for macOS application bundles and packages that are physically directories.
+    public var isPackage: Bool { kind == .application || kind == .package }
     public var isArchive: Bool { kind == .archive }
 
     /// Filename stem without extension (for regular files/archives); full name for folders or hidden dotfiles without secondary extension.
@@ -299,7 +383,7 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
         let prefix: String
         if isSymlink {
             prefix = "l"
-        } else if isDirectory {
+        } else if isPhysicalDirectory {
             prefix = "d"
         } else {
             prefix = "-"
@@ -330,7 +414,8 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
             isSymlink: isSymlink, symlinkTarget: symlinkTarget,
             posixPermissions: posixPermissions, ownerName: ownerName, groupName: groupName,
             tags: tags, customTagNames: customTagNames,
-            iCloudStatus: iCloudStatus, gitStatus: gitStatus, childCount: childCount
+            iCloudStatus: iCloudStatus, gitStatus: gitStatus, childCount: childCount,
+            fileIdentity: fileIdentity, fileIdentityStrength: fileIdentityStrength
         )
     }
 
@@ -343,7 +428,8 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
             isSymlink: isSymlink, symlinkTarget: symlinkTarget,
             posixPermissions: posixPermissions, ownerName: ownerName, groupName: groupName,
             tags: tags, customTagNames: customTagNames,
-            iCloudStatus: iCloudStatus, gitStatus: status, childCount: childCount
+            iCloudStatus: iCloudStatus, gitStatus: status, childCount: childCount,
+            fileIdentity: fileIdentity, fileIdentityStrength: fileIdentityStrength
         )
     }
 
@@ -356,7 +442,8 @@ public struct FileItem: Identifiable, Hashable, Codable, Sendable {
             isSymlink: isSymlink, symlinkTarget: symlinkTarget,
             posixPermissions: posixPermissions, ownerName: ownerName, groupName: groupName,
             tags: newTags, customTagNames: customTagNames,
-            iCloudStatus: iCloudStatus, gitStatus: gitStatus, childCount: childCount
+            iCloudStatus: iCloudStatus, gitStatus: gitStatus, childCount: childCount,
+            fileIdentity: fileIdentity, fileIdentityStrength: fileIdentityStrength
         )
     }
 }
@@ -573,13 +660,95 @@ public struct RemoteBookmark: Identifiable, Hashable, Codable, Sendable {
         self.host = host
         self.port = port
         self.username = username
-        self.basePath = basePath.isEmpty ? "/" : basePath
+        // SMB bookmarks: `basePath` is always stored relative to the share root, while the share
+        // itself lives in `shareName`. Normalize once here (R3-08): only a bookmark without an
+        // explicit share infers the share from the first basePath segment and strips it once; an
+        // explicit share never strips the basePath, so a legitimate share-named subfolder survives.
+        if protocolType == .smb {
+            let normalized = RemoteBookmark.normalizeSMB(shareName: shareName, basePath: basePath)
+            self.shareName = normalized.shareName
+            self.basePath = normalized.basePath
+        } else {
+            self.basePath = basePath.isEmpty ? "/" : basePath
+            self.shareName = shareName
+        }
         self.useTLS = useTLS
         self.bucket = bucket
         self.region = region
         self.endpointURL = endpointURL
         self.sshKeyPath = sshKeyPath
-        self.shareName = shareName
+    }
+
+    // MARK: - SMB Share / Base Path Normalization
+
+    /// Splits a possibly legacy SMB bookmark into `(shareName, basePath)` (R3-08 idempotent).
+    ///
+    /// - Explicit share name (non-empty): `basePath` is kept verbatim (normalized for leading
+    ///   slash only). Its first segment is NEVER stripped, so `/Public/media` under share `Public`
+    ///   remains the legitimate `/Public/media` subfolder.
+    /// - No explicit share: the first segment of `basePath` is inferred as the share and removed
+    ///   exactly once: `/Public/media` → `("Public", "/media")`, `/Public` → `("Public", "/")`,
+    ///   `/Public/Public/reports` → `("Public", "/Public/reports")`; `/` → `(nil, "/")`.
+    /// - Repeated calls / save-load cycles are a fixed point.
+    public static func normalizeSMB(shareName: String?, basePath: String) -> (shareName: String?, basePath: String) {
+        func segments(_ path: String) -> [String] {
+            path.split(separator: "/").map(String.init)
+        }
+        let baseSegments = segments(basePath)
+        let explicit = shareName?.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        // R3-08 idempotence: only a legacy bookmark WITHOUT an explicit share name needs the
+        // one-time first-segment inference/strip (`/Public/Public/reports` -> share `Public`,
+        // base `/Public/reports`). Once `shareName` is non-empty (explicitly supplied or already
+        // migrated), the base path is authoritative and its first segment is NEVER stripped —
+        // otherwise a legitimate share-named subfolder would be lost on every reload/save.
+        if let explicit, !explicit.isEmpty {
+            let relative = baseSegments.isEmpty ? "/" : "/" + baseSegments.joined(separator: "/")
+            return (explicit, relative)
+        }
+        var working = baseSegments
+        let inferred = working.first
+        if inferred != nil {
+            working.removeFirst()
+        }
+        let relative = working.isEmpty ? "/" : "/" + working.joined(separator: "/")
+        return (inferred, relative)
+    }
+
+    /// Share name used for SMB bookmarks, normalizing legacy persisted values.
+    public var smbShareName: String? {
+        guard protocolType == .smb else { return shareName }
+        return RemoteBookmark.normalizeSMB(shareName: shareName, basePath: basePath).shareName
+    }
+
+    /// Share-relative root path for SMB bookmarks, normalizing legacy persisted values.
+    public var smbRelativeBasePath: String {
+        guard protocolType == .smb else { return basePath }
+        return RemoteBookmark.normalizeSMB(shareName: shareName, basePath: basePath).basePath
+    }
+
+    /// Returns a copy whose persisted SMB fields are normalized once (called by
+    /// `RemoteBookmarkStore` on load/save so runtime VFS paths never need to strip share prefixes).
+    public func normalizedForStorage() -> RemoteBookmark {
+        guard protocolType == .smb else { return self }
+        var copy = self
+        let normalized = RemoteBookmark.normalizeSMB(shareName: shareName, basePath: basePath)
+        copy.shareName = normalized.shareName
+        copy.basePath = normalized.basePath
+        return copy
+    }
+
+    /// Maps a bookmark-relative SMB path to its local `/Volumes/<share>/<path>` mount URL.
+    /// Handles legacy bookmarks where `basePath` still contains a duplicated share prefix.
+    public func smbMountedURL(
+        remotePath: String,
+        volumesDirectory: URL = URL(fileURLWithPath: "/Volumes")
+    ) -> URL? {
+        guard protocolType == .smb, let share = smbShareName, !share.isEmpty else { return nil }
+        let mount = volumesDirectory.appendingPathComponent(share)
+        // `remotePath` is always share-relative (the VFS root maps to `/Volumes/<share>`); the
+        // legacy duplicate share prefix is stripped from `basePath` by `smbRelativeBasePath`.
+        let relative = remotePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return relative.isEmpty ? mount : mount.appendingPathComponent(relative)
     }
 
     public var effectivePort: Int {
@@ -588,7 +757,8 @@ public struct RemoteBookmark: Identifiable, Hashable, Codable, Sendable {
 
     /// Root VFS URI addressed by this bookmark's stable UUID.
     public var rootURI: FileURI {
-        FileURI.remote(scheme: protocolType.fileScheme, host: id.uuidString, path: basePath)
+        let effectiveBasePath = protocolType == .smb ? smbRelativeBasePath : basePath
+        return FileURI.remote(scheme: protocolType.fileScheme, host: id.uuidString, path: effectiveBasePath)
     }
 
     /// Keychain account identifier for storing password or secret access key.

@@ -74,7 +74,7 @@ public final class PaneActionBridge: BrowserActionDelegate {
     }
 
     public var canPaste: Bool {
-        CutboardState.shared.resolvePastePayload() != nil
+        (workspace?.cutboard ?? CutboardState.shared).resolvePastePayload() != nil
     }
 
     public var isReadOnlyDirectory: Bool {
@@ -211,7 +211,11 @@ public final class PaneActionBridge: BrowserActionDelegate {
     }
 
     public func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) {
-        workspace?.handleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+        _ = workspace?.handleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+    }
+
+    public func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, optionPressed: Bool) {
+        _ = workspace?.handleDrop(sourceURIs: sourceURIs, into: destinationURI, optionPressed: optionPressed)
     }
 }
 
@@ -247,8 +251,20 @@ public final class WorkspaceViewModel {
     public let externalTools: ExternalToolsManager
     public let systemIntegration: SystemIntegrationManager
     public let shortcutManager: ShortcutManager
-    public let globalHotkey: GlobalHotkeyManager
     public let updateManager: GitHubUpdateManager
+
+    /// Lazily resolved so isolated workspaces (tests) never construct `GlobalHotkeyManager.shared`,
+    /// whose initializer registers the Carbon global hotkey.
+    @ObservationIgnored
+    private var resolvedGlobalHotkey: GlobalHotkeyManager?
+
+    /// Native global summon hotkey manager. Resolved on first access.
+    public var globalHotkey: GlobalHotkeyManager {
+        if let resolvedGlobalHotkey { return resolvedGlobalHotkey }
+        let manager = GlobalHotkeyManager.shared
+        resolvedGlobalHotkey = manager
+        return manager
+    }
 
     // Multi-Tab State
     public var tabs: [BrowserTab] = []
@@ -350,9 +366,48 @@ public final class WorkspaceViewModel {
     public var showPostUpdatePermissionSheet: Bool = false
     public var editingRemoteBookmark: RemoteBookmark? = nil
     public var toastMessage: String? = nil
+    /// Archive source URIs currently being materialized for browsing (remote archive files or
+    /// nested archive entries). Exposed so views/observers can reflect the async loading state.
+    public private(set) var isLoadingArchive: Set<FileURI> = []
 
     @ObservationIgnored
     private var paneBridges: [UUID: PaneActionBridge] = [:]
+
+    @ObservationIgnored
+    private var archiveBrowseTasks: [FileURI: ArchiveBrowseTaskRecord] = [:]
+
+    /// A single in-flight archive materialization, tagged with a unique task ID so an older
+    /// materialization that finishes after the same source was reopened cannot clear or navigate
+    /// the newer task's state.
+    private struct ArchiveBrowseTaskRecord {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    /// A pane waiting for an in-flight archive materialization, together with the pane's navigation
+    /// epoch and request token captured when it asked for (or last re-clicked) this archive. A
+    /// completed materialization only navigates panes whose expectations are still current.
+    private final class PendingArchiveTarget {
+        weak var pane: PaneViewModel?
+        let paneID: UUID
+        let navigationEpoch: UInt64
+        let token: UUID
+
+        init(pane: PaneViewModel, navigationEpoch: UInt64, token: UUID) {
+            self.pane = pane
+            self.paneID = pane.id
+            self.navigationEpoch = navigationEpoch
+            self.token = token
+        }
+    }
+
+    @ObservationIgnored
+    private var archiveBrowseTargets: [FileURI: [PendingArchiveTarget]] = [:]
+
+    /// Current archive-browse request token per pane. A newer archive request for the same pane
+    /// replaces this token so older in-flight materializations skip that pane.
+    @ObservationIgnored
+    private var currentArchiveTokenByPaneID: [UUID: UUID] = [:]
 
     @ObservationIgnored
     private var volumeWatchTask: Task<Void, Never>?
@@ -368,18 +423,123 @@ public final class WorkspaceViewModel {
     @ObservationIgnored
     public var openMainWindowHandler: (@MainActor () -> Void)?
 
+    /// Injectable confirmation for items that cannot be moved to a Trash (remote VFS providers or
+    /// mounted volumes without a Trash). Returning `false` must cancel the entire request without
+    /// touching any item. Defaults to the native `NSAlert` prompt.
+    @ObservationIgnored
+    public var confirmPermanentDeleteHandler: (([FileURI], String) async -> Bool)?
+
+    /// Injectable confirmation for the explicit "立即永久删除…" menu action. Defaults to `NSAlert`.
+    @ObservationIgnored
+    public var confirmDeletePermanentlyHandler: (([FileItem]) async -> Bool)?
+
+    /// Injectable Quick Look presenter used by shortcut/menu dispatch. Defaults to
+    /// `QuickLookController.shared`; headless tests can replace it to verify dispatch without
+    /// creating a real `QLPreviewPanel` in a process that has no running AppKit event loop.
+    @ObservationIgnored
+    public var quickLookPresenter: (([FileItem]) -> Void)?
+
+    /// Test seam: when set, replaces `NSWorkspace` / `ExternalToolsManager` launches made by
+    /// `openItem` (non-local), `openInEditor` and the command palette. Receives the local URL to
+    /// open and the chosen editor descriptor (`nil` for the system default application).
+    /// Production leaves this `nil` so real apps/editors are launched normally.
+    @ObservationIgnored
+    public var workingCopyOpenHandler: ((URL, ExternalToolDescriptor?) -> Bool)?
+
+    /// Test seam: when set, replaces `ArchiveWorkingCopy.makeWorkingCopy(for:router:)` for
+    /// external opens / editor opens of non-local items. Receives the source URI and returns a
+    /// local working-copy URL. Production leaves this `nil`.
+    @ObservationIgnored
+    public var workingCopyMaker: ((FileURI) async throws -> URL)?
+
+    /// Test seam: when set, supplies the editor list used by `openInEditor` and the command
+    /// palette instead of `ExternalToolsManager` discovery. Production leaves this `nil`.
+    @ObservationIgnored
+    public var externalEditorsOverride: [ExternalToolDescriptor]?
+
+    /// Test seam: when set, receives the materialized archive workspaces still reachable from open
+    /// tabs/panes instead of running the production opportunistic workspace cleanup. This lets
+    /// headless tests verify tab-close release/cleanup bookkeeping without touching the shared
+    /// temp directory. Production leaves this `nil`.
+    @ObservationIgnored
+    public var archiveWorkspaceCleanupHandler: ((Set<URL>) -> Void)?
+
+    /// Test seam: when set, replaces `ArchiveBrowseTarget.materializeArchiveForBrowsing` for async
+    /// (remote / nested) archive opens. Receives the source archive URI and returns the local
+    /// archive file URL to browse. Production leaves this `nil`.
+    @ObservationIgnored
+    public var archiveMaterializationHandler: ((FileURI) async throws -> URL)?
+
+    /// Test seam: when set, receives the active working-copy URLs (live URLs plus the session-wide
+    /// active registry) instead of running the production opportunistic working-copy cleanup.
+    /// Production leaves this `nil`.
+    @ObservationIgnored
+    public var workingCopyCleanupHandler: ((Set<URL>) -> Void)?
+
+    /// Test seam: when set, is invoked from the detached production cleanup task after the real
+    /// stale-working-copy scan finishes, receiving the active URL set and the removed URLs. Lets
+    /// tests observe that the real disk cleanup runs off the main thread and completed.
+    /// Production leaves this `nil`.
+    @ObservationIgnored
+    public var workingCopyCleanupObserver: (@Sendable (Set<URL>, [URL]) -> Void)?
+
+    /// Test seam: when set, the real (detached) opportunistic working-copy cleanup scans this
+    /// isolated root instead of the shared temporary directory. Production leaves this `nil`.
+    @ObservationIgnored
+    public var workingCopyCleanupRootDirectory: URL?
+
+    /// When `false`, launch-time side effects (sidebar volume/cloud watchers, initial directory
+    /// load, PTY/global hotkey wiring, update check) are skipped. Production always uses `true`.
+    @ObservationIgnored
+    private let schedulesBackgroundWork: Bool
+
     // MARK: - Init
 
-    public init(router: VFSRouter = .shared) {
+    /// Creates a workspace. The defaults preserve production behavior (`WorkspaceViewModel.shared`).
+    /// Tests can inject isolated services and pass `scheduleBackgroundWork: false`; a matching
+    /// `TransferQueueEngine` is then built on the injected router/cutboard/undo manager.
+    public init(
+        router: VFSRouter = .shared,
+        cutboard: CutboardState = .shared,
+        undoManager: UndoTransactionManager = .shared,
+        transferEngine: TransferQueueEngine? = nil,
+        conflictResolver: ConflictResolver = .shared,
+        initialDirectoryURI: FileURI? = nil,
+        scheduleBackgroundWork: Bool = true,
+        shortcutManager: ShortcutManager = .shared,
+        startupCleanupWorkspaceDirectory: URL? = nil,
+        startupCleanupWorkingCopiesDirectory: URL? = nil,
+        startupCleanupWorkingCopyMaxCount: Int = ArchiveWorkingCopy.defaultWorkingCopyMaxCount,
+        startupCleanupWorkingCopyMaxAge: TimeInterval = ArchiveWorkingCopy.defaultWorkingCopyMaxAge,
+        startupCleanupWorkingCopyRecentGracePeriod: TimeInterval? = nil,
+        startupCleanupObserver: (@Sendable (_ workspaces: [URL], _ workingCopies: [URL]) -> Void)? = nil,
+        startupCleanupHashObserver: (@Sendable (URL) -> Void)? = nil
+    ) {
         self.router = router
-        self.transferEngine = .shared
-        self.conflictResolver = .shared
-        self.cutboard = .shared
-        self.undoManager = .shared
+        self.conflictResolver = conflictResolver
+        self.cutboard = cutboard
+        self.undoManager = undoManager
+        self.schedulesBackgroundWork = scheduleBackgroundWork
+        if let transferEngine {
+            self.transferEngine = transferEngine
+        } else if router === VFSRouter.shared,
+                  cutboard === CutboardState.shared,
+                  undoManager === UndoTransactionManager.shared,
+                  conflictResolver === ConflictResolver.shared {
+            self.transferEngine = .shared
+        } else {
+            // Isolated dependency graph: wire an engine that consumes the injected cutboard and
+            // records moves into the injected undo manager instead of the process-wide singletons.
+            self.transferEngine = TransferQueueEngine(
+                router: router,
+                conflictResolver: conflictResolver,
+                undoManager: undoManager,
+                cutboard: cutboard
+            )
+        }
         self.externalTools = .shared
         self.systemIntegration = .shared
-        self.shortcutManager = .shared
-        self.globalHotkey = .shared
+        self.shortcutManager = shortcutManager
         self.updateManager = .shared
 
         let defaults = UserDefaults.standard
@@ -396,7 +556,7 @@ public final class WorkspaceViewModel {
         let savedGrid = defaults.double(forKey: PrefKey.gridIconSize)
         self.gridIconSize = savedGrid >= 48 ? CGFloat(savedGrid) : 104
 
-        let startURI = Self.resolveInitialDirectoryURI()
+        let startURI = initialDirectoryURI ?? Self.resolveInitialDirectoryURI()
         let downloadsURI = FileURI.file(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads").path)
 
         let firstTab = BrowserTab(leftURI: startURI, rightURI: downloadsURI, isDualPane: false, router: router)
@@ -407,29 +567,68 @@ public final class WorkspaceViewModel {
         )
 
         configureTabPanes(firstTab)
-        loadSidebarData(initialURI: startURI)
-        wireGlobalCallbacks()
-
-        // Kick off initial directory load
-        firstTab.leftPane.navigate(to: startURI, recordHistory: false)
-
-        // Silently check GitHub Releases 3s after launch & present post-update FDA re-auth guidance
-        // when macOS invalidated ad-hoc TCC permissions across an upgrade (disabled during headless diagnostics).
-        let launchArgs = ProcessInfo.processInfo.arguments
-        let isDiagnosticLaunch = launchArgs.contains("--snapshot") || launchArgs.contains("--dump-tree")
-        if !isDiagnosticLaunch {
-            if systemIntegration.shouldPresentPostUpdatePermissionSheet {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 550_000_000)
-                    guard let self, self.systemIntegration.shouldPresentPostUpdatePermissionSheet else { return }
-                    self.showPostUpdatePermissionSheet = true
+        if scheduleBackgroundWork {
+            // R5-07: reclaim expired / over-capacity temporary artifacts left behind by earlier
+            // sessions (materialized archive workspaces and external working copies). Everything
+            // the background scan needs is snapshotted on the MainActor first, then the scan and
+            // any candidate SHA-256 reads run in a detached utility task; launch never blocks on
+            // directory enumeration or full-file hashes. `@TaskLocal` hash observation is bound
+            // inside the worker so tests can verify every hash ran off the main thread.
+            let startupActiveWorkingCopies = ArchiveWorkingCopy.activeWorkingCopyURLs
+            let startupWorkspacesDirectory = startupCleanupWorkspaceDirectory
+            let startupWorkingCopiesDirectory = startupCleanupWorkingCopiesDirectory
+            let startupWorkingCopyMaxCountValue = startupCleanupWorkingCopyMaxCount
+            let startupWorkingCopyMaxAgeValue = startupCleanupWorkingCopyMaxAge
+            let startupWorkingCopyGrace = startupCleanupWorkingCopyRecentGracePeriod
+            let startupObserver = startupCleanupObserver
+            let startupHashObserver = startupCleanupHashObserver
+            Task.detached(priority: .utility) {
+                let runCleanup: @Sendable () -> Void = {
+                    let result = WorkspaceViewModel.performStartupTemporaryCleanup(
+                        workspaceDirectory: startupWorkspacesDirectory,
+                        workingCopiesDirectory: startupWorkingCopiesDirectory,
+                        workingCopyMaxCount: startupWorkingCopyMaxCountValue,
+                        workingCopyMaxAge: startupWorkingCopyMaxAgeValue,
+                        workingCopyRecentGracePeriod: startupWorkingCopyGrace,
+                        workingCopyActiveURLs: startupActiveWorkingCopies
+                    )
+                    startupObserver?(result.workspaces, result.workingCopies)
+                }
+                if let startupHashObserver {
+                    ArchiveWorkingCopy.$onContentHashComputed.withValue({ url in
+                        startupHashObserver(url)
+                    }) {
+                        runCleanup()
+                    }
+                } else {
+                    runCleanup()
                 }
             }
 
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard let self else { return }
-                await self.updateManager.checkForUpdates(userInitiated: false)
+            loadSidebarData(initialURI: startURI)
+            wireGlobalCallbacks()
+
+            // Kick off initial directory load
+            firstTab.leftPane.navigate(to: startURI, recordHistory: false)
+
+            // Silently check GitHub Releases 3s after launch & present post-update FDA re-auth guidance
+            // when macOS invalidated ad-hoc TCC permissions across an upgrade (disabled during headless diagnostics).
+            let launchArgs = ProcessInfo.processInfo.arguments
+            let isDiagnosticLaunch = launchArgs.contains("--snapshot") || launchArgs.contains("--dump-tree")
+            if !isDiagnosticLaunch {
+                if systemIntegration.shouldPresentPostUpdatePermissionSheet {
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 550_000_000)
+                        guard let self, self.systemIntegration.shouldPresentPostUpdatePermissionSheet else { return }
+                        self.showPostUpdatePermissionSheet = true
+                    }
+                }
+
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self else { return }
+                    await self.updateManager.checkForUpdates(userInitiated: false)
+                }
             }
         }
     }
@@ -493,7 +692,9 @@ public final class WorkspaceViewModel {
     // MARK: - Go To Path & File Locate
 
     private func resignTextFirstResponderIfNeeded() {
-        guard let keyWindow = NSApp.keyWindow,
+        // Headless test/diagnostic processes may not have an NSApplication instance yet.
+        guard let application = NSApp,
+              let keyWindow = application.keyWindow,
               let responder = keyWindow.firstResponder,
               (responder is NSTextView) || (responder is NSTextField) else {
             return
@@ -693,6 +894,147 @@ public final class WorkspaceViewModel {
         return bridge
     }
 
+    // MARK: - Temporary Artifact Lifecycle (Archive Workspaces & Working Copies)
+
+    /// Reclaims expired or over-capacity temporary artifacts left behind by earlier sessions:
+    /// materialized archive workspaces under `TMPDIR/FolioArchiveWorkspaces` and external working
+    /// copies under `TMPDIR/FolioWorkingCopies`. Production launches this from `init` inside a
+    /// detached utility task when `scheduleBackgroundWork` is enabled, so the launch scan and any
+    /// candidate SHA-256 reads never run on the MainActor. The injectable roots/parameters keep
+    /// the policy deterministic in tests; the function itself is `nonisolated` and can be called
+    /// from any executor (existing unit tests call it synchronously).
+    ///
+    /// At launch no tab references a workspace yet, and age expiry follows the `maxAge` defaults
+    /// (24h for workspaces, 7d for working copies), so this only removes genuinely stale history.
+    /// Working copies registered as active for the session (``ArchiveWorkingCopy/activeWorkingCopyURLs``)
+    /// are always protected, and externally modified copies are retained until the extreme age
+    /// limit; `workingCopyActiveURLs` overrides the registry lookup for deterministic tests.
+    @discardableResult
+    public nonisolated static func performStartupTemporaryCleanup(
+        workspaceDirectory: URL? = nil,
+        workingCopiesDirectory: URL? = nil,
+        now: Date = Date(),
+        workspaceMaxCount: Int = ArchiveBrowseTarget.defaultWorkspaceMaxCount,
+        workspaceMaxAge: TimeInterval = ArchiveBrowseTarget.defaultWorkspaceMaxAge,
+        workspaceRecentGracePeriod: TimeInterval? = nil,
+        workingCopyMaxCount: Int = ArchiveWorkingCopy.defaultWorkingCopyMaxCount,
+        workingCopyMaxAge: TimeInterval = ArchiveWorkingCopy.defaultWorkingCopyMaxAge,
+        workingCopyRecentGracePeriod: TimeInterval? = nil,
+        workingCopyActiveURLs: Set<URL>? = nil
+    ) -> (workspaces: [URL], workingCopies: [URL]) {
+        let workspaces = ArchiveBrowseTarget.cleanupStaleWorkspaces(
+            in: workspaceDirectory,
+            maxCount: workspaceMaxCount,
+            maxAge: workspaceMaxAge,
+            recentGracePeriod: workspaceRecentGracePeriod,
+            now: now
+        )
+        let activeWorkingCopies = workingCopyActiveURLs ?? ArchiveWorkingCopy.activeWorkingCopyURLs
+        let workingCopies = ArchiveWorkingCopy.cleanupStaleWorkingCopies(
+            in: workingCopiesDirectory,
+            maxCount: workingCopyMaxCount,
+            maxAge: workingCopyMaxAge,
+            recentGracePeriod: workingCopyRecentGracePeriod,
+            now: now,
+            activeURLs: activeWorkingCopies
+        )
+        return (workspaces, workingCopies)
+    }
+
+    /// Materialized archive workspace file URLs referenced by `tabs`: the current location and the
+    /// back/forward history of both panes, so a workspace reachable through history stays active.
+    static func materializedArchiveWorkspaceURLs(in tabs: [BrowserTab]) -> Set<URL> {
+        var urls: Set<URL> = []
+        func collect(_ uri: FileURI) {
+            guard uri.isArchive, let hostPath = uri.archiveHostPath, !hostPath.isEmpty else { return }
+            urls.insert(URL(fileURLWithPath: hostPath))
+        }
+        for tab in tabs {
+            for pane in [tab.leftPane, tab.rightPane] {
+                collect(pane.currentURI)
+                pane.backStack.forEach(collect)
+                pane.forwardStack.forEach(collect)
+            }
+        }
+        return urls
+    }
+
+    /// Materialized archive workspaces currently reachable from open tabs/panes (current locations
+    /// and back/forward history). Active registry entries are released when a tab closes and no
+    /// remaining tab/history entry references its workspace.
+    public func liveArchiveWorkspaceURLs() -> Set<URL> {
+        Self.materializedArchiveWorkspaceURLs(in: tabs)
+    }
+
+    /// Releases active registry entries that were only referenced by `removedTabs`; workspaces
+    /// still referenced by a remaining tab, pane, or history entry stay active.
+    private func releaseArchiveWorkspacesReferenced(by removedTabs: [BrowserTab], remainingTabs: [BrowserTab]) {
+        let live = Self.materializedArchiveWorkspaceURLs(in: remainingTabs)
+        for url in Self.materializedArchiveWorkspaceURLs(in: removedTabs) where !live.contains(url) {
+            ArchiveBrowseTarget.releaseActiveWorkspace(url)
+        }
+    }
+
+    /// Releases active archive workspace references for archive URIs dropped from a pane's
+    /// navigation history (back-stack trim or forward-stack clear). A workspace still referenced by
+    /// any live tab/pane current URI or history stack (including another tab) stays active.
+    private func releaseArchiveWorkspacesDiscardedFromHistory(_ discardedURIs: [FileURI]) {
+        guard !discardedURIs.isEmpty else { return }
+        let livePaths = Set(Self.materializedArchiveWorkspaceURLs(in: tabs).map {
+            ($0.path as NSString).standardizingPath
+        })
+        for uri in discardedURIs where uri.isArchive {
+            guard let hostPath = uri.archiveHostPath, !hostPath.isEmpty else { continue }
+            let url = URL(fileURLWithPath: hostPath)
+            let path = (url.path as NSString).standardizingPath
+            guard !livePaths.contains(path) else { continue }
+            ArchiveBrowseTarget.releaseActiveWorkspace(url)
+        }
+    }
+
+    /// Opportunistically evicts expired / over-capacity archive workspaces that are inactive.
+    /// Active workspaces are the union of the registry (kept in sync by materialization and tab
+    /// close) and live tab references. `archiveWorkspaceCleanupHandler` lets tests observe the live
+    /// set without touching the shared temp directory.
+    private func cleanupArchiveWorkspacesOpportunistically(liveURLs: Set<URL>? = nil) {
+        let live = liveURLs ?? Self.materializedArchiveWorkspaceURLs(in: tabs)
+        if let archiveWorkspaceCleanupHandler {
+            archiveWorkspaceCleanupHandler(live)
+            return
+        }
+        let active = ArchiveBrowseTarget.activeWorkspaceURLs.union(live)
+        ArchiveBrowseTarget.cleanupStaleWorkspaces(activeURLs: active)
+    }
+
+    /// Opportunistically evicts stale / over-capacity external working copies. Copies opened in
+    /// this session are registered in `ArchiveWorkingCopy`'s active registry and passed to cleanup
+    /// together with any explicit live URLs, so they are never reclaimed while the session may
+    /// still hold them in an external app/editor. Recent and externally modified copies are
+    /// protected by the cleanup policy itself.
+    ///
+    /// The active URL set (and test seams) are snapshotted on the MainActor. The real disk scan
+    /// and any content hashing run in a detached utility task so opening a working copy never
+    /// blocks the UI thread on directory enumeration or full-file hashes.
+    /// `workingCopyCleanupHandler` lets tests observe the active set without touching the shared
+    /// temp directory (called on the MainActor, preserving existing test semantics).
+    private func cleanupWorkingCopiesOpportunistically(liveURLs: Set<URL> = []) {
+        let active = liveURLs.union(ArchiveWorkingCopy.activeWorkingCopyURLs)
+        let handler = workingCopyCleanupHandler
+        let root = workingCopyCleanupRootDirectory
+        let observer = workingCopyCleanupObserver
+        if let handler {
+            handler(active)
+            return
+        }
+        Task.detached(priority: .utility) {
+            let removed = ArchiveWorkingCopy.cleanupStaleWorkingCopies(
+                in: root,
+                activeURLs: active
+            )
+            observer?(active, removed)
+        }
+    }
+
     // MARK: - Tab & Dual-Pane Management
 
     public func openNewTab(uri: FileURI? = nil, highlightURIs: [FileURI] = []) {
@@ -746,19 +1088,65 @@ public final class WorkspaceViewModel {
     }
 
     private func recordClosedTabs(_ removed: [BrowserTab]) {
+        let removedPaneIDs = Set(removed.flatMap { [$0.leftPane.id, $0.rightPane.id] })
         for tab in removed {
             closedTabs.append(ClosedTabSnapshot(
                 leftURI: tab.leftPane.currentURI,
                 rightURI: tab.rightPane.currentURI,
                 isDualPane: tab.isDualPane
             ))
+            // Detach both panes before dropping the tab: cancels in-flight loads/git/spotlight
+            // tasks, stops directory watching, clears callbacks, and removes the action bridges so
+            // nothing keeps a closed BrowserTab / PaneViewModel graph alive.
+            tab.leftPane.tearDown()
+            tab.rightPane.tearDown()
             paneBridges.removeValue(forKey: tab.leftPane.id)
             paneBridges.removeValue(forKey: tab.rightPane.id)
+        }
+        // Never retain closed panes as archive-materialization targets; cancel materialization
+        // that no longer has any live target pane.
+        if !removedPaneIDs.isEmpty {
+            for paneID in removedPaneIDs {
+                currentArchiveTokenByPaneID.removeValue(forKey: paneID)
+            }
+            var emptiedSources: [FileURI] = []
+            var updatedTargets: [FileURI: [PendingArchiveTarget]] = [:]
+            for (sourceURI, targets) in archiveBrowseTargets {
+                let remaining = targets.filter { record in
+                    !removedPaneIDs.contains(record.paneID) && record.pane != nil
+                }
+                if remaining.isEmpty {
+                    emptiedSources.append(sourceURI)
+                } else if remaining.count != targets.count {
+                    updatedTargets[sourceURI] = remaining
+                }
+            }
+            for sourceURI in emptiedSources {
+                archiveBrowseTargets.removeValue(forKey: sourceURI)
+                if let record = archiveBrowseTasks.removeValue(forKey: sourceURI) {
+                    record.task.cancel()
+                }
+                isLoadingArchive.remove(sourceURI)
+            }
+            for (sourceURI, targets) in updatedTargets {
+                archiveBrowseTargets[sourceURI] = targets
+            }
         }
         let overflow = closedTabs.count - Self.maxClosedTabs
         if overflow > 0 {
             closedTabs.removeFirst(overflow)
         }
+
+        // Materialized archive workspaces are disposable: release active references that were
+        // only reachable from the closed tabs (keeping workspaces still referenced by a remaining
+        // tab, pane, or back/forward history entry), then opportunistically evict expired /
+        // over-capacity inactive workspaces.
+        let removedTabIDs = Set(removed.map(\.id))
+        let remainingTabs = tabs.filter { !removedTabIDs.contains($0.id) }
+        releaseArchiveWorkspacesReferenced(by: removed, remainingTabs: remainingTabs)
+        cleanupArchiveWorkspacesOpportunistically(
+            liveURLs: Self.materializedArchiveWorkspaceURLs(in: remainingTabs)
+        )
     }
 
     public func closeTab(id: UUID) {
@@ -881,17 +1269,19 @@ public final class WorkspaceViewModel {
     /// the window while Folio stayed alive in the Dock.
     @discardableResult
     public func summonOrOpenMainWindow() -> Bool {
-        NSApp.unhide(nil)
+        // Headless (unit test / diagnostic) processes may not have an NSApplication instance yet.
+        guard let application = NSApp else { return false }
+        application.unhide(nil)
         NSRunningApplication.current.activate(options: [.activateAllWindows])
-        NSApp.activate()
+        application.activate()
 
-        if let win = MainBrowserWindowMatcher.selectBestWindow(from: NSApp.windows) {
+        if let win = MainBrowserWindowMatcher.selectBestWindow(from: application.windows) {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }
             win.makeKeyAndOrderFront(nil)
             win.orderFrontRegardless()
-            NSApp.activate()
+            application.activate()
             return true
         }
 
@@ -1009,6 +1399,41 @@ public final class WorkspaceViewModel {
 
     // MARK: - Core File Operations
 
+    /// Notice shown whenever an external app/editor opens a materialized temporary working copy:
+    /// edits are applied only to that temporary copy and are never written back to the original
+    /// archive entry or remote file.
+    public static let workingCopyToast = "已以临时副本打开（修改不会写回原压缩包）"
+    /// Working-copy notice for remote files (SFTP/WebDAV/S3/SMB): edits stay in the temporary copy.
+    public static let workingCopyRemoteToast = "已以临时副本打开（修改不会写回原远程文件）"
+    /// Working-copy notice for selections mixing archive members and remote files.
+    public static let workingCopyMixedToast = "已以临时副本打开（修改不会写回原压缩包或远程文件）"
+    /// Notice shown when a new transfer enqueue is rejected because an in-app update has paused
+    /// admissions for its replace/relaunch window (no job is created, no success toast/refresh).
+    public static let updateRelaunchEnqueuePausedToast = "正在准备安装更新，已暂停接受新的传输任务"
+
+    /// Source-specific working-copy notice. Archive members, remote files, and mixed selections
+    /// get distinct wording; local URIs are edited in place and ignored. Empty/local-only input
+    /// falls back to the archive-only constant.
+    public static func workingCopyToast(for uris: [FileURI]) -> String {
+        var hasArchive = false
+        var hasRemote = false
+        for uri in uris {
+            if uri.isArchive {
+                hasArchive = true
+            } else if uri.isRemote {
+                hasRemote = true
+            }
+        }
+        switch (hasArchive, hasRemote) {
+        case (true, true):
+            return workingCopyMixedToast
+        case (false, true):
+            return workingCopyRemoteToast
+        default:
+            return workingCopyToast
+        }
+    }
+
     public func openItem(_ item: FileItem, in pane: PaneViewModel? = nil) {
         let targetPane = pane ?? activePane
         if item.isDirectory {
@@ -1022,29 +1447,179 @@ public final class WorkspaceViewModel {
         if let localURL = item.uri.localFileURL {
             NSWorkspace.shared.open(localURL)
         } else {
+            // Archive members and remote files are streamed into an independent working copy
+            // (never the shared read-only preview cache) before handing them to the system. The
+            // copy is temporary: edits made by the external app are never written back to the
+            // original archive/remote file, so the success toast states this explicitly.
             Task {
                 do {
-                    let tempURL = try await router.materializeToLocalTemp(uri: item.uri)
-                    await MainActor.run {
-                        _ = NSWorkspace.shared.open(tempURL)
+                    let workingURL = try await self.makeWorkingCopy(for: item.uri)
+                    // Register before handing the copy to the external app so a cleanup pass
+                    // triggered by a concurrent open cannot reclaim the copy that was just opened.
+                    ArchiveWorkingCopy.registerActiveWorkingCopy(workingURL)
+                    if self.launchExternally(url: workingURL, editor: nil) {
+                        self.showToast(Self.workingCopyToast(for: [item.uri]))
+                    } else {
+                        ArchiveWorkingCopy.unregisterActiveWorkingCopy(workingURL)
+                        self.showToast("无法打开文件：未找到可打开该文件的应用")
                     }
                 } catch {
-                    await MainActor.run {
-                        self.showToast("无法打开文件：\(error.localizedDescription)")
-                    }
+                    self.showToast("无法打开文件：\(error.localizedDescription)")
                 }
+                self.cleanupWorkingCopiesOpportunistically()
             }
         }
     }
 
     public func browseArchive(_ item: FileItem, in pane: PaneViewModel? = nil) {
         let targetPane = pane ?? activePane
-        if let localPath = item.uri.localFileURL?.path {
+
+        // 1) Local archive file: addressable directly as `archive://<host>!/`, no copy needed.
+        if item.uri.isLocal, let localPath = item.uri.localFileURL?.path {
             let archiveURI = FileURI.archive(filePath: localPath, innerPath: "")
+            // A direct local archive open is a newer request for this pane and supersedes any
+            // in-flight remote archive expectation for it.
+            currentArchiveTokenByPaneID.removeValue(forKey: targetPane.id)
             targetPane.navigate(to: archiveURI, recordHistory: true)
             showToast("已以虚拟目录直读压缩包「\(item.name)」")
-        } else if item.uri.isArchive {
-            targetPane.navigate(to: item.uri, recordHistory: true)
+            return
+        }
+
+        // 2) Remote archive file or archive nested inside another archive: raw
+        //    `archive://outer!/inner.zip` / remote archive URIs are NOT addressable by the archive
+        //    provider, so stream the archive to a managed local file first and browse that root.
+        guard item.isArchive else { return }
+        let sourceURI = item.uri
+
+        if archiveBrowseTasks[sourceURI] != nil {
+            // Deduplicate concurrent clicks on the same archive: reuse the in-flight materialization
+            // and refresh this pane's expectation (current navigation epoch + fresh request token)
+            // so a re-click after navigating away still navigates when the archive is ready.
+            registerArchiveTarget(pane: targetPane, for: sourceURI)
+            showToast("正在加载压缩包「\(item.name)」…")
+            return
+        }
+
+        registerArchiveTarget(pane: targetPane, for: sourceURI)
+        isLoadingArchive.insert(sourceURI)
+        showToast("正在加载压缩包「\(item.name)」…")
+
+        let materializationHandler = archiveMaterializationHandler
+        let router = self.router
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let materializedURL: URL
+                if let materializationHandler {
+                    materializedURL = try await materializationHandler(sourceURI)
+                } else {
+                    materializedURL = try await ArchiveBrowseTarget.materializeArchiveForBrowsing(
+                        uri: sourceURI,
+                        router: router
+                    )
+                }
+                // Ownership check BEFORE touching any shared task/target/loading state: a newer
+                // task for the same source supersedes this one, so release only this task's own
+                // materialized workspace and leave the new task untouched.
+                guard self.isCurrentArchiveTask(sourceURI: sourceURI, taskID: taskID) else {
+                    ArchiveBrowseTarget.releaseActiveWorkspace(materializedURL)
+                    return
+                }
+                let rootURI = ArchiveBrowseTarget.archiveRootURI(forMaterializedArchive: materializedURL)
+                // Registered by `materializeArchiveForBrowsing`; registering again makes the
+                // app-level ownership explicit and idempotent (test seams may not register).
+                ArchiveBrowseTarget.registerActiveWorkspace(materializedURL)
+                let targets = self.archiveBrowseTargets.removeValue(forKey: sourceURI) ?? []
+                self.archiveBrowseTasks.removeValue(forKey: sourceURI)
+                self.isLoadingArchive.remove(sourceURI)
+                if Task.isCancelled {
+                    // The requesting tab(s) closed while materializing: no pane will ever reference
+                    // this workspace, so drop its active reference (stale cleanup reclaims it).
+                    self.consumeArchiveTokens(for: targets)
+                    ArchiveBrowseTarget.releaseActiveWorkspace(materializedURL)
+                    return
+                }
+                let validTargets = self.validArchiveTargets(for: targets)
+                // Consume this archive's expectations. Skipped panes that already moved on to a
+                // newer archive expectation keep their newer token.
+                self.consumeArchiveTokens(for: targets)
+                guard !validTargets.isEmpty else {
+                    // Every requesting pane navigated away, was superseded by a newer archive
+                    // request, or was closed while materializing: skip stale panes silently and
+                    // release the unused workspace reference (no success toast).
+                    ArchiveBrowseTarget.releaseActiveWorkspace(materializedURL)
+                    return
+                }
+                for target in validTargets {
+                    guard let pane = target.pane else { continue }
+                    pane.navigate(to: rootURI, recordHistory: true)
+                }
+                self.showToast("已以虚拟目录直读压缩包「\(item.name)」")
+                self.cleanupArchiveWorkspacesOpportunistically()
+            } catch {
+                // A superseded task's failure must stay silent and must not clear the newer task's
+                // targets/loading state or surface a stale error toast.
+                guard self.isCurrentArchiveTask(sourceURI: sourceURI, taskID: taskID) else { return }
+                let targets = self.archiveBrowseTargets.removeValue(forKey: sourceURI) ?? []
+                self.archiveBrowseTasks.removeValue(forKey: sourceURI)
+                self.isLoadingArchive.remove(sourceURI)
+                self.consumeArchiveTokens(for: targets)
+                // A cancellation caused by closing the tab that requested the archive browse must
+                // not surface a failure toast (the user deliberately closed the tab).
+                if Task.isCancelled { return }
+                self.showToast("无法打开压缩包「\(item.name)」：\(error.localizedDescription)")
+            }
+        }
+        archiveBrowseTasks[sourceURI] = ArchiveBrowseTaskRecord(id: taskID, task: task)
+    }
+
+    /// Whether `taskID` is still the registered owner of the in-flight materialization for
+    /// `sourceURI`. A closed tab, newer task, or completed task all make an older task non-owner.
+    private func isCurrentArchiveTask(sourceURI: FileURI, taskID: UUID) -> Bool {
+        archiveBrowseTasks[sourceURI]?.id == taskID
+    }
+
+    /// Registers (or refreshes) `pane`'s expectation for an in-flight archive materialization:
+    /// records the pane's current navigation epoch and installs a fresh request token as the
+    /// pane's current archive expectation, superseding any older in-flight archive request.
+    private func registerArchiveTarget(pane: PaneViewModel, for sourceURI: FileURI) {
+        let token = UUID()
+        let target = PendingArchiveTarget(
+            pane: pane,
+            navigationEpoch: pane.navigationEpoch,
+            token: token
+        )
+        var targets = archiveBrowseTargets[sourceURI] ?? []
+        targets.removeAll { $0.paneID == pane.id }
+        targets.append(target)
+        archiveBrowseTargets[sourceURI] = targets
+        currentArchiveTokenByPaneID[pane.id] = token
+    }
+
+    /// Clears this archive request's token from panes that still point at it. Panes whose current
+    /// token belongs to a newer archive request are left untouched.
+    private func consumeArchiveTokens(for targets: [PendingArchiveTarget]) {
+        for target in targets where currentArchiveTokenByPaneID[target.paneID] == target.token {
+            currentArchiveTokenByPaneID.removeValue(forKey: target.paneID)
+        }
+    }
+
+    /// Pending targets that are still valid when a materialization completes: the pane must still
+    /// be alive in `tabs`, not torn down, at the recorded navigation epoch, and this request's
+    /// token must still be the pane's current archive expectation.
+    private func validArchiveTargets(for targets: [PendingArchiveTarget]) -> [PendingArchiveTarget] {
+        let livePaneIDs = Set(tabs.flatMap { [$0.leftPane.id, $0.rightPane.id] })
+        return targets.filter { target in
+            guard let pane = target.pane,
+                  livePaneIDs.contains(target.paneID),
+                  pane.id == target.paneID,
+                  !pane.isDetached,
+                  pane.navigationEpoch == target.navigationEpoch,
+                  currentArchiveTokenByPaneID[target.paneID] == target.token else {
+                return false
+            }
+            return true
         }
     }
 
@@ -1061,8 +1636,40 @@ public final class WorkspaceViewModel {
 
     public func cutItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
-        cutboard.cut(items.map(\.uri))
+        let uris = items.map(\.uri)
+        // Validate BEFORE touching the cutboard: read-only archive entries (and any other
+        // non-movable provider) must never enter ghost-cut state, and a rejected cut must leave
+        // any existing cut/copy state untouched.
+        guard router.canCut(uris: uris) else {
+            showToast(Self.uncuttableSelectionToast(for: items, router: router))
+            return
+        }
+        cutboard.cut(uris)
         showToast("已剪切 \(items.count) 项 · 切至目标目录按 ⌘V 移动，Esc 取消")
+    }
+
+    /// Whether the active pane's current selection can enter cut (move) state.
+    /// Read-only archive entries (and mixed selections containing them) are not movable.
+    public var canCutSelection: Bool {
+        canCut(activePane.selectedItems)
+    }
+
+    /// Whether every given item can be cut/moved. Empty selections are not cuttable.
+    public func canCut(_ items: [FileItem]) -> Bool {
+        router.canCut(uris: items.map(\.uri))
+    }
+
+    /// User-facing explanation for a rejected cut, distinguishing an archive-only selection from
+    /// a mixed selection that contains non-movable items.
+    static func uncuttableSelectionToast(for items: [FileItem], router: VFSRouter) -> String {
+        let blocked = items.filter { !router.capabilities(for: $0.uri).contains(.move) }
+        let archiveOnly = !blocked.isEmpty
+            && blocked.count == items.count
+            && blocked.allSatisfy { $0.uri.isArchive }
+        if archiveOnly {
+            return "只读压缩包内文件不支持剪切，请使用复制"
+        }
+        return "所选项目中包含不支持移动/剪切的项目（如只读压缩包），请使用复制"
     }
 
     public func copyItems(_ items: [FileItem]) {
@@ -1078,7 +1685,11 @@ public final class WorkspaceViewModel {
             return
         }
         guard let jobID = transferEngine.pasteFromCutboard(to: targetDir) else {
-            showToast("剪贴板中没有可粘贴的文件")
+            if transferEngine.isAcceptingNewEnqueues {
+                showToast("剪贴板中没有可粘贴的文件")
+            } else {
+                showToast(Self.updateRelaunchEnqueuePausedToast)
+            }
             return
         }
         let isMove = cutboard.isCutting
@@ -1095,6 +1706,12 @@ public final class WorkspaceViewModel {
     public func duplicateItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
         let jobIDs = transferEngine.enqueueDuplicate(sources: items.map(\.uri))
+        guard !jobIDs.isEmpty else {
+            if !transferEngine.isAcceptingNewEnqueues {
+                showToast(Self.updateRelaunchEnqueuePausedToast)
+            }
+            return
+        }
         showToast("正在创建 \(items.count) 项副本…")
         for id in jobIDs {
             refreshAfterJob(id)
@@ -1111,10 +1728,21 @@ public final class WorkspaceViewModel {
         let router = self.router
         Task {
             let baseURI = dir.appendingPathComponent("新建文件夹", isDirectory: true)
-            let finalURI = await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: true, router: router)
+            let finalURI: FileURI
+            do {
+                finalURI = try await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: true, router: router)
+            } catch {
+                // A failed existence probe (timeout, auth, permission) must abort creation instead
+                // of assuming the candidate name is free and potentially overwriting an item.
+                await MainActor.run {
+                    self.showToast("新建文件夹失败：无法确认目标名称是否可用（\(error.localizedDescription)）")
+                }
+                return
+            }
             do {
                 try await self.undoManager.performCreateDirectory(at: finalURI)
                 await MainActor.run {
+                    self.invalidateFolderSizes(for: [finalURI])
                     self.reloadVisiblePanes(matching: dir)
                     pane.selectedURIs = [finalURI]
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1140,13 +1768,23 @@ public final class WorkspaceViewModel {
         let router = self.router
         Task {
             let baseURI = dir.appendingPathComponent(template.defaultFilename, isDirectory: false)
-            let finalURI = await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: false, router: router)
+            let finalURI: FileURI
+            do {
+                finalURI = try await Self.resolveUniqueURI(baseURI: baseURI, isDirectory: false, router: router)
+            } catch {
+                // Never treat a failed probe as "name is free": abort and tell the user why.
+                await MainActor.run {
+                    self.showToast("新建文件失败：无法确认目标名称是否可用（\(error.localizedDescription)）")
+                }
+                return
+            }
             do {
                 try await self.undoManager.performCreateFile(at: finalURI, contents: template.defaultContents)
                 if template == .shellScript, let local = finalURI.localFileURL {
                     try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: local.path)
                 }
                 await MainActor.run {
+                    self.invalidateFolderSizes(for: [finalURI])
                     self.reloadVisiblePanes(matching: dir)
                     pane.selectedURIs = [finalURI]
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -1162,12 +1800,15 @@ public final class WorkspaceViewModel {
         }
     }
 
-    private nonisolated static func resolveUniqueURI(baseURI: FileURI, isDirectory: Bool, router: VFSRouter) async -> FileURI {
-        if !(await router.exists(at: baseURI)) {
+    /// Resolves a collision-free URI for a new file/folder using the three-state `probeItem` API.
+    /// A probe failure throws so callers abort creation instead of mistaking a timeout/auth error
+    /// for "name is free" and overwriting an existing item.
+    nonisolated static func resolveUniqueURI(baseURI: FileURI, isDirectory: Bool, router: VFSRouter) async throws -> FileURI {
+        if try await router.probeItem(at: baseURI) == nil {
             return baseURI
         }
-        return await ConflictResolver.uniqueKeepBothURI(for: baseURI, isDirectory: isDirectory) { candidate in
-            await router.exists(at: candidate)
+        return try await ConflictResolver.uniqueKeepBothURIThrowing(for: baseURI, isDirectory: isDirectory) { candidate in
+            try await router.probeItem(at: candidate) != nil
         }
     }
 
@@ -1179,6 +1820,7 @@ public final class WorkspaceViewModel {
             do {
                 try await self.undoManager.performRename(from: item.uri, to: destURI)
                 await MainActor.run {
+                    self.invalidateFolderSizes(for: [item.uri, destURI])
                     self.reloadAllVisiblePanes()
                     self.activePane.selectedURIs = [destURI]
                     self.showToast("已重命名为「\(trimmed)」")
@@ -1193,89 +1835,182 @@ public final class WorkspaceViewModel {
 
     public func trashItems(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
-        Task {
-            do {
-                let records = try await self.undoManager.performTrash(uris: items.map(\.uri))
-                await MainActor.run {
-                    self.reloadAllVisiblePanes()
-                    if records.count == items.count {
-                        self.showToast("已移至废纸篓（\(items.count) 项，按 ⌘Z 可撤销）")
-                    } else {
-                        self.showToast("已移至废纸篓（\(items.count) 项）")
-                    }
-                }
-            } catch TransferError.trashNotSupportedOnVolume(let volumeName, let unsupportedURIs) {
-                await MainActor.run {
-                    self.reloadAllVisiblePanes()
-                    self.confirmAndDeleteFromTrashlessVolume(
-                        uris: unsupportedURIs,
-                        volumeName: volumeName
-                    )
-                }
-            } catch {
-                await MainActor.run {
-                    self.showToast("移至废纸篓失败：\(error.localizedDescription)")
-                }
-            }
+        Task { [weak self] in
+            _ = await self?.trashItemsAsync(items)
         }
     }
 
-    private func confirmAndDeleteFromTrashlessVolume(uris: [FileURI], volumeName: String) {
-        guard !uris.isEmpty else { return }
+    /// Async-testable entry point for Cmd+Delete / "移至废纸篓".
+    ///
+    /// Delegates to `TrashCoordinator`: items on storage with a Trash are moved to the macOS Trash
+    /// (undoable); items on remote VFS providers or mounted volumes without a Trash NEVER silently
+    /// fall back to permanent deletion — the user must confirm an explicit permanent-delete prompt,
+    /// and declining performs zero operations and shows no success toast.
+    ///
+    /// - Returns the coordinator outcome for `.completed` / `.cancelled`, or `nil` when the request
+    ///   failed (a failure toast has already been shown).
+    @discardableResult
+    public func trashItemsAsync(_ items: [FileItem]) async -> TrashOutcome? {
+        guard !items.isEmpty else { return .empty }
+        let uris = items.map(\.uri)
+        let uniqueCount = Set(uris).count
+        let coordinator = TrashCoordinator(router: router, undoManager: undoManager)
+        do {
+            let outcome = try await coordinator.trash(uris: uris) { [weak self] unsupportedURIs, volumeName in
+                guard let self else { return false }
+                return await self.confirmPermanentDeletion(for: unsupportedURIs, volumeName: volumeName)
+            }
+            switch outcome {
+            case .empty:
+                return .empty
+            case .cancelled:
+                // User declined the permanent-delete prompt: nothing was touched, so do not reload
+                // and never show a "moved to Trash" / "deleted" success toast.
+                return .cancelled
+            case .completed(let records, let permanentlyDeletedCount):
+                invalidateFolderSizes(for: uris)
+                reloadAllVisiblePanes()
+                let trashedCount = max(0, uniqueCount - permanentlyDeletedCount)
+                showToast(Self.trashOutcomeToast(
+                    trashedCount: trashedCount,
+                    permanentlyDeletedCount: permanentlyDeletedCount,
+                    hasUndoRecords: !records.isEmpty
+                ))
+                return outcome
+            }
+        } catch TrashCoordinatorError.partialPermanentDeletion(let deletedCount, let underlying) {
+            // Some unsupported items were already permanently deleted before a later delete failed.
+            invalidateFolderSizes(for: uris)
+            reloadAllVisiblePanes()
+            let partial = TrashCoordinatorError.partialPermanentDeletion(
+                deletedCount: deletedCount,
+                underlying: underlying
+            )
+            showToast(partial.errorDescription ?? "已永久删除 \(deletedCount) 项，但后续删除失败：\(underlying)")
+            return nil
+        } catch is CancellationError {
+            invalidateFolderSizes(for: uris)
+            reloadAllVisiblePanes()
+            return nil
+        } catch {
+            invalidateFolderSizes(for: uris)
+            reloadAllVisiblePanes()
+            showToast("移至废纸篓失败：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// Builds an accurate toast for a completed trash request: "已移至废纸篓" is used only for items
+    /// that were actually trashed, "已永久删除" only for explicitly confirmed permanent deletions,
+    /// and the ⌘Z undo hint appears only when Trash records exist.
+    static func trashOutcomeToast(
+        trashedCount: Int,
+        permanentlyDeletedCount: Int,
+        hasUndoRecords: Bool
+    ) -> String {
+        if trashedCount == 0 && permanentlyDeletedCount == 0 {
+            return "未删除任何项目"
+        }
+        if trashedCount == 0 {
+            return "已永久删除 \(permanentlyDeletedCount) 项"
+        }
+        if permanentlyDeletedCount == 0 {
+            return hasUndoRecords
+                ? "已移至废纸篓（\(trashedCount) 项，按 ⌘Z 可撤销）"
+                : "已移至废纸篓（\(trashedCount) 项）"
+        }
+        let base = "已永久删除 \(permanentlyDeletedCount) 项，已移至废纸篓 \(trashedCount) 项"
+        return hasUndoRecords ? "\(base)（废纸篓项目可按 ⌘Z 撤销）" : base
+    }
+
+    private func confirmPermanentDeletion(for uris: [FileURI], volumeName: String) async -> Bool {
+        if let handler = confirmPermanentDeleteHandler {
+            return await handler(uris, volumeName)
+        }
+        return Self.presentPermanentDeleteAlert(for: uris, volumeName: volumeName)
+    }
+
+    /// Text used by the permanent-delete confirmation for items whose storage has no Trash.
+    static func permanentDeleteConfirmationText(
+        for uris: [FileURI],
+        volumeName: String
+    ) -> (message: String, informative: String) {
+        let target = uris.count == 1
+            ? "「\(uris[0].lastPathComponent)」"
+            : "这 \(uris.count) 个项目"
+        let message = "「\(volumeName)」不支持废纸篓，是否立即永久删除\(target)？"
+        let informative = "该位置没有可用的系统废纸篓（远程文件系统或不支持废纸篓的宗卷）。选择「立即删除」将直接永久删除项目，无法通过 ⌘Z 撤销；选择「取消」不会删除任何内容。"
+        return (message, informative)
+    }
+
+    private static func presentPermanentDeleteAlert(for uris: [FileURI], volumeName: String) -> Bool {
+        let text = permanentDeleteConfirmationText(for: uris, volumeName: volumeName)
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = uris.count == 1
-            ? "宗卷「\(volumeName)」不支持废纸篓，是否立即删除「\(uris[0].lastPathComponent)」？"
-            : "宗卷「\(volumeName)」不支持废纸篓，是否立即删除这 \(uris.count) 个项目？"
-        alert.informativeText = "该挂载卷宗没有系统废纸篓。选择「立即删除」将直接从挂载盘中删除项目，无法通过 ⌘Z 撤销（部分网盘可在其网页端回收站中找回）。"
+        alert.messageText = text.message
+        alert.informativeText = text.informative
         alert.addButton(withTitle: "立即删除")
         alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        Task {
-            do {
-                for uri in uris {
-                    try await self.router.deletePermanently(itemAt: uri)
-                }
-                await MainActor.run {
-                    self.reloadAllVisiblePanes()
-                    self.showToast("已从「\(volumeName)」删除 \(uris.count) 项")
-                }
-            } catch {
-                await MainActor.run {
-                    self.showToast("删除失败：\(error.localizedDescription)")
-                }
-            }
-        }
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     public func deletePermanently(_ items: [FileItem]) {
         guard !items.isEmpty else { return }
+        Task { [weak self] in
+            _ = await self?.deletePermanentlyAsync(items)
+        }
+    }
+
+    /// Async-testable entry point for the explicit "立即永久删除…" action. Always asks for
+    /// confirmation first; returns the number of deleted items, or `nil` when cancelled / nothing
+    /// was deleted.
+    @discardableResult
+    public func deletePermanentlyAsync(_ items: [FileItem]) async -> Int? {
+        guard !items.isEmpty else { return 0 }
+        guard await confirmDeletePermanently(for: items) else { return nil }
+
+        var deletedCount = 0
+        do {
+            for item in items {
+                try await router.deletePermanently(itemAt: item.uri)
+                deletedCount += 1
+            }
+            invalidateFolderSizes(for: items.map(\.uri))
+            reloadAllVisiblePanes()
+            showToast("已永久删除 \(deletedCount) 项")
+            return deletedCount
+        } catch {
+            invalidateFolderSizes(for: items.map(\.uri))
+            reloadAllVisiblePanes()
+            if deletedCount > 0 {
+                showToast("已永久删除 \(deletedCount) 项，但后续删除失败：\(error.localizedDescription)")
+            } else {
+                showToast("永久删除失败：\(error.localizedDescription)")
+            }
+            return deletedCount > 0 ? deletedCount : nil
+        }
+    }
+
+    private func confirmDeletePermanently(for items: [FileItem]) async -> Bool {
+        if let handler = confirmDeletePermanentlyHandler {
+            return await handler(items)
+        }
+        let text = Self.deletePermanentlyConfirmationText(for: items)
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = items.count == 1
-            ? "确定要立即永久删除「\(items[0].name)」吗？"
-            : "确定要立即永久删除这 \(items.count) 个项目吗？"
-        alert.informativeText = "此操作不可撤销，文件不会进入废纸篓。"
+        alert.messageText = text.message
+        alert.informativeText = text.informative
         alert.addButton(withTitle: "永久删除")
         alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        return alert.runModal() == .alertFirstButtonReturn
+    }
 
-        Task {
-            do {
-                for item in items {
-                    try await self.router.deletePermanently(itemAt: item.uri)
-                }
-                await MainActor.run {
-                    self.reloadAllVisiblePanes()
-                    self.showToast("已永久删除 \(items.count) 项")
-                }
-            } catch {
-                await MainActor.run {
-                    self.showToast("永久删除失败：\(error.localizedDescription)")
-                }
-            }
-        }
+    /// Text used by the explicit "立即永久删除…" confirmation.
+    static func deletePermanentlyConfirmationText(for items: [FileItem]) -> (message: String, informative: String) {
+        let message = items.count == 1
+            ? "确定要立即永久删除「\(items[0].name)」吗？"
+            : "确定要立即永久删除这 \(items.count) 个项目吗？"
+        return (message, "此操作不可撤销，文件不会进入废纸篓。")
     }
 
     public func performUndo() {
@@ -1332,18 +2067,81 @@ public final class WorkspaceViewModel {
 
     public func compressToZIP(items: [FileItem], destinationDirectory: FileURI) {
         guard !items.isEmpty else { return }
+        guard let destURL = destinationDirectory.localFileURL else {
+            showToast("压缩仅支持本地目标目录，无法写入「\(destinationDirectory.displayPath)」")
+            return
+        }
         let baseName = items.count == 1 ? items[0].baseName : "归档"
-        let zipURI = destinationDirectory.appendingPathComponent("\(baseName).zip")
-        let jobID = transferEngine.enqueueCompress(sources: items.map(\.uri), to: zipURI)
-        showToast("正在压缩为 \(zipURI.lastPathComponent)…")
+        // Pick a collision-free destination up front: existing ZIPs/folders/symlinks and any of
+        // the source items themselves are treated as occupied (e.g. compressing `归档.zip` into
+        // its own folder yields `归档 2.zip`, never overwriting the source).
+        let zipURL = ArchiveNaming.uniqueArchiveFileURL(
+            baseName: baseName,
+            in: destURL,
+            excluding: items.compactMap(\.uri.localFileURL)
+        )
+        let zipURI = FileURI.fileURL(zipURL)
+        guard let jobID = transferEngine.enqueueCompress(sources: items.map(\.uri), to: zipURI) else {
+            showEnqueueRejectedToast()
+            return
+        }
+        showToast("正在压缩为 \(zipURL.lastPathComponent)…")
         refreshAfterJob(jobID)
     }
 
     public func extractArchive(item: FileItem, to destinationDirectory: FileURI) {
-        let targetDir = destinationDirectory.appendingPathComponent(item.baseName, isDirectory: true)
-        let jobID = transferEngine.enqueueExtract(archiveURI: item.uri, to: targetDir)
-        showToast("正在解压「\(item.name)」…")
+        guard let destURL = destinationDirectory.localFileURL else {
+            // Never extract into a read-only archive or remote directory.
+            showToast("解压仅支持本地目标目录，无法写入「\(destinationDirectory.displayPath)」")
+            return
+        }
+        // Existing extraction destinations are never overwritten: request a unique sibling
+        // directory (`name 2`, `name 3`, ...) and let the engine report the actual destination.
+        let targetURL = ArchiveNaming.uniqueExtractionDirectoryURL(baseName: item.baseName, in: destURL)
+        let targetURI = FileURI.fileURL(targetURL)
+        guard let jobID = transferEngine.enqueueExtract(archiveURI: item.uri, to: targetURI) else {
+            showEnqueueRejectedToast()
+            return
+        }
+        showToast("正在解压「\(item.name)」到「\(targetURL.lastPathComponent)」…")
         refreshAfterJob(jobID)
+    }
+
+    // MARK: - Archive Filename Encoding Override
+
+    /// Current manual filename-encoding override for the archive at `uri` (`.auto` for non-archive
+    /// URIs or when the automatic detection should be used).
+    public func archiveEncodingOverride(for uri: FileURI) -> ArchiveFilenameEncodingOverride {
+        guard uri.isArchive else { return .auto }
+        return router.archiveEncodingOverride(for: uri)
+    }
+
+    /// Sets a manual filename-encoding override for the archive host of `uri` and refreshes every
+    /// pane (across all tabs) currently browsing that same archive host. Panes viewing inner
+    /// folders return to the archive root so the whole listing is re-decoded with the new codec.
+    public func setArchiveEncodingOverride(_ override: ArchiveFilenameEncodingOverride, for uri: FileURI) {
+        guard uri.isArchive, let hostPath = uri.archiveHostPath, !hostPath.isEmpty else { return }
+        router.setArchiveEncodingOverride(override, for: uri)
+
+        let canonicalHost = ArchiveEncodingRegistry.canonicalPath(hostPath)
+        let archiveRoot = FileURI.archive(filePath: hostPath, innerPath: "")
+
+        for tab in tabs {
+            for pane in [tab.leftPane, tab.rightPane] {
+                guard pane.currentURI.isArchive,
+                      let paneHost = pane.currentURI.archiveHostPath,
+                      ArchiveEncodingRegistry.canonicalPath(paneHost) == canonicalHost else { continue }
+                if pane.currentURI == archiveRoot {
+                    // `navigate` intentionally no-ops when re-clicking the current non-empty folder,
+                    // so force a reload to re-decode the listing with the new encoding.
+                    pane.reload(preserveSelection: true)
+                } else {
+                    pane.navigate(to: archiveRoot, recordHistory: false)
+                }
+            }
+        }
+
+        showToast("归档编码已切换为 \(override.displayName)")
     }
 
     public func toggleTag(_ tag: TagColor, on items: [FileItem]) {
@@ -1369,17 +2167,243 @@ public final class WorkspaceViewModel {
         sortAscending = ascending
     }
 
-    public func handleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) {
-        guard !sourceURIs.isEmpty else { return }
+    // MARK: - Configurable Shortcut Dispatch
+
+    /// Single dispatch path shared by the menu bar (`FolioApp`) and `MainBrowserView`'s local key
+    /// monitor. Both resolve events through `ShortcutManager` (honoring custom overrides and the
+    /// Enter-key preset) and then call this method, so menus and keyboard handling can never
+    /// diverge. Returns `true` when the action was applicable/handled; `false` lets the local
+    /// monitor pass the event through (e.g. Quick Look with no selection).
+    @discardableResult
+    public func performShortcut(_ action: ShortcutAction) -> Bool {
+        switch action {
+        case .newTab:
+            openNewTab()
+            return true
+        case .closeTab:
+            guard tabs.count > 1 else { return false }
+            closeActiveTab()
+            return true
+        case .reopenClosedTab:
+            guard !closedTabs.isEmpty else { return false }
+            reopenClosedTab()
+            return true
+        case .toggleDualPane:
+            withAnimation(FolioMotion.panelSpring) {
+                toggleDualPane()
+            }
+            return true
+        case .switchPaneFocus:
+            guard activeTab.isDualPane else { return false }
+            withAnimation(FolioMotion.snappySpring) {
+                toggleActivePaneSide()
+            }
+            return true
+
+        case .viewList:
+            withAnimation(FolioMotion.snappySpring) { viewMode = .list }
+            return true
+        case .viewGrid:
+            withAnimation(FolioMotion.snappySpring) { viewMode = .grid }
+            return true
+        case .viewColumns:
+            withAnimation(FolioMotion.snappySpring) { viewMode = .columns }
+            return true
+        case .toggleSidebar:
+            withAnimation(FolioMotion.panelSpring) { showSidebar.toggle() }
+            return true
+        case .toggleInspector:
+            withAnimation(FolioMotion.panelSpring) { showInspector.toggle() }
+            return true
+        case .toggleTerminal:
+            withAnimation(FolioMotion.panelSpring) { showTerminal.toggle() }
+            return true
+        case .commandPalette:
+            toggleCommandPalette()
+            return true
+        case .toggleHiddenFiles:
+            showHiddenFiles.toggle()
+            return true
+
+        case .goBack:
+            guard activePane.canGoBack else { return false }
+            activePane.goBack()
+            return true
+        case .goForward:
+            guard activePane.canGoForward else { return false }
+            activePane.goForward()
+            return true
+        case .goUp:
+            guard activePane.canGoUp else { return false }
+            activePane.goUp()
+            return true
+        case .focusAddressBar, .goToFolder:
+            openGoToPath()
+            return true
+        case .filterCurrentFolder:
+            activePane.isSpotlightMode = false
+            activePane.filterFocusTrigger += 1
+            return true
+        case .spotlightSearch:
+            activePane.isSpotlightMode = true
+            activePane.filterFocusTrigger += 1
+            return true
+
+        case .openItem:
+            guard let item = activePane.primarySelectedItem else { return false }
+            openItem(item)
+            return true
+        case .renameItem:
+            let selection = activePane.selectedItems
+            if selection.count > 1 {
+                // Multi-selection rename unifies with the three browser views' batch-rename
+                // action: open the visual batch rename sheet targeting every selected item
+                // instead of renaming only one.
+                openBatchRename()
+                return true
+            }
+            guard let item = activePane.primarySelectedItem ?? selection.first else { return false }
+            activePane.sendCommand(.beginInlineRename(item.uri))
+            return true
+        case .batchRename:
+            openBatchRename()
+            return true
+        case .cutItems:
+            let selection = activePane.selectedItems
+            guard canCut(selection) else { return false }
+            cutItems(selection)
+            return true
+        case .copyItems:
+            let selection = activePane.selectedItems
+            guard !selection.isEmpty else { return false }
+            copyItems(selection)
+            return true
+        case .pasteItems:
+            paste()
+            return true
+        case .copyAbsolutePath:
+            copyAbsolutePaths(activePane.selectedItems.map(\.uri), shellEscaped: false)
+            return true
+        case .openInTerminal:
+            // Default behavior: toggle the embedded synced terminal drawer. (External terminal opens
+            // remain explicit menu/context-menu/toolbar actions.)
+            withAnimation(FolioMotion.panelSpring) { showTerminal.toggle() }
+            return true
+        case .newFile:
+            createNewFile(template: .markdown)
+            return true
+        case .newFolder:
+            createNewFolder()
+            return true
+        case .quickLook:
+            let selection = activePane.selectedItems
+            guard !selection.isEmpty else { return false }
+            if let quickLookPresenter {
+                quickLookPresenter(selection)
+            } else {
+                QuickLookController.shared.togglePreview(for: selection, router: router)
+            }
+            return true
+        case .showInspectorInfo:
+            showInspector = true
+            return true
+        case .moveToTrash:
+            let selection = activePane.selectedItems
+            guard !selection.isEmpty else { return false }
+            trashItems(selection)
+            return true
+        case .undo:
+            guard undoManager.canUndo else { return false }
+            performUndo()
+            return true
+        case .redo:
+            guard undoManager.canRedo else { return false }
+            performRedo()
+            return true
+        }
+    }
+
+    /// Enqueues a copy or move for a drop. Returns the enqueued job ID, or `nil` when nothing was
+    /// enqueued (empty input, or the update-relaunch admission gate rejected the job — in which
+    /// case the paused notice is shown and no success toast/refresh occurs).
+    @discardableResult
+    public func handleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) -> UUID? {
+        guard !sourceURIs.isEmpty else { return nil }
         let jobID: UUID
         if isCopy {
-            jobID = transferEngine.enqueueCopy(sources: sourceURIs, to: destinationURI)
+            guard let enqueued = transferEngine.enqueueCopy(sources: sourceURIs, to: destinationURI) else {
+                showEnqueueRejectedToast()
+                return nil
+            }
+            jobID = enqueued
             showToast("正在复制 \(sourceURIs.count) 项到「\(destinationURI.lastPathComponent)」…")
         } else {
-            jobID = transferEngine.enqueueMove(sources: sourceURIs, to: destinationURI, consumeCutboard: false)
+            guard let enqueued = transferEngine.enqueueMove(sources: sourceURIs, to: destinationURI, consumeCutboard: false) else {
+                showEnqueueRejectedToast()
+                return nil
+            }
+            jobID = enqueued
             showToast("正在移动 \(sourceURIs.count) 项到「\(destinationURI.lastPathComponent)」…")
         }
         refreshAfterJob(jobID)
+        return jobID
+    }
+
+    /// Pure decision hook for drag-and-drop: resolves copy vs. move from the shared
+    /// `BrowserDropDecision` policy using the router's capabilities and the destination
+    /// directory's actual writability (local `stat`-backed check or provider `.write`).
+    public func dropOperation(
+        sourceURIs: [FileURI],
+        into destinationURI: FileURI,
+        optionPressed: Bool
+    ) -> BrowserDropOperation {
+        BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        )
+    }
+
+    /// Option-aware drag-and-drop entry point used by `PaneActionBridge`/all browser views.
+    /// Resolves the operation through the shared `BrowserDropDecision` helper, rejects drops into
+    /// a read-only destination or a no-op/self target, and enqueues the corresponding copy or move.
+    @discardableResult
+    public func handleDrop(
+        sourceURIs: [FileURI],
+        into destinationURI: FileURI,
+        optionPressed: Bool
+    ) -> BrowserDropOperation? {
+        guard !sourceURIs.isEmpty else { return nil }
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        guard destinationWritable else {
+            showToast("目标目录为只读文件系统，无法放入项目")
+            return nil
+        }
+        let operation = BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
+        guard BrowserFormatters.isValidDrop(
+            sourceURIs: sourceURIs,
+            into: destinationURI,
+            operation: operation
+        ) else {
+            showToast(operation == .move
+                ? "无法将项目移动到自身或其子目录"
+                : "无法将项目复制到自身或其子目录")
+            return nil
+        }
+        // If the update-relaunch admission gate rejected the enqueue, no job was created and the
+        // paused notice was shown: report the drop as not accepted (nil) instead of success.
+        let jobID = handleDrop(
+            sourceURIs: sourceURIs,
+            into: destinationURI,
+            isCopy: operation == .copy
+        )
+        return jobID == nil ? nil : operation
     }
 
     // MARK: - Developer Tools & Terminal
@@ -1404,18 +2428,135 @@ public final class WorkspaceViewModel {
         }
     }
 
+    /// Editors offered by `openInEditor` and the command palette. In production this mirrors
+    /// `ExternalToolsManager.installedEditors`; tests may inject `externalEditorsOverride`.
+    private var editorDescriptors: [ExternalToolDescriptor] {
+        if let externalEditorsOverride { return externalEditorsOverride }
+        return externalTools.installedEditors.map {
+            ExternalToolDescriptor(
+                id: $0.id,
+                name: $0.name,
+                appURL: $0.appURL,
+                symbolName: "chevron.left.forwardslash.chevron.right"
+            )
+        }
+    }
+
+    /// Resolves the editor for an explicit tool descriptor, falling back to the configured default
+    /// editor (matching the previous `installedEditors.first(id) ?? defaultEditor` behavior).
+    private func resolvedEditorDescriptor(for tool: ExternalToolDescriptor?) -> ExternalToolDescriptor? {
+        let descriptors = editorDescriptors
+        if let tool, let match = descriptors.first(where: { $0.id == tool.id }) {
+            return match
+        }
+        if let defaultID = externalTools.defaultEditor?.id,
+           let match = descriptors.first(where: { $0.id == defaultID }) {
+            return match
+        }
+        return descriptors.first
+    }
+
+    /// Opens a local URL with the system default app (`editor == nil`) or with the chosen editor.
+    /// The injectable `workingCopyOpenHandler` replaces real app launches in headless tests.
+    @discardableResult
+    private func launchExternally(url: URL, editor: ExternalToolDescriptor?) -> Bool {
+        if let workingCopyOpenHandler {
+            return workingCopyOpenHandler(url, editor)
+        }
+        if let editor {
+            let app = externalTools.installedEditors.first(where: { $0.id == editor.id })
+            return externalTools.openInEditor(url: url, app: app)
+        }
+        return NSWorkspace.shared.open(url)
+    }
+
+    /// Materializes a working copy for a non-local URI (or returns the local URL unchanged),
+    /// routing through the instance `workingCopyMaker` test seam when set.
+    private func makeWorkingCopy(for uri: FileURI) async throws -> URL {
+        if let workingCopyMaker {
+            return try await workingCopyMaker(uri)
+        }
+        return try await ArchiveWorkingCopy.makeWorkingCopy(for: uri, router: router)
+    }
+
     public func openInEditor(items: [FileItem], tool: ExternalToolDescriptor?) {
-        let chosenApp = tool.flatMap { desc in externalTools.installedEditors.first(where: { $0.id == desc.id }) }
-            ?? externalTools.defaultEditor
-        guard let app = chosenApp else {
+        guard let editor = resolvedEditorDescriptor(for: tool) else {
             showToast("未检测到已安装的代码编辑器")
             return
         }
         let targets = items.isEmpty ? [activePane.currentURI] : items.map(\.uri)
-        for uri in targets {
-            _ = externalTools.openInEditor(uri: uri, app: app)
+        let localTargets = targets.filter(\.isLocal)
+        let nonLocalTargets = targets.filter { !$0.isLocal }
+
+        // Local targets keep the existing synchronous behavior (edited in place, no copy notice).
+        for uri in localTargets {
+            guard let localURL = uri.localFileURL else { continue }
+            _ = launchExternally(url: localURL, editor: editor)
         }
-        showToast("已在 \(app.name) 中打开")
+        guard !nonLocalTargets.isEmpty else {
+            showToast("已在 \(editor.name) 中打开")
+            return
+        }
+
+        // Archive members / remote files must be materialized into independent working copies so
+        // the editor never writes into the shared read-only preview cache. Those copies are
+        // temporary: edits are never written back to the original archive/remote file, which the
+        // working-copy toast states explicitly.
+        let pendingLabel = nonLocalTargets.count == 1
+            ? nonLocalTargets[0].lastPathComponent
+            : "\(nonLocalTargets.count) 个文件"
+        let workingCopyNotice = Self.workingCopyToast(for: nonLocalTargets)
+        showToast("正在准备「\(pendingLabel)」的工作副本…")
+        Task {
+            var openedCount = 0
+            var failureMessage: String?
+            for uri in nonLocalTargets {
+                do {
+                    let workingURL = try await self.makeWorkingCopy(for: uri)
+                    ArchiveWorkingCopy.registerActiveWorkingCopy(workingURL)
+                    if self.launchExternally(url: workingURL, editor: editor) {
+                        openedCount += 1
+                    } else {
+                        ArchiveWorkingCopy.unregisterActiveWorkingCopy(workingURL)
+                        failureMessage = "无法在 \(editor.name) 中打开"
+                    }
+                } catch {
+                    failureMessage = error.localizedDescription
+                }
+            }
+            if openedCount == nonLocalTargets.count {
+                self.showToast(workingCopyNotice)
+            } else if openedCount > 0 {
+                self.showToast("\(workingCopyNotice)；\(failureMessage ?? "部分文件失败")")
+            } else if !localTargets.isEmpty {
+                self.showToast("已在 \(editor.name) 中打开（\(failureMessage ?? "部分文件失败")）")
+            } else {
+                self.showToast("无法在编辑器中打开：\(failureMessage ?? "未知错误")")
+            }
+            self.cleanupWorkingCopiesOpportunistically()
+        }
+    }
+
+    /// Materializes a fresh working copy for a non-local URI and opens it in `editor`. The copy is
+    /// temporary (edits never write back to the original archive/remote file), so success is
+    /// announced with the shared working-copy notice.
+    private func openWorkingCopyInEditor(uri: FileURI, editor: ExternalToolDescriptor) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let workingURL = try await self.makeWorkingCopy(for: uri)
+                ArchiveWorkingCopy.registerActiveWorkingCopy(workingURL)
+                if self.launchExternally(url: workingURL, editor: editor) {
+                    self.showToast(Self.workingCopyToast(for: [uri]))
+                } else {
+                    ArchiveWorkingCopy.unregisterActiveWorkingCopy(workingURL)
+                    self.showToast("无法在 \(editor.name) 中打开")
+                }
+            } catch {
+                self.showToast("无法在 \(editor.name) 中打开：\(error.localizedDescription)")
+            }
+            self.cleanupWorkingCopiesOpportunistically()
+        }
     }
 
     public func syncTerminalToActivePane() {
@@ -1986,7 +3127,7 @@ public final class WorkspaceViewModel {
                 _ = self.externalTools.openInTerminal(uri: self.activePane.currentURI, app: term)
             })
         }
-        for editor in externalTools.installedEditors {
+        for editor in editorDescriptors {
             list.append(PaletteCommand(
                 id: "ext.ed.\(editor.id)",
                 title: "在 \(editor.name) 中打开选中项或当前目录",
@@ -1995,7 +3136,14 @@ public final class WorkspaceViewModel {
             ) { [weak self] in
                 guard let self else { return }
                 let target = self.activePane.primarySelectedItem?.uri ?? self.activePane.currentURI
-                _ = self.externalTools.openInEditor(uri: target, app: editor)
+                if let localURL = target.localFileURL {
+                    _ = self.launchExternally(url: localURL, editor: editor)
+                } else {
+                    // Archive members / remote files are not local paths: edit an independent
+                    // working copy (never the shared preview cache), matching openItem/openInEditor,
+                    // and announce that edits never write back to the original archive/remote file.
+                    self.openWorkingCopyInEditor(uri: target, editor: editor)
+                }
             })
         }
 
@@ -2018,7 +3166,37 @@ public final class WorkspaceViewModel {
         }
     }
 
+    /// Shows the rejection notice for an enqueue that returned `nil`/`[]`: the update-relaunch
+    /// suspension notice while admissions are paused, or a generic retry hint otherwise.
+    private func showEnqueueRejectedToast() {
+        if transferEngine.isAcceptingNewEnqueues {
+            showToast("暂时无法加入传输队列，请稍后重试")
+        } else {
+            showToast(Self.updateRelaunchEnqueuePausedToast)
+        }
+    }
+
+    /// Drops cached recursive folder sizes for every affected directory and its ancestors.
+    /// Fire-and-forget on `FolderSizeCalculator`'s actor so mutation/refresh paths stay non-blocking.
+    private func invalidateFolderSizes(for uris: [FileURI]) {
+        let targets = uris.filter(\.isLocal)
+        guard !targets.isEmpty else { return }
+        Task {
+            await FolderSizeCalculator.shared.invalidateAffectedDirectories(for: targets)
+        }
+    }
+
+    /// Directories currently displayed in the active tab (for folder-size invalidation).
+    private var visiblePaneDirectoryURIs: [FileURI] {
+        var uris = [activeTab.leftPane.currentURI]
+        if activeTab.isDualPane {
+            uris.append(activeTab.rightPane.currentURI)
+        }
+        return uris
+    }
+
     public func reloadAllVisiblePanes() {
+        invalidateFolderSizes(for: visiblePaneDirectoryURIs)
         activeTab.leftPane.reload(preserveSelection: true)
         if activeTab.isDualPane {
             activeTab.rightPane.reload(preserveSelection: true)
@@ -2026,6 +3204,7 @@ public final class WorkspaceViewModel {
     }
 
     public func reloadVisiblePanes(matching directoryURI: FileURI) {
+        invalidateFolderSizes(for: [directoryURI])
         if activeTab.leftPane.currentURI == directoryURI {
             activeTab.leftPane.reload(preserveSelection: true)
         }
@@ -2038,7 +3217,16 @@ public final class WorkspaceViewModel {
         Task { [weak self] in
             guard let self else { return }
             let finished = await self.transferEngine.waitForJob(jobID)
+            // Invalidate source directories, the destination, and any resulting paths so folder
+            // sizes for affected dirs and all their ancestors are recomputed.
+            var affected: [FileURI] = []
+            if let finished {
+                affected.append(contentsOf: finished.sourceURIs.map { $0.deletingLastPathComponent })
+                affected.append(finished.destinationDirectory)
+                affected.append(contentsOf: finished.resultingDestinations)
+            }
             await MainActor.run {
+                self.invalidateFolderSizes(for: affected)
                 self.reloadAllVisiblePanes()
                 if let finished, case .failed(let msg) = finished.status {
                     self.showToast("\(finished.kind.localizedTitle)失败：\(msg)")
@@ -2051,8 +3239,16 @@ public final class WorkspaceViewModel {
         let opts = currentListOptions
         tab.leftPane.listOptions = opts
         tab.rightPane.listOptions = opts
+        // Capture only the pane IDs (never the owning `BrowserTab`): a strong `tab` capture here
+        // would form a BrowserTab -> PaneViewModel -> closure -> BrowserTab cycle and leak panes
+        // plus directory watchers after the tab is closed.
+        let leftPaneID = tab.leftPane.id
+        let rightPaneID = tab.rightPane.id
         tab.leftPane.onDirectoryNavigated = { [weak self] uri in
-            guard let self, self.activePane.id == tab.leftPane.id else { return }
+            guard let self else { return }
+            // Navigating this pane supersedes any in-flight archive expectation recorded for it.
+            self.currentArchiveTokenByPaneID.removeValue(forKey: leftPaneID)
+            guard self.currentActivePaneID == leftPaneID else { return }
             if self.showTerminal {
                 self.terminalSession.syncDirectory(to: uri)
             }
@@ -2060,8 +3256,14 @@ public final class WorkspaceViewModel {
         tab.leftPane.onRemoteLoadSucceeded = { [weak self] uri in
             self?.markRemoteConnected(for: uri)
         }
+        tab.leftPane.onNavigationHistoryTrimmed = { [weak self] discarded in
+            self?.releaseArchiveWorkspacesDiscardedFromHistory(discarded)
+        }
         tab.rightPane.onDirectoryNavigated = { [weak self] uri in
-            guard let self, self.activePane.id == tab.rightPane.id else { return }
+            guard let self else { return }
+            // Navigating this pane supersedes any in-flight archive expectation recorded for it.
+            self.currentArchiveTokenByPaneID.removeValue(forKey: rightPaneID)
+            guard self.currentActivePaneID == rightPaneID else { return }
             if self.showTerminal {
                 self.terminalSession.syncDirectory(to: uri)
             }
@@ -2069,6 +3271,15 @@ public final class WorkspaceViewModel {
         tab.rightPane.onRemoteLoadSucceeded = { [weak self] uri in
             self?.markRemoteConnected(for: uri)
         }
+        tab.rightPane.onNavigationHistoryTrimmed = { [weak self] discarded in
+            self?.releaseArchiveWorkspacesDiscardedFromHistory(discarded)
+        }
+    }
+
+    /// Active pane ID resolved without force-unwrapping `tabs[0]`, so stale pane callbacks fired
+    /// during teardown can never trap (nil when no tab is active).
+    private var currentActivePaneID: UUID? {
+        tabs.first(where: { $0.id == activeTabID })?.activePane.id
     }
 
     private var currentListOptions: ListOptions {

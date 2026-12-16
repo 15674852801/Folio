@@ -35,23 +35,19 @@ public struct PostUpdatePermissionSheet: View {
         systemIntegration.hasFullDiskAccess
     }
 
-    private var headerTitle: String {
-        if isGranted {
-            return "完全磁盘访问权限已恢复生效"
-        }
-        if let prev = prompt.previousVersion, !prev.isEmpty, prev != prompt.currentVersion {
-            return "已更新至 v\(prompt.currentVersion)，需重新授予磁盘权限"
-        }
-        return "检测到应用更新，需重新授予磁盘权限"
+    /// All user-facing wording comes from the objective, testable copy helper in
+    /// `FolioTerminalAndSystem` (see `PostUpdatePermissionCopy`), so the sheet never claims a
+    /// version update or future permission persistence that the detected state cannot prove.
+    private var copy: PostUpdatePermissionCopy {
+        prompt.makeCopy(
+            isGranted: isGranted,
+            isAdHocSigned: systemIntegration.isCurrentBundleAdHocSigned
+        )
     }
 
-    private var versionSubtitle: String {
-        if let prev = prompt.previousVersion, !prev.isEmpty, prev != prompt.currentVersion {
-            let via = prompt.triggeredByInAppUpdate ? "内置热更新" : "版本升级"
-            return "\(via) v\(prev) → v\(prompt.currentVersion) (Build \(prompt.currentBuild))"
-        }
-        return "当前版本 v\(prompt.currentVersion) (Build \(prompt.currentBuild))"
-    }
+    private var headerTitle: String { copy.headerTitle }
+
+    private var versionSubtitle: String { copy.versionSubtitle }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -144,7 +140,7 @@ public struct PostUpdatePermissionSheet: View {
         return HStack(spacing: 5) {
             Image(systemName: isGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 11, weight: .semibold))
-            Text(isGranted ? "已恢复生效" : "待重新授权")
+            Text(copy.statusBadgeTitle)
                 .font(.system(size: 11.5, weight: .semibold))
                 .lineLimit(1)
         }
@@ -171,11 +167,7 @@ public struct PostUpdatePermissionSheet: View {
                 .foregroundStyle(accentColor)
                 .padding(.top, 1)
 
-            Text(
-                isGranted
-                    ? "macOS 已确认当前新版 Folio 的完全磁盘访问权限，您可以顺畅访问外置移动硬盘、~/Library 与废纸篓，不会再反复弹窗。"
-                    : "开源未公证版本在更新后二进制签名哈希会变化，macOS 会使旧的「完全磁盘访问权限」自动失效——即使系统设置里 Folio 的开关看起来仍处于开启状态。"
-            )
+            Text(copy.explanation)
             .font(.system(size: 12))
             .foregroundStyle(FolioColors.textSecondary)
             .lineSpacing(2.5)
@@ -197,25 +189,13 @@ public struct PostUpdatePermissionSheet: View {
 
     private var stepsCard: some View {
         VStack(alignment: .leading, spacing: 11) {
-            Text("3 步完成重新授权（约 10 秒）")
+            Text(copy.stepsHeading)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(FolioColors.textPrimary)
 
-            stepRow(
-                number: "1",
-                title: "打开系统「完全磁盘访问权限」设置",
-                detail: "点击右下角按钮一键直达 macOS 隐私与安全性页面。"
-            )
-            stepRow(
-                number: "2",
-                title: "先彻底移除旧的 Folio 条目（关键）",
-                detail: "如果列表中已有 Folio，先选中它并点击左下角「−」号删除（仅关闭再打开开关通常无效）。"
-            )
-            stepRow(
-                number: "3",
-                title: "重新添加当前新版并按提示重启",
-                detail: "点击左下角「+」号选择（或直接拖入）下方的 Folio.app，勾选开启并在系统弹窗中点击「退出并重新打开」。"
-            )
+            ForEach(copy.steps, id: \.number) { step in
+                stepRow(number: step.number, title: step.title, detail: step.detail)
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -310,7 +290,7 @@ public struct PostUpdatePermissionSheet: View {
                 .font(.system(size: 13.5))
                 .foregroundStyle(FolioColors.accent)
 
-            Text("权限尚未生效：若刚在系统设置中勾选开启并点了「稍后」，重启 Folio 后新权限才会生效。")
+            Text(copy.relaunchHint)
                 .font(.system(size: 11.5))
                 .foregroundStyle(FolioColors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -9,7 +9,7 @@
 *纯 Swift 6 + SwiftUI & AppKit 混合架构 · 零第三方依赖 · 单/双栏 · 树状引导线 · 真正 `⌘X` 剪切 · 统一 VFS · 内嵌双向同步终端*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.0-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.0" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.1" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.4.0` 现已正式发布！** 全新推出居中浮动「前往路径」浮窗（`GoToPathOverlayView`），统一 **`⌘⇧G` / `⌘L`、底部路径栏按钮与空白区点击、窗格顶栏按钮及 `⌘K` 直接路径直达** 4 大入口：内置**剪贴板路径自动探测**、**智能路径清洗（引号 / Shell 转义 / `file://` / `:line:col` / `~` / 相对与远程 VFS）**、**严格文件定位语义（`.zip` 压缩包与 `.app` 应用包仅定位高亮不误入、隐藏文件自动显隐、APFS 大小写归一化、不存在路径一键跳至最近上级目录）**，以及**列表 / 网格 / 分栏三视图居中滚动、焦点恢复与约 1.1 秒定位高亮脉冲**。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.4.0-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
+> **🎉 Folio `v1.4.1` 现已正式发布！** 全新自研**零依赖原生 ZIP 读取引擎（`ZIPArchiveReader` + `ArchiveFilenameDecoder`）**，彻底解决打开 ZIP 压缩包出现八进制/十六进制转义与 Windows GBK 中文文件名乱码问题，并支持**逐包编码自动检测与工具栏一键切换**、同名/大小写折叠冲突安全消歧、可暂停与快速取消解压，同时完成**全仓文件传输、撤销/重做、远程存储（SFTP / WebDAV / S3 / SMB）、应用内更新门禁与多架构发布脚本**全面安全加固（全量 1,061 项自动化测试通过）。前往 [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.4.1-macos-arm64.dmg`（或直接在旧版内使用内置 GitHub 自动更新一键升级），详情见 [更新日志（CHANGELOG）](CHANGELOG.md)。
 
 ---
 
@@ -55,7 +55,7 @@ macOS 原生 Finder 足够优雅，但面对日常高频整理、跨盘迁移与
 | Windows 风格 1px 多级树状层级引导线（`├─` / `└─`） | ❌ 不支持 | ✅ **原生支持** |
 | 右键一级菜单直出：**复制绝对路径 / Shell 转义路径 / 新建文件模板 / 终端 & 编辑器打开** | ❌ 藏在深层或缺失 | ✅ **一级直出** |
 | 独立传输任务队列（实时速率、暂停/继续/取消、同名冲突对比、完整 Undo/Redo） | ⚠️ 简陋弹窗 | ✅ **独立引擎** |
-| 压缩包虚拟直读（ZIP / TAR / GZ / BZ2 / XZ / 7z，无需解压即可浏览与单文件预览） | ❌ 仅整包解压 | ✅ **VFS 直读** |
+| 压缩包虚拟直读（ZIP 原生中央目录解析；TAR / GZ / BZ2 / XZ / 7z 经 `bsdtar`；无需整包解压即可浏览与单文件预览；外部打开/编辑使用独立临时副本） | ❌ 仅整包解压 | ✅ **VFS 直读** |
 | 远程协议统一接入（**SFTP / WebDAV / S3 / 阿里云 OSS / Cloudflare R2 / SMB** + Keychain） | ⚠️ 仅基础 SMB | ✅ **统一 VFS** |
 | 底部内嵌真实 `zsh` PTY 终端（与文件区通过 `tcgetpgrp` + OSC 7 双向静默同步目录） | ❌ 不支持 | ✅ **双向联动** |
 | 可视化批量重命名（正则 / 大小写 / 序号 / 日期变量 / 实时 Diff / 冲突检测 / 一键撤销） | ⚠️ 仅基础替换 | ✅ **专业引擎** |
@@ -117,8 +117,9 @@ macOS 原生 Finder 足够优雅，但面对日常高频整理、跨盘迁移与
 ### 3. 统一虚拟文件系统（Unified VFS）
 所有数据源共享同一套 `FileURI` 与 `FileSystemProvider` 异步流协议，界面交互与跨源拖拽完全一致：
 - **本地与云盘（`file://`）**：本地磁盘、外置移动硬盘、iCloud Drive、原生 Finder 彩色标签、Spotlight 全局检索与当前目录瞬时过滤。
-- **压缩包虚拟直读（`archive://`）**：基于系统 `bsdtar`（libarchive）免解压直读 `.zip` / `.tar` / `.tar.gz` / `.tgz` / `.bz2` / `.xz` / `.7z`，按需流式提取单文件用于 Quick Look 预览或拖出，并支持右键快速压缩 ZIP 与解压。
-- **远程协议直连（`sftp://` · `webdav://` · `s3://` · `smb://`）**：内置纯 `CryptoKit` 实现的 AWS Signature V4 签名器（直连 AWS S3、阿里云 OSS、Cloudflare R2、MinIO）、WebDAV（PROPFIND/GET/PUT/MKCOL/MOVE/DELETE）、SFTP 批处理通道与 macOS 原生 SMB 卷宗集成，所有密码与密钥口令统一存入 **macOS Keychain**。
+- **压缩包虚拟直读（`archive://`）**：`.zip` 由内置原生 ZIP 读取器直接解析中央目录（含 ZIP64 与归档注释，无需解压即可浏览），支持文件名编码自动识别（UTF-8 优先、旧编码严格往返校验、归档级共识与 Info-ZIP Unicode Path 扩展）及按归档手动切换编码（自动 / UTF-8 / GB18030(GBK) / Big5 / Shift-JIS / EUC-KR / CP437，手动选择同时作用于浏览与完整解压）；`stored` / `deflate` 条目由原生读取器流式解压并校验大小与 CRC32。混合压缩方式的 ZIP 仍由原生读取器统一处理：仅对不支持的压缩方式（如 bzip2 等）按中央目录索引或唯一原始成员名精确提取单个成员，校验大小与 CRC32 后再放回既定路径，不会因为个别条目把整个归档交给 `bsdtar`；结构损坏或使用不支持归档特性的 ZIP 直接报错，加密 ZIP 条目明确报错不支持。`.tar` / `.tar.gz` / `.tgz` / `.bz2` / `.xz` / `.7z` 等其他格式由系统 `bsdtar`（libarchive）索引并提取。Quick Look 预览、拖出等单文件场景按需将成员提取到临时缓存（按归档身份 + 条目路径 + 编码选择 + 条目序号隔离，并用附属 SHA-256 校验缓存完整性，大归档无需整体解压）；远程压缩包或嵌套压缩包会先物化到 `TMPDIR/FolioArchiveWorkspaces/` 下的临时工作区（活动工作区受保护，过期或超量时回收）。右键支持压缩为 ZIP 与解压（ZIP 走上述原生/精确单成员流程，其他格式由 `bsdtar` 处理；均采用暂存目录与原子提交，不覆盖既有目标）。
+- **独立工作副本（外部打开 / 编辑器）**：本地文件直接按原路径交给外部应用；压缩包成员与远程文件在打开前会流式生成独立可写临时副本（`TMPDIR/FolioWorkingCopies/<uuid>/<name>`，与只读预览缓存 `FolioArchiveCache` 分离），成功打开后提示「已以临时副本打开（修改不会写回原压缩包）」。外部应用或编辑器保存副本时不会回写原压缩包或远程文件；旧副本在启动与打开后按数量/时限回收（默认保留 30 份、7 天）：本次会话中已打开的活动副本会登记并随活跃副本集合一并传入清理，因此始终受保护，近期副本同样受保护；被外部应用改动过的副本不参与数量淘汰，仅在超过极端时限（默认约 7 天）且非活动时回收。
+- **远程协议直连（`sftp://` · `webdav://` · `s3://` · `smb://`）**：所有密码与密钥口令统一存入 **macOS Keychain**。`s3://` 使用内置纯 `CryptoKit` 实现的 AWS Signature V4 签名器（直连 AWS S3、阿里云 OSS、Cloudflare R2、MinIO），列表按 `ListObjectsV2` 分页并校验续页令牌；`webdav://` 通过 `URLSession` 发送 `PROPFIND` / `GET` / `PUT` / `MKCOL` / `MOVE` / `DELETE`（Basic 认证，并校验 `207 Multi-Status` 中的逐项失败）；`sftp://` 通过系统 `/usr/bin/sftp` 批处理命令（`ls` / `get` / `put` / `mkdir` / `rename` / `rm`）执行，支持密码或 SSH 密钥；`smb://` 复用 macOS 原生 SMB 卷宗挂载。读取时，SFTP / WebDAV / S3 由提供方下载到按书签隔离的临时目录（`FolioSFTPCache` / `FolioRemoteTemp`），再包装为关闭或释放时自动删除的读取流；写入时先落到本地临时文件，提交时从磁盘上传（WebDAV `PUT` / S3 `PUT`，S3 上传前增量计算文件 SHA-256 作为 SigV4 负载哈希，避免将整包载入内存）。断开连接时会关闭对应会话并清理其临时缓存。
 
 ### 4. 为开发者量身定制的效率联动
 - **内嵌双向同步终端（`PTYTerminalSession`）**：基于 Darwin `forkpty()` 启动真实交互式 `zsh` 与自研 ANSI 解析器，通过 `tcgetpgrp` 检测前台进程空闲状态避免打断运行中的服务，并借助零侵入临时 `ZDOTDIR` 注入 OSC 7 钩子，实现「文件区 ↔ 终端」双向静默同步（绝不修改你的 `~/.zshrc`）。
@@ -195,7 +196,7 @@ flowchart TB
 | [`Sources/FolioBrowserViews`](Sources/FolioBrowserViews) | AppKit 高性能三视图封装、1px 树状引导线绘制、二级缩略图缓存、Quick Look 与一级右键菜单构造器 |
 | [`Sources/FolioTerminalAndSystem`](Sources/FolioTerminalAndSystem) | `forkpty` 内嵌双向同步终端、ANSI 转义解析、外部终端/编辑器探测、快捷键与 `NSFileViewer` 系统接管 |
 | [`Sources/FolioApp`](Sources/FolioApp) | 主应用入口、`WorkspaceViewModel` / `PaneViewModel` 协调层与全部功能界面视图 |
-| [`Tests/`](Tests) | 基于 Swift Testing 的 `FolioCoreTests` 与 `FolioTransferTests` 单元测试套件 |
+| [`Tests/`](Tests) | 基于 Swift Testing 的测试套件：`FolioCoreTests`、`FolioTransferTests`、`FolioTerminalAndSystemTests`、`FolioBrowserViewsTests`、`FolioAppTests` |
 | [`docs/`](docs) | 详细产品架构文档、设计系统规范、分期路线图与交互式 HTML 原型 |
 | [`promo-video/`](promo-video) | 基于 Remotion 制作的产品宣传片工程源码 |
 
@@ -204,7 +205,7 @@ flowchart TB
 ## 📥 下载与安装
 
 ### 1. 下载正式版安装包（推荐）
-1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.4.0-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
+1. 前往 [**GitHub Releases（Latest）**](https://github.com/15674852801/Folio/releases/latest) 下载 `Folio-v1.4.1-macos-arm64.dmg`（或供原地热更新使用的 `.zip` 及校验文件 `SHA256SUMS.txt`）。
 2. 双击打开 DMG，将 `Folio.app` 拖入右侧的 **`/Applications`（应用程序）** 文件夹。
 3. **首次打开说明（非公证开源版）**：由于本开源发行版暂未使用 Apple Developer ID 公证，若首次启动遇到 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次以下命令解除隔离属性后重新打开：
    ```bash
@@ -241,13 +242,36 @@ cd Folio
 open build/Folio.app
 ```
 
+### Developer ID 签名与 Apple 公证发布
+
+项目已内置完整的 Hardened Runtime 权限配置（[`scripts/Folio.entitlements`](scripts/Folio.entitlements)）、签名环境自检脚本与公证打包流水线：
+
+```bash
+# 1. 检查本机 Developer ID Application 证书与 notarytool 凭据状态
+./scripts/check-signing.sh
+
+# 2. 打包并执行正式 Developer ID 签名 + Apple Notarization 公证 + Stapler 装订（含 Gatekeeper 校验）
+./scripts/package-release.sh --notarize 1.4.1 9
+
+# 可选：构建 Apple Silicon + Intel 通用包（Universal Binary）并签名公证
+./scripts/package-release.sh --notarize --universal 1.4.1 9
+```
+
+> [!NOTE]
+> 发布脚本会先对 `Folio.app` 完成公证与票据装订（`stapler`），再生成用于应用内热更新的 `.zip` 与 `.dmg`，随后对 `.dmg` 再次签名、公证、装订并执行 `spctl` Gatekeeper 校验，最后生成与最终产物一致的 `SHA256SUMS.txt`。上述打包、签名、公证、装订、DMG 生成与 `spctl` 校验全部在隔离的临时暂存目录中完成；仅当所有步骤都成功后，才把当前架构的 `.dmg`/`.zip` 与按全部架构重新计算的 `SHA256SUMS.txt` 原子提交到 `dist/v<VERSION>/`。默认保留同版本其他架构的产物；`--clean` 只在提交成功时移除其他架构产物，任一环节失败都不会删除或改动已有产物与校验文件。
+
 ### 运行单元测试
 
 > [!TIP]
 > 单元测试使用 Swift Testing 框架，需确保已安装 Xcode 并同意许可协议（`sudo xcodebuild -license accept`）。
 
 ```bash
+# 运行全部 5 个测试目标：FolioCoreTests / FolioTransferTests / FolioTerminalAndSystemTests / FolioBrowserViewsTests / FolioAppTests
 swift test
+
+# 或仅运行某个测试目标 / 套件（例如发布脚本测试）
+swift test --filter FolioCoreTests
+swift test --filter ReleaseScriptsTests
 ```
 
 ---

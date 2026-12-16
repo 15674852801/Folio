@@ -68,6 +68,10 @@ public enum SequencePlacement: String, Codable, Sendable, CaseIterable, Hashable
 
 /// Configuration for sequential numbering (`start`, `step`, `padding`, `separator`).
 public struct SequenceOptions: Sendable, Hashable, Codable {
+    /// Supported zero-padding range. Values outside this range (for example from persisted or
+    /// programmatically built specs) are clamped defensively at format time.
+    public static let paddingRange: ClosedRange<Int> = 1...12
+
     public var placement: SequencePlacement
     public var start: Int
     public var step: Int
@@ -84,24 +88,45 @@ public struct SequenceOptions: Sendable, Hashable, Codable {
         self.placement = placement
         self.start = start
         self.step = step
-        self.padding = max(1, min(12, padding))
+        self.padding = Self.clampedPadding(padding)
         self.separator = separator
     }
 
-    public func formattedNumber(atIndex index: Int) -> String {
-        let value = start + index * step
-        if value < 0 {
-            let absDigits = String(abs(value))
-            let padded = absDigits.count < padding
-                ? String(repeating: "0", count: padding - absDigits.count) + absDigits
-                : absDigits
-            return "-\(padded)"
-        }
-        let digits = String(value)
-        if digits.count >= padding {
-            return digits
-        }
-        return String(repeating: "0", count: padding - digits.count) + digits
+    /// Clamps a padding value into `paddingRange` so formatting can never allocate an unbounded string.
+    public static func clampedPadding(_ padding: Int) -> Int {
+        max(paddingRange.lowerBound, min(paddingRange.upperBound, padding))
+    }
+
+    /// Computes `start + index * step` using checked arithmetic. Returns `nil` instead of trapping
+    /// when the product or the sum is not representable as `Int`.
+    public func sequenceValue(atIndex index: Int) -> Int? {
+        let (product, productOverflow) = step.multipliedReportingOverflow(by: index)
+        guard !productOverflow else { return nil }
+        let (sum, sumOverflow) = start.addingReportingOverflow(product)
+        guard !sumOverflow else { return nil }
+        return sum
+    }
+
+    /// Formats a concrete sequence value with zero padding while preserving its sign.
+    ///
+    /// Uses `Int.magnitude` (`UInt`) so even `Int.min` formats as `-9223372036854775808` without
+    /// trapping (unlike `abs(Int.min)`).
+    public func formattedNumber(forValue value: Int) -> String {
+        let digits = String(value.magnitude)
+        let width = Self.clampedPadding(padding)
+        let padded = digits.count < width
+            ? String(repeating: "0", count: width - digits.count) + digits
+            : digits
+        return value < 0 ? "-\(padded)" : padded
+    }
+
+    /// Overflow-safe zero-padded sequence number for the item at `index`.
+    ///
+    /// Returns `nil` when `start + index * step` overflows `Int`; callers must surface a
+    /// validation error instead of renaming with a bogus number.
+    public func formattedNumber(atIndex index: Int) -> String? {
+        guard let value = sequenceValue(atIndex: index) else { return nil }
+        return formattedNumber(forValue: value)
     }
 }
 
@@ -235,12 +260,15 @@ public enum RenameItemStatus: Sendable, Hashable {
     case duplicateTarget(conflictingWith: String)
     case existsOnDisk
     case regexError(String)
+    /// The sequential-number expression `start + index * step` overflowed `Int`, so this row has
+    /// no safe target name. The associated value explains which row/parameters overflowed.
+    case sequenceOverflow(String)
 
     public var isError: Bool {
         switch self {
         case .unchanged, .ready:
             return false
-        case .invalidName, .duplicateTarget, .existsOnDisk, .regexError:
+        case .invalidName, .duplicateTarget, .existsOnDisk, .regexError, .sequenceOverflow:
             return true
         }
     }
@@ -259,6 +287,8 @@ public enum RenameItemStatus: Sendable, Hashable {
             return "目标位置已存在同名文件"
         case .regexError(let msg):
             return "正则错误：\(msg)"
+        case .sequenceOverflow(let reason):
+            return "序号溢出：\(reason)"
         }
     }
 }
@@ -306,7 +336,7 @@ public struct BatchRenamePlan: Sendable, Hashable {
         items.filter {
             switch $0.status {
             case .duplicateTarget, .existsOnDisk: return true
-            default: return false
+            case .unchanged, .ready, .invalidName, .regexError, .sequenceOverflow: return false
             }
         }.count
     }
@@ -323,10 +353,39 @@ public struct BatchRenamePlan: Sendable, Hashable {
         regexValidationError == nil && errorCount == 0 && changedCount > 0
     }
 
+    /// First row-level sequence-overflow explanation, if any. Used by the sheet to surface a
+    /// plan-level message and by `execute` to refuse stale overflow plans.
+    public var sequenceOverflowMessage: String? {
+        for item in items {
+            if case .sequenceOverflow(let message) = item.status {
+                return message
+            }
+        }
+        return nil
+    }
+
     public var renamePairs: [RenamePair] {
         items.compactMap { entry in
-            guard entry.status == .ready, entry.isChanged else { return nil }
-            return RenamePair(from: entry.originalURI, to: entry.proposedURI)
+            switch entry.status {
+            case .ready:
+                guard entry.isChanged else { return nil }
+                return RenamePair(from: entry.originalURI, to: entry.proposedURI)
+            case .unchanged, .invalidName, .duplicateTarget, .existsOnDisk, .regexError, .sequenceOverflow:
+                return nil
+            }
+        }
+    }
+}
+
+/// Errors raised by batch rename planning/execution that are not plain transfer failures.
+public enum BatchRenameError: Error, LocalizedError, Sendable, Equatable {
+    /// A row's sequence number (`start + index * step`) cannot be represented as `Int`.
+    case sequenceOverflow(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .sequenceOverflow(let message):
+            return "批量重命名序号溢出：\(message)"
         }
     }
 }
@@ -338,6 +397,29 @@ public enum BatchRenameEngine {
     private struct SiblingKey: Hashable {
         let parent: FileURI
         let normalizedName: String
+        /// S3 object-vs-prefix category (R3-10).
+        ///
+        /// S3 has no real directories: an object key `foo` and a folder prefix `foo/` are distinct
+        /// siblings even though both display the name `foo`. Every other provider keeps the
+        /// historical name-only identity (always `false` here), so a file and a folder with the same
+        /// name still collide locally, on SMB/SFTP/WebDAV and in archives.
+        let isS3DirectoryPrefix: Bool
+
+        init(parent: FileURI, normalizedName: String, isS3DirectoryPrefix: Bool = false) {
+            self.parent = parent
+            self.normalizedName = normalizedName
+            self.isS3DirectoryPrefix = isS3DirectoryPrefix
+        }
+    }
+
+    /// Category bit for `SiblingKey`: true only for an S3 folder prefix.
+    ///
+    /// The trailing `/` of the (original or proposed) URI is the canonical S3 identity marker.
+    /// `fallbackIsDirectory` covers hand-built/cached S3 folder items whose URI lacks the trailing
+    /// slash; it is ignored for every non-S3 scheme so local/other collision behavior is unchanged.
+    private static func s3DirectoryPrefixCategory(for uri: FileURI, fallbackIsDirectory: Bool = false) -> Bool {
+        guard uri.scheme == .s3, uri.path != "/" else { return false }
+        return uri.isS3DirectoryPrefix || fallbackIsDirectory
     }
 
     // MARK: - Pure Functional Preview
@@ -403,7 +485,7 @@ public enum BatchRenameEngine {
         drafts.reserveCapacity(items.count)
 
         for (index, item) in items.enumerated() {
-            let proposedName = applyRules(
+            let applied = applyRules(
                 rules,
                 compiledRegexes: compiledRegexes,
                 to: item,
@@ -415,10 +497,21 @@ public enum BatchRenameEngine {
                 timeZone: timeZone
             )
 
-            let validationError = validateFilename(proposedName)
+            let proposedName = applied.name
+            let validationError: RenameItemStatus?
+            if let sequenceOverflow = applied.sequenceOverflow {
+                validationError = .sequenceOverflow(sequenceOverflow)
+            } else {
+                validationError = validateFilename(proposedName)
+            }
             let parent = item.uri.deletingLastPathComponent
+            // R3-10: keep the S3 folder-prefix trailing slash on the proposed URI so renaming a
+            // folder `foo/` -> `bar/` never degrades into a same-named object key `bar`. For every
+            // other scheme `appendingPathComponent` ignores `isDirectory` (or treats directories as
+            // plain paths), so behavior is unchanged.
+            let proposedIsDirectory = item.isDirectory || item.uri.isS3DirectoryPrefix
             let proposedURI = validationError == nil
-                ? parent.appendingPathComponent(proposedName, isDirectory: item.isDirectory)
+                ? parent.appendingPathComponent(proposedName, isDirectory: proposedIsDirectory)
                 : item.uri
 
             drafts.append((item, proposedName, proposedURI, validationError))
@@ -429,12 +522,18 @@ public enum BatchRenameEngine {
             caseInsensitiveComparison ? name.lowercased() : name
         }
 
-        // Count target buckets per parent directory.
+        // Count target buckets per parent directory. The S3 object/prefix category is part of the
+        // key so `foo` (object) and `foo/` (prefix) can be renamed to `bar` and `bar/` in the same
+        // batch without being reported as duplicates (R3-10).
         var targetBuckets: [SiblingKey: [Int]] = [:]
         for (idx, draft) in drafts.enumerated() where draft.initialError == nil {
             let key = SiblingKey(
                 parent: draft.item.uri.deletingLastPathComponent,
-                normalizedName: normalize(draft.proposedName)
+                normalizedName: normalize(draft.proposedName),
+                isS3DirectoryPrefix: s3DirectoryPrefixCategory(
+                    for: draft.proposedURI,
+                    fallbackIsDirectory: draft.item.isDirectory
+                )
             )
             targetBuckets[key, default: []].append(idx)
         }
@@ -444,11 +543,19 @@ public enum BatchRenameEngine {
         for draft in drafts where draft.initialError == nil {
             let srcKey = SiblingKey(
                 parent: draft.item.uri.deletingLastPathComponent,
-                normalizedName: normalize(draft.item.name)
+                normalizedName: normalize(draft.item.name),
+                isS3DirectoryPrefix: s3DirectoryPrefixCategory(
+                    for: draft.item.uri,
+                    fallbackIsDirectory: draft.item.isDirectory
+                )
             )
             let dstKey = SiblingKey(
                 parent: draft.item.uri.deletingLastPathComponent,
-                normalizedName: normalize(draft.proposedName)
+                normalizedName: normalize(draft.proposedName),
+                isS3DirectoryPrefix: s3DirectoryPrefixCategory(
+                    for: draft.proposedURI,
+                    fallbackIsDirectory: draft.item.isDirectory
+                )
             )
             if srcKey != dstKey {
                 vacatedSourceKeys.insert(srcKey)
@@ -468,7 +575,14 @@ public enum BatchRenameEngine {
                 let parent = draft.item.uri.deletingLastPathComponent
                 let srcNorm = normalize(draft.item.name)
                 let dstNorm = normalize(draft.proposedName)
-                let dstKey = SiblingKey(parent: parent, normalizedName: dstNorm)
+                let dstKey = SiblingKey(
+                    parent: parent,
+                    normalizedName: dstNorm,
+                    isS3DirectoryPrefix: s3DirectoryPrefixCategory(
+                        for: draft.proposedURI,
+                        fallbackIsDirectory: draft.item.isDirectory
+                    )
+                )
                 let bucket = targetBuckets[dstKey] ?? []
 
                 if draft.proposedName == draft.item.name {
@@ -531,6 +645,12 @@ public enum BatchRenameEngine {
             throw TransferError.invalidRegex(regexErr)
         }
 
+        // Defensive: a stale plan may still carry rows whose sequence number overflowed. Refuse
+        // before touching the filesystem or building rename pairs.
+        if let overflowMessage = plan.sequenceOverflowMessage {
+            throw BatchRenameError.sequenceOverflow(overflowMessage)
+        }
+
         // Check for pre-existing plan errors.
         let checkedPlan = await annotateDiskCollisions(plan: plan, router: router)
         var collidingNames: [String] = []
@@ -540,6 +660,8 @@ public enum BatchRenameEngine {
                 throw TransferError.invalidFilename("\(entry.proposedName) (\(reason))")
             case .regexError(let msg):
                 throw TransferError.invalidRegex(msg)
+            case .sequenceOverflow(let reason):
+                throw BatchRenameError.sequenceOverflow(reason)
             case .duplicateTarget, .existsOnDisk:
                 collidingNames.append(entry.proposedName)
             case .unchanged, .ready:
@@ -581,16 +703,21 @@ public enum BatchRenameEngine {
     private static func annotateDiskCollisions(plan: BatchRenamePlan, router: VFSRouter) async -> BatchRenamePlan {
         guard plan.regexValidationError == nil else { return plan }
 
-        // Build vacated source keys (case-insensitive for local URIs).
-        func keyFor(_ uri: FileURI) -> SiblingKey {
+        // Build vacated source keys (case-insensitive for local URIs, S3 object/prefix category
+        // aware so a same-named object and prefix are separate slots — R3-10).
+        func keyFor(_ uri: FileURI, fallbackIsDirectory: Bool = false) -> SiblingKey {
             let name = uri.isLocal ? uri.lastPathComponent.lowercased() : uri.lastPathComponent
-            return SiblingKey(parent: uri.deletingLastPathComponent, normalizedName: name)
+            return SiblingKey(
+                parent: uri.deletingLastPathComponent,
+                normalizedName: name,
+                isS3DirectoryPrefix: s3DirectoryPrefixCategory(for: uri, fallbackIsDirectory: fallbackIsDirectory)
+            )
         }
 
         var vacatedKeys: Set<SiblingKey> = []
         for entry in plan.items where entry.status == .ready && entry.isChanged {
-            let srcKey = keyFor(entry.originalURI)
-            let dstKey = keyFor(entry.proposedURI)
+            let srcKey = keyFor(entry.originalURI, fallbackIsDirectory: entry.originalItem.isDirectory)
+            let dstKey = keyFor(entry.proposedURI, fallbackIsDirectory: entry.originalItem.isDirectory)
             if srcKey != dstKey {
                 vacatedKeys.insert(srcKey)
             }
@@ -601,8 +728,8 @@ public enum BatchRenameEngine {
 
         for entry in plan.items {
             if entry.status == .ready && entry.isChanged {
-                let srcKey = keyFor(entry.originalURI)
-                let dstKey = keyFor(entry.proposedURI)
+                let srcKey = keyFor(entry.originalURI, fallbackIsDirectory: entry.originalItem.isDirectory)
+                let dstKey = keyFor(entry.proposedURI, fallbackIsDirectory: entry.originalItem.isDirectory)
                 if srcKey != dstKey, !vacatedKeys.contains(dstKey), await router.exists(at: entry.proposedURI) {
                     updated.append(BatchRenamePreviewItem(
                         originalItem: entry.originalItem,
@@ -630,7 +757,7 @@ public enum BatchRenameEngine {
         defaultDateSource: DateTokenSource,
         defaultReferenceDate: Date?,
         timeZone: TimeZone
-    ) -> String {
+    ) -> (name: String, sequenceOverflow: String?) {
         let (origStem, origExtWithDot) = ConflictResolver.splitStemAndExtension(
             name: item.name,
             isDirectory: item.isDirectory
@@ -656,7 +783,7 @@ public enum BatchRenameEngine {
         for (ruleIdx, rule) in rules.enumerated() {
             switch rule {
             case .customTemplate(let template):
-                working = expandTokens(
+                let expansion = expandTokens(
                     in: template,
                     item: item,
                     originalStem: origStem,
@@ -667,6 +794,10 @@ public enum BatchRenameEngine {
                     referenceDate: defaultReferenceDate,
                     timeZone: timeZone
                 )
+                if let overflow = expansion.sequenceOverflow {
+                    return (item.name, overflow)
+                }
+                working = expansion.text
 
             case .findReplace(let find, let replace, let caseSensitive):
                 guard !find.isEmpty else { continue }
@@ -688,7 +819,9 @@ public enum BatchRenameEngine {
                 working = applyCaseTransform(transform, to: working)
 
             case .sequentialNumber(let seq):
-                let numberStr = seq.formattedNumber(atIndex: index)
+                guard let numberStr = seq.formattedNumber(atIndex: index) else {
+                    return (item.name, sequenceOverflowMessage(sequence: seq, index: index))
+                }
                 switch seq.placement {
                 case .none:
                     break
@@ -701,7 +834,7 @@ public enum BatchRenameEngine {
                 }
 
             case .expandDateTokens(let source, let refDate):
-                working = expandTokens(
+                let expansion = expandTokens(
                     in: working,
                     item: item,
                     originalStem: origStem,
@@ -712,21 +845,30 @@ public enum BatchRenameEngine {
                     referenceDate: refDate ?? defaultReferenceDate,
                     timeZone: timeZone
                 )
+                if let overflow = expansion.sequenceOverflow {
+                    return (item.name, overflow)
+                }
+                working = expansion.text
             }
         }
 
         switch scope {
         case .baseNameOnly:
-            return working + origExtWithDot
+            return (working + origExtWithDot, nil)
         case .fullName:
-            return working
+            return (working, nil)
         case .extensionOnly:
             let cleanExt = working.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             if item.isDirectory {
-                return item.name
+                return (item.name, nil)
             }
-            return cleanExt.isEmpty ? origStem : "\(origStem).\(cleanExt)"
+            return (cleanExt.isEmpty ? origStem : "\(origStem).\(cleanExt)", nil)
         }
+    }
+
+    /// Human-readable reason for a sequence overflow row, shared by the rule pipeline and token expansion.
+    private static func sequenceOverflowMessage(sequence: SequenceOptions, index: Int) -> String {
+        "第 \(index + 1) 项的序号超出整数范围（起始值 \(sequence.start)，步长 \(sequence.step)）"
     }
 
     private static func expandTokens(
@@ -739,8 +881,8 @@ public enum BatchRenameEngine {
         dateSource: DateTokenSource,
         referenceDate: Date?,
         timeZone: TimeZone
-    ) -> String {
-        guard input.contains("{") else { return input }
+    ) -> (text: String, sequenceOverflow: String?) {
+        guard input.contains("{") else { return (input, nil) }
 
         let chosenDate: Date
         switch dateSource {
@@ -763,7 +905,6 @@ public enum BatchRenameEngine {
         let hh = String(format: "%02d", comps.hour ?? 0)
         let min = String(format: "%02d", comps.minute ?? 0)
         let ss = String(format: "%02d", comps.second ?? 0)
-        let seqStr = sequence.formattedNumber(atIndex: index)
         let parentName = item.uri.deletingLastPathComponent.lastPathComponent
 
         let replacements: [(String, String)] = [
@@ -778,16 +919,25 @@ public enum BatchRenameEngine {
             ("{datetime}", "\(yyyy)-\(mm)-\(dd)_\(hh)-\(min)-\(ss)"),
             ("{name}", originalStem),
             ("{ext}", originalExt),
-            ("{parent}", parentName == "/" ? "" : parentName),
-            ("{seq}", seqStr),
-            ("{n}", seqStr)
+            ("{parent}", parentName == "/" ? "" : parentName)
         ]
 
         var output = input
         for (token, value) in replacements where output.contains(token) {
             output = output.replacingOccurrences(of: token, with: value)
         }
-        return output
+
+        // Sequence tokens are expanded last (preserving the historical replacement order) and only
+        // when they actually occur in the output, so an unused `{seq}`/`{n}` configuration never
+        // triggers a spurious overflow error. An overflowing token invalidates the row instead of
+        // silently substituting a bogus number.
+        for token in ["{seq}", "{n}"] where output.contains(token) {
+            guard let seqStr = sequence.formattedNumber(atIndex: index) else {
+                return (input, sequenceOverflowMessage(sequence: sequence, index: index))
+            }
+            output = output.replacingOccurrences(of: token, with: seqStr)
+        }
+        return (output, nil)
     }
 
     public static func applyCaseTransform(_ transform: CaseTransform, to text: String) -> String {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AppKit
 import SwiftUI
 import FolioCore
@@ -182,6 +183,9 @@ public struct BrowserViewCommand: Equatable, Sendable {
         case reloadChildren
         case scrollToItem(FileURI)
         case locateItem(FileURI)
+        /// Scroll to `targetURI`, pulse-highlight it, and select the full `highlightURIs` set
+        /// (never shrinking a multi-selection to only the target).
+        case locateItems(targetURI: FileURI, highlightURIs: [FileURI])
     }
 
     public let id: UUID
@@ -253,6 +257,10 @@ public protocol BrowserActionDelegate: AnyObject {
 
     // Drag & Drop
     func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool)
+    /// Option-aware drop entry point. Views call this so the workspace can resolve copy vs. move
+    /// from the current modifier state and destination capabilities instead of trusting a screen
+    /// snapshot's `isCopy` guess.
+    func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, optionPressed: Bool)
 }
 
 public extension BrowserActionDelegate {
@@ -270,8 +278,11 @@ public extension BrowserActionDelegate {
         NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: config)
     }
     func browserBrowseArchive(item: FileItem) {
-        if let localPath = item.uri.localFileURL?.path {
-            browserOpenInNewTab(uri: FileURI.archive(filePath: localPath, innerPath: ""))
+        // Default implementation only handles directly addressable local archives. Remote archives
+        // and nested archive entries are resolved by WorkspaceViewModel.browseArchive (which
+        // materializes a local copy first); never navigate to a raw remote/nested archive URI.
+        if let rootURI = ArchiveBrowseTarget.directArchiveRootURI(for: item) {
+            browserOpenInNewTab(uri: rootURI)
         }
     }
     func browserCopyAbsolutePath(items: [FileItem], shellEscaped: Bool) {
@@ -293,6 +304,113 @@ public extension BrowserActionDelegate {
     func browserToggleTreeGuides() {}
     func browserToggleGroupByKind() {}
     func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, isCopy: Bool) {}
+    func browserHandleDrop(sourceURIs: [FileURI], into destinationURI: FileURI, optionPressed: Bool) {
+        // Compatibility default: resolve locally with a writable destination assumption and forward
+        // to the legacy `isCopy:` hook so existing delegates keep working unchanged.
+        let operation = BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: true
+        )
+        browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: operation == .copy)
+    }
+}
+
+// MARK: - Drag & Drop Operation Decision
+
+/// Resolved drag-and-drop operation between browser views and the workspace.
+public enum BrowserDropOperation: String, Sendable, Equatable {
+    case copy
+    case move
+}
+
+/// Pure policy deciding whether a drop performs a copy or a move.
+///
+/// A move is only safe when every source can be renamed in place into the destination: same
+/// protocol, same local volume (or same remote host), writable destination, no Option override,
+/// and no read-only archive source. Anything else, including a mixed batch with one such source,
+/// falls back to a copy for the whole operation.
+public enum BrowserDropDecision {
+    /// Resolves the drop operation for a batch. `destinationWritable` should reflect the
+    /// destination provider's write capability (see `destinationIsWritable(_:using:)`).
+    public static func operation(
+        sourceURIs: [FileURI],
+        destinationURI: FileURI,
+        optionPressed: Bool,
+        destinationWritable: Bool
+    ) -> BrowserDropOperation {
+        // Empty drops have nothing to move; a copy is the safe no-op default.
+        guard !sourceURIs.isEmpty else { return .copy }
+        // Holding Option is Finder's explicit "copy here" gesture.
+        if optionPressed { return .copy }
+        // A non-writable destination can never be the target of an in-place rename.
+        if !destinationWritable { return .copy }
+        // Any source that requires a copy makes the whole batch a copy.
+        for source in sourceURIs where requiresCopy(source: source, destination: destinationURI) {
+            return .copy
+        }
+        return .move
+    }
+
+    /// Convenience probe for views: the destination provider must advertise `.write`, and local
+    /// destinations additionally need an existing, writable directory on disk.
+    public static func destinationIsWritable(
+        _ destinationURI: FileURI,
+        using router: VFSRouter = .shared
+    ) -> Bool {
+        guard router.capabilities(for: destinationURI).contains(.write) else { return false }
+        if let localURL = destinationURI.localFileURL {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else {
+                return false
+            }
+            return FileManager.default.isWritableFile(atPath: localURL.path)
+        }
+        return true
+    }
+
+    /// True when the given source/destination pair cannot be satisfied by an in-place move.
+    static func requiresCopy(source: FileURI, destination: FileURI) -> Bool {
+        // Archive entries are read-only views into a container: they can only be copied out.
+        if source.isArchive { return true }
+        // R4-06: real SFTP cannot commit a destructive move safely or accept an exclusive write-back
+        // during undo, so SFTP drags always degrade to a non-destructive copy (confirm + delete).
+        if source.scheme == .sftp { return true }
+        // Cross-protocol drops (local <-> remote, archive -> anything, ...) are always copies.
+        guard source.scheme == destination.scheme else { return true }
+        if source.isLocal {
+            // Local <-> local: a move is only an in-place rename on the same volume.
+            return !isSameLocalVolume(source, destination)
+        }
+        if source.isRemote {
+            // Same remote protocol but a different host/bookmark is a different file system.
+            guard let lhs = source.host?.lowercased(),
+                  let rhs = destination.host?.lowercased(),
+                  !lhs.isEmpty, !rhs.isEmpty else {
+                return true
+            }
+            return lhs != rhs
+        }
+        // Archive -> archive is already covered by the source check above; be conservative.
+        return true
+    }
+
+    /// Compares `st_dev` of two local URIs. Any `stat` failure is treated as a different volume,
+    /// so the drop degrades to a copy instead of attempting an unsafe cross-volume rename.
+    static func isSameLocalVolume(_ lhs: FileURI, _ rhs: FileURI) -> Bool {
+        guard let lhsPath = lhs.localFileURL?.path,
+              let rhsPath = rhs.localFileURL?.path else {
+            return false
+        }
+        var lhsStat = stat()
+        var rhsStat = stat()
+        guard stat(lhsPath, &lhsStat) == 0, stat(rhsPath, &rhsStat) == 0 else {
+            return false
+        }
+        return lhsStat.st_dev == rhsStat.st_dev
+    }
 }
 
 // MARK: - Pasteboard & Formatting Helpers
@@ -452,28 +570,61 @@ public enum BrowserFormatters {
             if !isCopy && src.deletingLastPathComponent == destinationURI {
                 return false
             }
-            if src.scheme == destinationURI.scheme {
-                let srcPrefix = src.path.hasSuffix("/") ? src.path : src.path + "/"
-                if destinationURI.path.hasPrefix(srcPrefix) {
-                    return false
-                }
+            // Descendant-containment only means "into itself" when both URIs address the same
+            // storage namespace: the same local filesystem, the same remote connection (scheme +
+            // host/bookmark identity), or the same archive host. Comparing only `scheme + path`
+            // wrongly rejected e.g. SFTP bookmark A `/docs` -> bookmark B `/docs/backup`, which are
+            // distinct connections that merely share a path shape.
+            guard sharesDropContainmentNamespace(src, destinationURI) else { continue }
+            let srcPrefix = src.path.hasSuffix("/") ? src.path : src.path + "/"
+            if destinationURI.path.hasPrefix(srcPrefix) {
+                return false
             }
         }
         return true
     }
 
-    /// Resolves the target URI for opening a folder or local archive in a new tab or the other pane.
+    /// Whether `source` and `destination` address the same containment namespace, so a
+    /// destination path below the source path really means "inside the source".
+    static func sharesDropContainmentNamespace(_ source: FileURI, _ destination: FileURI) -> Bool {
+        if source.isLocal, destination.isLocal { return true }
+        if source.isRemote, destination.isRemote {
+            return source.isSameRemoteConnection(as: destination)
+        }
+        if source.isArchive, destination.isArchive {
+            // Archive `path` is the inner path; only entries within the same host archive can be
+            // nested inside one another.
+            guard let lhs = source.archiveHostPath, let rhs = destination.archiveHostPath else {
+                return false
+            }
+            return (lhs as NSString).standardizingPath == (rhs as NSString).standardizingPath
+        }
+        return false
+    }
+
+    /// Operation-aware variant of `isValidDrop`: a resolved `.move` is rejected when it would be a
+    /// no-op into the source's own parent, while the same drop resolved as `.copy` is allowed.
+    public static func isValidDrop(
+        sourceURIs: [FileURI],
+        into destinationURI: FileURI,
+        operation: BrowserDropOperation
+    ) -> Bool {
+        isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: operation == .copy)
+    }
+
+    /// Resolves the target URI for opening a folder or archive in a new tab, the other pane, or a
+    /// nested Miller column.
+    ///
+    /// Only local archive files can be addressed directly as `archive://<host>!/`. Remote archives
+    /// and nested archive entries (`archive://outer!/inner.zip`) return `nil` here — navigating to
+    /// the raw URI would be invalid; `WorkspaceViewModel.browseArchive` materializes a local copy
+    /// for those instead.
     public static func browsableTargetURI(for item: FileItem) -> FileURI? {
         if item.isDirectory {
             return item.uri
         }
         if item.isArchive {
-            if let localPath = item.uri.localFileURL?.path {
-                return FileURI.archive(filePath: localPath, innerPath: "")
-            }
-            if item.uri.isArchive {
-                return item.uri
-            }
+            return ArchiveBrowseTarget.directArchiveRootURI(for: item)
         }
         return nil
     }

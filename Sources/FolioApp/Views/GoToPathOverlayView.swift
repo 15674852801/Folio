@@ -18,7 +18,7 @@ public struct GoToPathOverlayView: View {
     @State private var hasUserEdited: Bool = false
     @State private var clipboardCandidate: PathJumpResolution?
     @State private var resolution: PathJumpResolution
-    @State private var completions: [PathCompletionCandidate] = []
+    @State private var suggestionController = PathSuggestionController()
     @State private var selectedRowIndex: Int? = nil
     @State private var errorShakeTrigger: CGFloat = 0
     @State private var appearedAt: Date = Date()
@@ -34,9 +34,11 @@ public struct GoToPathOverlayView: View {
         self.onExecute = onExecute
         self.onDismiss = onDismiss
 
-        let initialPath = currentDirectoryURI.isLocal
-            ? currentDirectoryURI.path
-            : currentDirectoryURI.rawValue
+        // Show a decoded, human-readable path for archive/remote locations too (never `archive://`
+        // or percent-encoded `rawValue`); for local file URIs `displayPath` is the POSIX path.
+        // Archive display paths (`/path/foo.zip!/inner`) are resolved by PathJumpResolver as their
+        // host archive, matching explicit `archive://` URI semantics.
+        let initialPath = currentDirectoryURI.displayPath
         self._draft = State(initialValue: initialPath)
         self._resolution = State(
             initialValue: PathJumpResolver.resolve(initialPath, baseDirectoryURI: currentDirectoryURI)
@@ -62,6 +64,11 @@ public struct GoToPathOverlayView: View {
 
     private var trimmedDraft: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Debounced, off-main path completions for the current draft (see `PathSuggestionController`).
+    private var completions: [PathCompletionCandidate] {
+        suggestionController.candidates
     }
 
     private var visibleRows: [OverlayRow] {
@@ -124,6 +131,10 @@ public struct GoToPathOverlayView: View {
         .onChange(of: draft) { _, _ in
             selectedRowIndex = nil
             refreshResolutionAndCompletions()
+        }
+        .onDisappear {
+            // Cancel pending debounce / in-flight disk enumeration when the overlay closes.
+            suggestionController.cancel()
         }
     }
 
@@ -598,16 +609,13 @@ public struct GoToPathOverlayView: View {
 
     private func refreshResolutionAndCompletions() {
         resolution = PathJumpResolver.resolve(draft, baseDirectoryURI: currentDirectoryURI)
-        if trimmedDraft.isEmpty {
-            completions = []
-        } else {
-            completions = PathJumpResolver.completions(
-                for: draft,
-                baseDirectoryURI: currentDirectoryURI,
-                includeHidden: showHiddenFiles,
-                limit: 20
-            )
-        }
+        // Disk enumeration and candidate ranking are debounced (~60ms) and run off the main
+        // thread; stale results from superseded keystrokes are dropped by generation.
+        suggestionController.request(
+            query: draft,
+            baseDirectoryURI: currentDirectoryURI,
+            includeHidden: showHiddenFiles
+        )
     }
 
     private func moveSelection(delta: Int) {
@@ -638,9 +646,7 @@ public struct GoToPathOverlayView: View {
                 applyCompletion(candidate)
                 return
             case .clipboard(let clip):
-                let filled = clip.targetURI?.isLocal == true
-                    ? (clip.targetURI?.path ?? clip.input.cleaned)
-                    : clip.input.cleaned
+                let filled = clip.targetURI?.displayPath ?? clip.input.cleaned
                 let withSlash = (clip.kind == .directory && filled != "/" && !filled.hasSuffix("/"))
                     ? filled + "/"
                     : filled
@@ -649,7 +655,7 @@ public struct GoToPathOverlayView: View {
                 selectedRowIndex = nil
                 return
             case .nearestAncestor(let uri, _):
-                let base = uri.isLocal ? uri.path : uri.rawValue
+                let base = uri.displayPath
                 draft = (base != "/" && !base.hasSuffix("/")) ? base + "/" : base
                 hasUserEdited = true
                 selectedRowIndex = nil

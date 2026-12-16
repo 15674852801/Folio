@@ -54,6 +54,35 @@ public struct HierarchicalListView: View {
         localCommand ?? command
     }
 
+    /// Resolves copy vs. move for drops onto this view. The shared policy lives in
+    /// `BrowserDropDecision`; exposing it on each view keeps cross-view behavior testable.
+    nonisolated static func resolveDropOperation(
+        sourceURIs: [FileURI],
+        destinationURI: FileURI,
+        optionPressed: Bool,
+        destinationWritable: Bool
+    ) -> BrowserDropOperation {
+        BrowserDropDecision.operation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
+    }
+
+    /// Resolves the view-side selection for `.locateItems` (shared resolver, exposed for tests).
+    nonisolated static func resolveLocateSelection(
+        targetURI: FileURI,
+        highlightURIs: [FileURI],
+        currentSelection: Set<FileURI>
+    ) -> BrowserLocateSelection {
+        BrowserLocateSelectionResolver.resolve(
+            targetURI: targetURI,
+            highlightURIs: highlightURIs,
+            currentSelection: currentSelection
+        )
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             if options.showHierarchyToolbar {
@@ -310,6 +339,7 @@ private enum HierarchicalCellID {
     static let meta = NSUserInterfaceItemIdentifier("folio.cell.meta")
     static let groupHeader = NSUserInterfaceItemIdentifier("folio.cell.group")
     static let loading = NSUserInterfaceItemIdentifier("folio.cell.loading")
+    static let childError = NSUserInterfaceItemIdentifier("folio.cell.childError")
 }
 
 @MainActor
@@ -323,12 +353,16 @@ private final class TreeNode: NSObject {
         case group(kind: GroupKind, title: String)
         case item(FileItem)
         case loadingPlaceholder(parentURI: FileURI)
+        case childLoadError(parentURI: FileURI, message: String)
     }
 
     var payload: Payload
     weak var parent: TreeNode?
     var children: [TreeNode]?
     var isLoadingChildren: Bool = false
+    /// Error from the most recent child fetch. Kept so a failed node is never mistaken for a
+    /// successfully loaded empty directory and can be retried on re-expand or refresh.
+    var childLoadError: String?
 
     // Layout geometry precomputed for zero-overhead TreeGuideRowView drawing
     var depth: Int = 0
@@ -360,13 +394,18 @@ private final class TreeNode: NSObject {
         return false
     }
 
+    var isChildLoadError: Bool {
+        if case .childLoadError = payload { return true }
+        return false
+    }
+
     var isExpandableFolder: Bool {
         switch payload {
         case .group:
             return true
         case .item(let item):
             return item.isDirectory
-        case .loadingPlaceholder:
+        case .loadingPlaceholder, .childLoadError:
             return false
         }
     }
@@ -388,6 +427,8 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
     private var expandedURIs: Set<FileURI> = []
     private var collapsedGroups: Set<TreeNode.GroupKind> = []
     private var childLoadTasks: [FileURI: Task<Void, Never>] = [:]
+    private var subtreeCache = ExpandedSubtreeCache()
+    private var pendingLocate = BrowserPendingLocateBuffer()
     private var treeGeneration: Int = 0
 
     private var cutURIs: Set<FileURI> = []
@@ -467,6 +508,8 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         if directoryChanged {
             clearActiveLocatePulse()
             cancelAllChildLoads()
+            subtreeCache.invalidateAll()
+            pendingLocate.clear()
             expandedURIs.removeAll()
             collapsedGroups.removeAll()
             hoveredRow = -1
@@ -487,18 +530,36 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             let savedOrigin = directoryChanged ? nil : currentScrollOrigin()
             lastItems = items
 
+            // Refresh (root items update / sort / grouping change): cached subtrees are stale, so
+            // invalidate them and re-fetch the currently expanded directories below. Expansion
+            // state is preserved in `expandedURIs` and restored onto the rebuilt rows.
+            var expandedToReload: [FileURI] = []
+            if !directoryChanged {
+                cancelAllChildLoads()
+                treeGeneration += 1
+                expandedToReload = subtreeCache.invalidateForRefresh(expandedURIs: expandedURIs)
+            }
+
             // Suppress AppKit selection callbacks during full reload + expand restore
             // so transient empty selection never bounces back into SwiftUI.
             isSyncingSelection = true
-            rebuildRootTree(preservingLoadedSubtrees: !directoryChanged && !sortChanged)
+            rebuildRootTree()
             outlineView?.reloadData()
             restoreExpandedState()
             applySelectionToOutlineView(selectedURIs)
             isSyncingSelection = false
 
             let willLocateTarget: Bool = {
-                guard let command, command.id != lastHandledCommandID,
-                      case .locateItem(let targetURI) = command.kind else { return false }
+                guard let command, command.id != lastHandledCommandID else { return false }
+                let targetURI: FileURI
+                switch command.kind {
+                case .locateItem(let uri):
+                    targetURI = uri
+                case .locateItems(let uri, _):
+                    targetURI = uri
+                default:
+                    return false
+                }
                 return nodeByURI[targetURI] != nil
             }()
 
@@ -517,6 +578,9 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 restoreScrollOrigin(savedOrigin)
             }
             refreshVisibleRows()
+            if !expandedToReload.isEmpty {
+                reloadExpandedSubtrees(from: expandedToReload)
+            }
         } else if metadataOnlyChanged {
             // In-place metadata patch (e.g. async folder sizes, Git status, Finder tags):
             // NEVER call reloadData(), NEVER rebuild TreeNodes, NEVER alter scroll or expansion state!
@@ -551,7 +615,22 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
         if let command, command.id != lastHandledCommandID {
             lastHandledCommandID = command.id
-            handleCommand(command.kind)
+            switch command.kind {
+            case .locateItem, .locateItems:
+                break // The locate handler supersedes any older pending request itself.
+            default:
+                // Any newer non-locate command (including `.reloadChildren`/navigation) supersedes
+                // a locate that is still waiting for its target to stream into the tree.
+                pendingLocate.clear()
+            }
+            // A structural update above already invalidated cached subtrees and re-fetched the
+            // expanded directories, so a coincident `.reloadChildren` must not tear them down and
+            // fetch them a second time.
+            if !(structureChanged && command.kind == .reloadChildren) {
+                handleCommand(command.kind, commandID: command.id)
+            }
+        } else {
+            executePendingLocateIfReady()
         }
     }
 
@@ -599,27 +678,15 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
     // MARK: - Tree Construction & Geometry
 
-    private func rebuildRootTree(preservingLoadedSubtrees: Bool) {
-        let oldSubtrees: [FileURI: [TreeNode]] = preservingLoadedSubtrees
-            ? nodeByURI.reduce(into: [:]) { acc, pair in
-                if let children = pair.value.children {
-                    acc[pair.key] = children
-                }
-            }
-            : [:]
-
+    /// Rebuilds the root rows from `lastItems`. Loaded subtrees are intentionally *not* carried
+    /// over: after a refresh they are stale and are re-fetched from the expanded directories
+    /// (see `reloadExpandedSubtrees(from:)`), while expansion state stays in `expandedURIs`.
+    private func rebuildRootTree() {
         nodeByURI.removeAll()
 
         func makeItemNode(_ item: FileItem, parent: TreeNode?) -> TreeNode {
             let node = TreeNode(payload: .item(item), parent: parent)
             nodeByURI[item.uri] = node
-            if let existing = oldSubtrees[item.uri], item.isDirectory {
-                node.children = existing.map { child in
-                    child.parent = node
-                    registerSubtreeIndex(child)
-                    return child
-                }
-            }
             return node
         }
 
@@ -705,6 +772,13 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
     private func loadChildrenIfNeeded(for node: TreeNode, autoExpandDescendantsRemainingDepth: Int = 0) {
         guard let item = node.fileItem, item.isDirectory else { return }
+        let uri = item.uri
+        if node.childLoadError != nil {
+            // A failed node shows a single inline error row; clear it before retrying so the
+            // loading placeholder / fresh children can replace it.
+            node.childLoadError = nil
+            node.children = nil
+        }
         if node.children != nil {
             if autoExpandDescendantsRemainingDepth > 0 {
                 expandLoadedChildren(of: node, remainingDepth: autoExpandDescendantsRemainingDepth)
@@ -712,12 +786,14 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             return
         }
         guard !node.isLoadingChildren else { return }
+        // Loaded-empty and loading directories are not re-fetched here; failed directories are.
+        guard subtreeCache.beginLoadIfNeeded(uri) else { return }
 
         node.isLoadingChildren = true
-        node.children = [TreeNode(payload: .loadingPlaceholder(parentURI: item.uri), parent: node)]
+        node.childLoadError = nil
+        node.children = [TreeNode(payload: .loadingPlaceholder(parentURI: uri), parent: node)]
         recomputeGuideGeometry()
 
-        let uri = item.uri
         let generation = treeGeneration
         let listOptions = options.listOptions
         let currentRouter = router
@@ -730,7 +806,9 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 await MainActor.run { [weak self] in
                     guard let self, self.treeGeneration == generation else { return }
                     self.childLoadTasks.removeValue(forKey: uri)
+                    self.subtreeCache.loadSucceeded(uri)
                     node.isLoadingChildren = false
+                    node.childLoadError = nil
                     let savedOrigin = self.currentScrollOrigin()
                     let savedSelection = Set(self.selectedFileItems().map(\.uri))
                     let childNodes = fetched.map { childItem -> TreeNode in
@@ -743,12 +821,20 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
                     self.isSyncingSelection = true
                     self.outlineView?.reloadItem(node, reloadChildren: true)
-                    self.applySelectionToOutlineView(savedSelection)
+                    // Nested expansions from before the refresh are restored as their parents'
+                    // children arrive; their own child loads are kicked off here too.
+                    self.restoreExpandedDescendants(of: node)
+                    // Union with the pane binding so selected rows inside newly re-fetched nested
+                    // subtrees are re-selected once they exist again.
+                    let desiredSelection = savedSelection.union(self.selectedURIsBinding.wrappedValue)
+                    self.applySelectionToOutlineView(desiredSelection)
                     self.isSyncingSelection = false
                     if let savedOrigin {
                         self.restoreScrollOrigin(savedOrigin)
                     }
                     self.refreshVisibleRows()
+                    // A buffered locate may target an item inside this freshly loaded subtree.
+                    self.executePendingLocateIfReady()
 
                     if autoExpandDescendantsRemainingDepth > 0 {
                         self.expandLoadedChildren(of: node, remainingDepth: autoExpandDescendantsRemainingDepth)
@@ -759,9 +845,21 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 await MainActor.run { [weak self] in
                     guard let self, self.treeGeneration == generation else { return }
                     self.childLoadTasks.removeValue(forKey: uri)
+                    let message = error.localizedDescription
+                    // Never cache a failed fetch as a successfully loaded empty directory: keep the
+                    // error on the node and render one inline error row with a retry action so the
+                    // user can recover; re-expanding or refreshing also retries.
+                    self.subtreeCache.loadFailed(uri, message: message)
                     node.isLoadingChildren = false
+                    node.childLoadError = message
                     let savedOrigin = self.currentScrollOrigin()
-                    node.children = []
+                    let errorRow = HierarchicalTreeRowModel.errorRow(parentURI: uri, message: message)
+                    node.children = [
+                        TreeNode(
+                            payload: .childLoadError(parentURI: errorRow.parentURI, message: errorRow.message),
+                            parent: node
+                        )
+                    ]
                     self.recomputeGuideGeometry()
                     self.isSyncingSelection = true
                     self.outlineView?.reloadItem(node, reloadChildren: true)
@@ -772,6 +870,28 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                     self.refreshVisibleRows()
                 }
             }
+        }
+    }
+
+    /// Re-expands and reloads descendants that were expanded before a refresh, in top-down order.
+    private func restoreExpandedDescendants(of node: TreeNode) {
+        guard let children = node.children else { return }
+        for child in children where child.isExpandableFolder && !child.isGroup {
+            guard let uri = child.fileItem?.uri, expandedURIs.contains(uri) else { continue }
+            // Start the (placeholder-bearing) fetch before expanding so the outline view sees the
+            // loading row, and let `outlineViewItemWillExpand` dedupe the second call.
+            loadChildrenIfNeeded(for: child)
+            outlineView?.expandItem(child)
+        }
+    }
+
+    /// Reloads the given expanded directories (top-down). Nested expanded directories that are not
+    /// present yet are restored by `restoreExpandedDescendants(of:)` as their parents' children
+    /// arrive.
+    private func reloadExpandedSubtrees(from uris: [FileURI]) {
+        for uri in uris {
+            guard let node = nodeByURI[uri], node.isExpandableFolder, !node.isGroup else { continue }
+            loadChildrenIfNeeded(for: node)
         }
     }
 
@@ -798,7 +918,7 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
 
     // MARK: - Commands (Expand All / Collapse All / Inline Rename / Select All)
 
-    private func handleCommand(_ kind: BrowserViewCommand.Kind) {
+    private func handleCommand(_ kind: BrowserViewCommand.Kind, commandID: UUID) {
         switch kind {
         case .expandAll:
             expandAllFolders()
@@ -813,7 +933,9 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         case .scrollToItem(let uri):
             scrollToItem(uri)
         case .locateItem(let uri):
-            locateItem(uri)
+            locateItem(uri, commandID: commandID)
+        case .locateItems(let targetURI, let highlightURIs):
+            locateItems(targetURI: targetURI, highlightURIs: highlightURIs, commandID: commandID)
         }
     }
 
@@ -824,11 +946,143 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         outlineView.scrollRowToVisible(row)
     }
 
-    func locateItem(_ uri: FileURI) {
-        guard let outlineView, let node = nodeByURI[uri] else { return }
+    func locateItem(_ uri: FileURI, commandID: UUID = UUID()) {
+        let selection = BrowserLocateSelectionResolver.resolveLocateItem(
+            targetURI: uri,
+            currentSelection: selectedURIsBinding.wrappedValue
+        )
+        submitLocateSelection(selection, commandID: commandID)
+    }
 
-        // Expand any collapsed group header (when groupByKind is active) or collapsed ancestor folder
-        // in top-down order so the target row is guaranteed to be visible.
+    func locateItems(targetURI: FileURI, highlightURIs: [FileURI], commandID: UUID = UUID()) {
+        let selection = HierarchicalListView.resolveLocateSelection(
+            targetURI: targetURI,
+            highlightURIs: highlightURIs,
+            currentSelection: selectedURIsBinding.wrappedValue
+        )
+        submitLocateSelection(selection, commandID: commandID)
+    }
+
+    /// Runs a locate immediately when its target is already displayed; otherwise buffers it until
+    /// a later items/subtree update brings the target in (large directories stream in batches).
+    private func submitLocateSelection(_ selection: BrowserLocateSelection, commandID: UUID) {
+        let targetPresent = nodeByURI[selection.targetURI] != nil
+        if let ready = pendingLocate.handleLocate(selection, commandID: commandID, targetPresent: targetPresent) {
+            performLocate(ready)
+        }
+    }
+
+    /// Executes a buffered locate once the target appears in the tree. A consumed request never
+    /// replays; stale requests are cleared by newer commands and directory changes.
+    private func executePendingLocateIfReady() {
+        guard pendingLocate.hasPending else { return }
+        let available = Set(nodeByURI.keys)
+        guard let ready = pendingLocate.takeReady(availableURIs: available) else { return }
+        performLocate(ready)
+    }
+
+    /// Retries a failed child load from the inline error row: clears the error row/state and
+    /// starts a fresh fetch. The shared retry transition keeps the cache out of `.failed`.
+    private func retryChildLoad(for uri: FileURI) {
+        guard let node = nodeByURI[uri], node.isExpandableFolder, !node.isGroup else { return }
+        guard subtreeCache.isFailed(uri) || node.childLoadError != nil else { return }
+        node.childLoadError = nil
+        node.children = nil
+        _ = HierarchicalTreeRowModel.prepareRetry(parentURI: uri, cache: &subtreeCache)
+        recomputeGuideGeometry()
+        // Start the retry first so the loading placeholder is in place, then tell the outline view
+        // to replace the error row with it.
+        loadChildrenIfNeeded(for: node)
+        outlineView?.reloadItem(node, reloadChildren: true)
+    }
+
+    private func performLocate(_ selection: BrowserLocateSelection) {
+        guard let outlineView, let targetNode = nodeByURI[selection.targetURI] else { return }
+
+        // Expand any collapsed group header (when groupByKind is active) or collapsed ancestor
+        // folder in top-down order so every located row is visible. Expand for all highlights,
+        // not only the target.
+        var expandedAnyGroup = false
+        var nodesToReveal: [TreeNode] = [targetNode]
+        for uri in selection.highlightURIs where uri != selection.targetURI {
+            if let node = nodeByURI[uri] {
+                nodesToReveal.append(node)
+            }
+        }
+        for node in nodesToReveal where expandAncestors(of: node, in: outlineView) {
+            expandedAnyGroup = true
+        }
+        if expandedAnyGroup {
+            syncAllGroupHeaderChevrons()
+        }
+
+        let targetRow = outlineView.row(forItem: targetNode)
+        guard targetRow >= 0 else { return }
+
+        // Select the FULL highlight set in the native outline view. Multi-selection is preserved;
+        // the pane binding is never shrunk to only the target.
+        var selectedRows = IndexSet()
+        for uri in selection.selection {
+            if let node = nodeByURI[uri] {
+                let row = outlineView.row(forItem: node)
+                if row >= 0 {
+                    selectedRows.insert(row)
+                }
+            }
+        }
+        if selectedRows.isEmpty {
+            selectedRows.insert(targetRow)
+        }
+        if outlineView.selectedRowIndexes != selectedRows {
+            isSyncingSelection = true
+            outlineView.selectRowIndexes(selectedRows, byExtendingSelection: false)
+            isSyncingSelection = false
+        }
+
+        let highlightedItems = selection.highlightURIs.compactMap { nodeByURI[$0]?.fileItem }
+        scheduleLocateSelectionSync(selection, highlightedItems: highlightedItems)
+
+        scrollRowVerticallyCentered(targetRow, in: outlineView)
+        outlineView.layoutSubtreeIfNeeded()
+        refreshVisibleRows()
+
+        let targetURI = selection.targetURI
+        if let rowView = outlineView.rowView(atRow: targetRow, makeIfNecessary: true),
+           rowView.bounds.width > 1,
+           rowView.bounds.height > 1 {
+            playLocatePulse(on: rowView, for: targetURI)
+        } else {
+            DispatchQueue.main.async { [weak self, weak outlineView] in
+                guard let self, let outlineView,
+                      let currentTarget = self.nodeByURI[targetURI] else { return }
+                let currentRow = outlineView.row(forItem: currentTarget)
+                guard currentRow >= 0 else { return }
+                self.scrollRowVerticallyCentered(currentRow, in: outlineView)
+                outlineView.layoutSubtreeIfNeeded()
+                self.refreshVisibleRows()
+                if let rowView = outlineView.rowView(atRow: currentRow, makeIfNecessary: true) {
+                    self.playLocatePulse(on: rowView, for: targetURI)
+                }
+            }
+        }
+
+        DispatchQueue.main.async { [weak self, weak outlineView] in
+            guard let self, let outlineView, self.isPaneActive,
+                  !self.hasActiveInlineRename(in: outlineView),
+                  let window = outlineView.window,
+                  window.isKeyWindow,
+                  window.sheetParent == nil,
+                  window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView),
+                  !(window.firstResponder is NSTextField) else { return }
+            window.makeFirstResponder(outlineView)
+        }
+    }
+
+    /// Expands collapsed ancestors of `node` (group headers included). Returns true if a group
+    /// header was expanded so callers can refresh chevrons.
+    @discardableResult
+    private func expandAncestors(of node: TreeNode, in outlineView: NSOutlineView) -> Bool {
         var ancestors: [TreeNode] = []
         var cursor = node.parent
         while let parent = cursor {
@@ -850,65 +1104,32 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 outlineView.expandItem(ancestor)
             }
         }
-        if expandedAnyGroup {
-            syncAllGroupHeaderChevrons()
+        return expandedAnyGroup
+    }
+
+    /// Syncs the pane binding to the resolved highlight set only when it differs, and updates
+    /// Quick Look with ALL highlighted items for multi-item locates (never just the target).
+    private func scheduleLocateSelectionSync(
+        _ selection: BrowserLocateSelection,
+        highlightedItems: [FileItem]
+    ) {
+        guard selection.isMultiSelection || selectedURIsBinding.wrappedValue != selection.selection else {
+            return
         }
-
-        let row = outlineView.row(forItem: node)
-        guard row >= 0 else { return }
-
-        if outlineView.selectedRowIndexes != IndexSet(integer: row) {
-            isSyncingSelection = true
-            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            isSyncingSelection = false
-        }
-
-        if selectedURIsBinding.wrappedValue != [uri], let locatedItem = node.fileItem {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.selectedURIsBinding.wrappedValue != [uri] {
-                    self.isSyncingSelection = true
-                    self.selectedURIsBinding.wrappedValue = [uri]
-                    self.isSyncingSelection = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let current = self.selectedURIsBinding.wrappedValue
+            if current != selection.selection {
+                self.isSyncingSelection = true
+                self.selectedURIsBinding.wrappedValue = selection.selection
+                self.isSyncingSelection = false
+                if !highlightedItems.isEmpty {
+                    self.delegate?.browserDidSelect(items: highlightedItems)
+                    QuickLookController.shared.updateSelectionIfVisible(items: highlightedItems, router: self.router)
                 }
-                self.delegate?.browserDidSelect(items: [locatedItem])
-                QuickLookController.shared.updateSelectionIfVisible(items: [locatedItem], router: self.router)
+            } else if selection.isMultiSelection, !highlightedItems.isEmpty {
+                QuickLookController.shared.updateSelectionIfVisible(items: highlightedItems, router: self.router)
             }
-        }
-
-        scrollRowVerticallyCentered(row, in: outlineView)
-        outlineView.layoutSubtreeIfNeeded()
-        refreshVisibleRows()
-
-        if let rowView = outlineView.rowView(atRow: row, makeIfNecessary: true),
-           rowView.bounds.width > 1,
-           rowView.bounds.height > 1 {
-            playLocatePulse(on: rowView, for: uri)
-        } else {
-            DispatchQueue.main.async { [weak self, weak outlineView] in
-                guard let self, let outlineView,
-                      let targetNode = self.nodeByURI[uri] else { return }
-                let currentRow = outlineView.row(forItem: targetNode)
-                guard currentRow >= 0 else { return }
-                self.scrollRowVerticallyCentered(currentRow, in: outlineView)
-                outlineView.layoutSubtreeIfNeeded()
-                self.refreshVisibleRows()
-                if let rowView = outlineView.rowView(atRow: currentRow, makeIfNecessary: true) {
-                    self.playLocatePulse(on: rowView, for: uri)
-                }
-            }
-        }
-
-        DispatchQueue.main.async { [weak self, weak outlineView] in
-            guard let self, let outlineView, self.isPaneActive,
-                  !self.hasActiveInlineRename(in: outlineView),
-                  let window = outlineView.window,
-                  window.isKeyWindow,
-                  window.sheetParent == nil,
-                  window.attachedSheet == nil,
-                  !(window.firstResponder is NSTextView),
-                  !(window.firstResponder is NSTextField) else { return }
-            window.makeFirstResponder(outlineView)
         }
     }
 
@@ -1067,12 +1288,46 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
     }
 
     private func reloadExpandedSubtrees() {
-        let uris = Array(expandedURIs)
-        for uri in uris {
-            if let node = nodeByURI[uri], node.isExpandableFolder {
+        guard let outlineView else { return }
+        let savedOrigin = currentScrollOrigin()
+        // Controlled invalidation: drop every cached subtree (including collapsed ones that may
+        // have gone stale) and re-fetch the expanded chain, preserving expansion state.
+        let expandedToReload = subtreeCache.invalidateForRefresh(expandedURIs: expandedURIs)
+        cancelAllChildLoads()
+        treeGeneration += 1
+        clearAllCachedSubtrees()
+        recomputeGuideGeometry()
+
+        isSyncingSelection = true
+        outlineView.reloadData()
+        restoreExpandedState()
+        applySelectionToOutlineView(selectedURIsBinding.wrappedValue)
+        isSyncingSelection = false
+        if let savedOrigin {
+            restoreScrollOrigin(savedOrigin)
+        }
+        refreshVisibleRows()
+        reloadExpandedSubtrees(from: expandedToReload)
+    }
+
+    /// Drops all cached child nodes below the root rows and rebuilds `nodeByURI` from the rows
+    /// that remain reachable. Used by `.reloadChildren` so stale subtrees cannot linger in the
+    /// tree while their directories are being re-fetched.
+    private func clearAllCachedSubtrees() {
+        func clear(_ nodes: [TreeNode]) {
+            for node in nodes {
+                if let children = node.children {
+                    clear(children)
+                }
                 node.children = nil
-                loadChildrenIfNeeded(for: node)
+                node.isLoadingChildren = false
+                node.childLoadError = nil
             }
+        }
+        clear(rootNodes)
+        nodeByURI.removeAll()
+        for node in rootNodes {
+            registerSubtreeIndex(node)
         }
     }
 
@@ -1358,17 +1613,22 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             outlineView.setDropItem(nil, dropChildIndex: NSOutlineViewDropOnItemIndex)
         }
 
-        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
-        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
-        let isCopy = isOptionCopy || isCrossScheme
+        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        let operation = HierarchicalListView.resolveDropOperation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
 
-        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, operation: operation) else {
             clearDropHighlight()
             return []
         }
 
         updateDropHighlight(row: targetRow)
-        return isCopy ? .copy : .move
+        return operation == .copy ? .copy : .move
     }
 
     func outlineView(
@@ -1390,15 +1650,20 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             destinationURI = currentDirectoryURI
         }
 
-        let isOptionCopy = NSEvent.modifierFlags.contains(.option)
-        let isCrossScheme = sourceURIs.contains { $0.scheme != destinationURI.scheme }
-        let isCopy = isOptionCopy || isCrossScheme
+        let optionPressed = NSEvent.modifierFlags.contains(.option)
+        let destinationWritable = BrowserDropDecision.destinationIsWritable(destinationURI, using: router)
+        let operation = HierarchicalListView.resolveDropOperation(
+            sourceURIs: sourceURIs,
+            destinationURI: destinationURI,
+            optionPressed: optionPressed,
+            destinationWritable: destinationWritable
+        )
 
-        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy) else {
+        guard BrowserFormatters.isValidDrop(sourceURIs: sourceURIs, into: destinationURI, operation: operation) else {
             return false
         }
 
-        delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, isCopy: isCopy)
+        delegate?.browserHandleDrop(sourceURIs: sourceURIs, into: destinationURI, optionPressed: optionPressed)
         return true
     }
 
@@ -1434,8 +1699,13 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
     }
 
     func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
-        if let node = item as? TreeNode, node.isGroup {
-            return 28
+        if let node = item as? TreeNode {
+            if node.isGroup {
+                return 28
+            }
+            if node.isChildLoadError {
+                return max(36, options.density.metrics.rowHeight + 8)
+            }
         }
         return options.density.metrics.rowHeight
     }
@@ -1458,7 +1728,14 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
                 groupCell.setExpanded(true)
             }
         } else if let item = node.fileItem {
+            let wasAlreadyExpanded = expandedURIs.contains(item.uri)
             expandedURIs.insert(item.uri)
+            // Reloading a failed expanded node's error row makes NSOutlineView re-notify
+            // "will expand" for the same item. That is not a user retry: only a genuine
+            // re-expand after collapse (or the error row's retry button) should re-run the fetch.
+            if node.childLoadError != nil && wasAlreadyExpanded {
+                return
+            }
             loadChildrenIfNeeded(for: node)
         }
     }
@@ -1522,6 +1799,18 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             let cell = (outlineView.makeView(withIdentifier: HierarchicalCellID.loading, owner: self) as? LoadingPlaceholderCellView)
                 ?? LoadingPlaceholderCellView(identifier: HierarchicalCellID.loading)
             cell.configure(depth: node.depth, metrics: options.density.metrics)
+            return cell
+        }
+
+        // Child fetch failure row with a retry action
+        if case .childLoadError(let parentURI, let message) = node.payload {
+            guard tableColumn?.identifier == HierarchicalColumnID.name else { return nil }
+            let cell = (outlineView.makeView(withIdentifier: HierarchicalCellID.childError, owner: self) as? ChildLoadErrorCellView)
+                ?? ChildLoadErrorCellView(identifier: HierarchicalCellID.childError)
+            let row = HierarchicalTreeRowModel.errorRow(parentURI: parentURI, message: message)
+            cell.configure(row: row, depth: node.depth, metrics: options.density.metrics) { [weak self] in
+                self?.retryChildLoad(for: row.parentURI)
+            }
             return cell
         }
 
@@ -1673,12 +1962,13 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
         let selected = selectedFileItems()
 
-        // Space -> Quick Look
-        if event.keyCode == 49 && mods.isEmpty {
-            if !selected.isEmpty {
-                delegate?.browserQuickLook(items: selected)
-            }
-            return true
+        // ShortcutManager-managed actions resolve dynamically first so custom bindings and
+        // unbound defaults take effect (old hardcoded key combos must not fire).
+        if let action = BrowserViewShortcutResolver.action(for: event) {
+            return performShortcutPlan(
+                BrowserViewShortcutRouter.plan(for: action, selectedCount: selected.count),
+                selected: selected
+            )
         }
 
         // Right Arrow -> Expand selected folder smoothly
@@ -1712,91 +2002,68 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
             return false
         }
 
-        // Return / Enter -> respects enterOpensItem preset!
-        if (event.keyCode == 36 || event.keyCode == 76) && mods.isEmpty {
+        // Cmd+D -> Duplicate (not a ShortcutAction; kept as an unmanaged view shortcut).
+        if mods == .command && chars == "d" && !selected.isEmpty {
+            delegate?.browserDuplicate(items: selected)
+            return true
+        }
+
+        // Cmd+Option+Delete -> Permanent Delete (not a ShortcutAction; kept unmanaged).
+        if event.keyCode == 51 && mods == [.command, .option] && !selected.isEmpty {
+            delegate?.browserDeletePermanently(items: selected)
+            return true
+        }
+
+        return false
+    }
+
+    /// Executes the shared view-side plan for a dynamically resolved `ShortcutAction`, invoking
+    /// the same delegate methods/helpers the hardcoded handlers used to call.
+    private func performShortcutPlan(_ plan: BrowserViewShortcutPlan?, selected: [FileItem]) -> Bool {
+        guard let plan else { return false }
+        switch plan {
+        case .quickLook:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserQuickLook(items: selected)
+            return true
+        case .open:
             guard let first = selected.first else { return false }
-            if options.enterOpensItem {
-                delegate?.browserOpen(item: first)
-            } else if selected.count == 1 {
-                beginInlineRename(for: first.uri)
-            }
+            delegate?.browserOpen(item: first)
             return true
-        }
-
-        // F2 -> Inline Rename
-        if event.keyCode == 120 && mods.isEmpty {
-            if selected.count == 1, let first = selected.first {
-                beginInlineRename(for: first.uri)
-                return true
-            }
-            if selected.count > 1 {
-                delegate?.browserRequestBatchRename(items: selected)
-                return true
-            }
-        }
-
-        // Cmd+O -> Open
-        if mods == .command && chars == "o" {
-            for item in selected { delegate?.browserOpen(item: item) }
+        case .renameInline:
+            guard selected.count == 1, let first = selected.first else { return false }
+            beginInlineRename(for: first.uri)
             return true
-        }
-
-        // Cmd+Option+C -> Copy Absolute Path
-        if mods == [.command, .option] && chars == "c" {
+        case .batchRename:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserRequestBatchRename(items: selected)
+            return true
+        case .cut:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCut(items: selected)
+            return true
+        case .copy:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserCopy(items: selected)
+            return true
+        case .paste:
+            delegate?.browserPaste(into: currentDirectoryURI)
+            return true
+        case .copyAbsolutePath:
             let targets = selected.isEmpty
                 ? [FileItem(uri: currentDirectoryURI, name: currentDirectoryURI.lastPathComponent, kind: .folder)]
                 : selected
             delegate?.browserCopyAbsolutePath(items: targets, shellEscaped: false)
             return true
-        }
-
-        // Cmd+C / Cmd+X / Cmd+V / Cmd+D / Cmd+I
-        if mods == .command {
-            switch chars {
-            case "c":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserCopy(items: selected)
-                return true
-            case "x":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserCut(items: selected)
-                return true
-            case "v":
-                delegate?.browserPaste(into: currentDirectoryURI)
-                return true
-            case "d":
-                guard !selected.isEmpty else { return false }
-                delegate?.browserDuplicate(items: selected)
-                return true
-            case "i":
-                if let first = selected.first {
-                    delegate?.browserShowInspector(for: first)
-                    return true
-                }
-            default:
-                break
-            }
-        }
-
-        // Cmd+Shift+R -> Batch Rename
-        if mods == [.command, .shift] && chars == "r" && !selected.isEmpty {
-            delegate?.browserRequestBatchRename(items: selected)
+        case .showInspector:
+            guard let first = selected.first else { return false }
+            delegate?.browserShowInspector(for: first)
+            return true
+        case .moveToTrash:
+            guard !selected.isEmpty else { return false }
+            delegate?.browserTrash(items: selected)
             return true
         }
-
-        // Cmd+Backspace -> Move to Trash (Cmd+Option+Backspace -> Permanent Delete)
-        if event.keyCode == 51 && !selected.isEmpty {
-            if mods == .command {
-                delegate?.browserTrash(items: selected)
-                return true
-            }
-            if mods == [.command, .option] {
-                delegate?.browserDeletePermanently(items: selected)
-                return true
-            }
-        }
-
-        return false
     }
 }
 
@@ -2802,6 +3069,81 @@ private final class LoadingPlaceholderCellView: NSTableCellView {
 
     func configure(depth: Int, metrics: DensityMetrics) {
         leadingConstraint.constant = metrics.rowHorizontalInset + 24 + CGFloat(depth) * metrics.treeIndentPerLevel
+    }
+}
+
+/// Inline error row rendered under an expanded directory whose child fetch failed.
+/// Shows the localized failure message and a 「重试」 button that routes back to the coordinator.
+@MainActor
+private final class ChildLoadErrorCellView: NSTableCellView {
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let retryButton = NSButton(title: HierarchicalTreeRowModel.retryActionTitle, target: nil, action: nil)
+    private var leadingConstraint: NSLayoutConstraint!
+    private var onRetry: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        iconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+        iconView.contentTintColor = FolioColors.nsGitDeleted
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        messageLabel.font = NSFont.systemFont(ofSize: 11.5)
+        messageLabel.textColor = FolioColors.nsTextSecondary
+        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        retryButton.bezelStyle = .rounded
+        retryButton.controlSize = .small
+        retryButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        retryButton.target = self
+        retryButton.action = #selector(handleRetry)
+        retryButton.translatesAutoresizingMaskIntoConstraints = false
+        retryButton.setContentHuggingPriority(.required, for: .horizontal)
+        retryButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        addSubview(iconView)
+        addSubview(messageLabel)
+        addSubview(retryButton)
+
+        leadingConstraint = iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 28)
+        NSLayoutConstraint.activate([
+            leadingConstraint,
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+            messageLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
+            messageLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            messageLabel.trailingAnchor.constraint(lessThanOrEqualTo: retryButton.leadingAnchor, constant: -8),
+            retryButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            retryButton.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(
+        row: HierarchicalChildErrorRow,
+        depth: Int,
+        metrics: DensityMetrics,
+        onRetry: @escaping () -> Void
+    ) {
+        leadingConstraint.constant = metrics.rowHorizontalInset + 24 + CGFloat(depth) * metrics.treeIndentPerLevel
+        messageLabel.stringValue = row.displayText
+        messageLabel.toolTip = row.message
+        retryButton.title = row.retryTitle
+        retryButton.setAccessibilityLabel("\(row.retryTitle)：\(row.message)")
+        self.onRetry = onRetry
+    }
+
+    @objc private func handleRetry() {
+        onRetry?()
     }
 }
 
