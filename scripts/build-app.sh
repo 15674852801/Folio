@@ -7,8 +7,8 @@ set -euo pipefail
 #   ./scripts/build-app.sh [debug|release]
 #
 # Optional environment variables:
-#   FOLIO_VERSION               App marketing version (default: 1.4.1)
-#   FOLIO_BUILD                 App build number (default: 9)
+#   FOLIO_VERSION               App marketing version (default: 1.4.2)
+#   FOLIO_BUILD                 App build number (default: 10)
 #   FOLIO_BUNDLE_ID             CFBundleIdentifier (default: com.folio.filemanager)
 #   FOLIO_GITHUB_REPO           GitHub owner/repo for in-app updater (default: 15674852801/Folio)
 #   FOLIO_ARCH                  Build architecture: native arch (default), arm64, x86_64, or universal
@@ -63,8 +63,8 @@ source "$ROOT_DIR/scripts/lib/release-artifacts.sh"
 
 APP_NAME="Folio"
 BUNDLE_ID="${FOLIO_BUNDLE_ID:-com.folio.filemanager}"
-FOLIO_VERSION="${FOLIO_VERSION:-1.4.1}"
-FOLIO_BUILD="${FOLIO_BUILD:-9}"
+FOLIO_VERSION="${FOLIO_VERSION:-1.4.2}"
+FOLIO_BUILD="${FOLIO_BUILD:-10}"
 FOLIO_GITHUB_REPO="${FOLIO_GITHUB_REPO:-15674852801/Folio}"
 ENTITLEMENTS_PATH="${FOLIO_ENTITLEMENTS:-$ROOT_DIR/scripts/Folio.entitlements}"
 SIGN_IDENTITY_REQ="${FOLIO_SIGN_IDENTITY:-auto}"

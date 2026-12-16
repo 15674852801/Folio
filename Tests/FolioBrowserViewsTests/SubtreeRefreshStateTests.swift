@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 import FolioCore
 @testable import FolioBrowserViews
@@ -517,6 +519,345 @@ final class MillerColumnsStoreRefreshTests {
         #expect(store.columns[1].errorMessage == nil)
         #expect(store.columns[1].items.isEmpty)
         #expect(store.refreshState.isEmptyLoadedColumn(at: 1))
+    }
+}
+
+// MARK: - Real HierarchicalListCoordinator + NSOutlineView refresh tests (grouped & flat)
+
+@Suite("HierarchicalListCoordinator grouped reloadChildren regression")
+@MainActor
+final class HierarchicalListCoordinatorRefreshTests {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HierarchicalListCoordinatorTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func write(_ name: String, in dir: URL) throws {
+        try Data("x".utf8).write(to: dir.appendingPathComponent(name))
+    }
+
+    private func makeFolder(_ name: String, in dir: URL) throws -> URL {
+        let url = dir.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    @MainActor
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
+    }
+
+    private func makeOutlineFixture(
+        router: VFSRouter
+    ) -> (scrollView: NSScrollView, outlineView: FolioOutlineView, coordinator: HierarchicalListCoordinator, getSelection: () -> Set<FileURI>, binding: Binding<Set<FileURI>>) {
+        var selection: Set<FileURI> = []
+        let binding = Binding<Set<FileURI>>(
+            get: { selection },
+            set: { selection = $0 }
+        )
+
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        let outlineView = FolioOutlineView(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
+        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("folio.col.name"))
+        nameCol.width = 320
+        outlineView.addTableColumn(nameCol)
+        outlineView.outlineTableColumn = nameCol
+
+        let coordinator = HierarchicalListCoordinator(selectedURIs: binding, router: router)
+        coordinator.attach(outlineView: outlineView)
+        outlineView.dataSource = coordinator
+        outlineView.delegate = coordinator
+        outlineView.actionHandler = coordinator
+        scrollView.documentView = outlineView
+
+        return (scrollView, outlineView, coordinator, { selection }, binding)
+    }
+
+    private func itemURI(for outlineItem: Any, in fixture: (scrollView: NSScrollView, outlineView: FolioOutlineView, coordinator: HierarchicalListCoordinator, getSelection: () -> Set<FileURI>, binding: Binding<Set<FileURI>>)) -> FileURI? {
+        guard let pbItem = fixture.coordinator.outlineView(fixture.outlineView, pasteboardWriterForItem: outlineItem) as? NSPasteboardItem,
+              let raw = pbItem.string(forType: .folioFileURI) else {
+            return nil
+        }
+        return FileURI(rawValue: raw)
+    }
+
+    private func childURIs(of parent: Any?, in fixture: (scrollView: NSScrollView, outlineView: FolioOutlineView, coordinator: HierarchicalListCoordinator, getSelection: () -> Set<FileURI>, binding: Binding<Set<FileURI>>)) -> [FileURI] {
+        let count = fixture.coordinator.outlineView(fixture.outlineView, numberOfChildrenOfItem: parent)
+        return (0..<count).compactMap { idx in
+            let child = fixture.coordinator.outlineView(fixture.outlineView, child: idx, ofItem: parent)
+            return itemURI(for: child, in: fixture)
+        }
+    }
+
+    private func visibleRowURIs(in fixture: (scrollView: NSScrollView, outlineView: FolioOutlineView, coordinator: HierarchicalListCoordinator, getSelection: () -> Set<FileURI>, binding: Binding<Set<FileURI>>)) -> [FileURI] {
+        (0..<fixture.outlineView.numberOfRows).compactMap { row in
+            guard let item = fixture.outlineView.item(atRow: row) else { return nil }
+            return itemURI(for: item, in: fixture)
+        }
+    }
+
+    @Test("grouped list preserves top-level items after trailing .reloadChildren command")
+    func groupedListPreservesTopLevelItemsOnReloadChildren() async throws {
+        let base = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let projectURL = try makeFolder("ProjectA", in: base)
+        try write("readme.md", in: base)
+        let readmeURL = base.appendingPathComponent("readme.md")
+
+        let router = VFSRouter(registerDefaults: true)
+        let root = FileURI.fileURL(base)
+        let options = BrowserDisplayOptions(groupByKind: true)
+        let items = try await router.listAllItems(at: root, options: options.listOptions)
+        #expect(items.count == 2)
+
+        let fixture = makeOutlineFixture(router: router)
+        // First update: initial directory load (progressive first paint)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: nil,
+            router: router,
+            delegate: nil
+        )
+
+        // 2 group headers ("文件夹 · 1", "文件 · 1") + 2 top-level rows = 4 rows
+        #expect(fixture.outlineView.numberOfRows == 4)
+        let folderGroup = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: nil)
+        let fileGroup = fixture.coordinator.outlineView(fixture.outlineView, child: 1, ofItem: nil)
+        #expect(childURIs(of: folderGroup, in: fixture) == [FileURI.fileURL(projectURL)])
+        #expect(childURIs(of: fileGroup, in: fixture) == [FileURI.fileURL(readmeURL)])
+
+        // Second update: same items + `.reloadChildren` (exact sequence PaneViewModel emits when
+        // listing completes after first paint, on manual reload, or on quiet watcher refresh).
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: BrowserViewCommand(.reloadChildren),
+            router: router,
+            delegate: nil
+        )
+
+        #expect(
+            fixture.outlineView.numberOfRows == 4,
+            "trailing .reloadChildren must never clear top-level items under group headers"
+        )
+        #expect(childURIs(of: folderGroup, in: fixture) == [FileURI.fileURL(projectURL)])
+        #expect(childURIs(of: fileGroup, in: fixture) == [FileURI.fileURL(readmeURL)])
+        #expect(visibleRowURIs(in: fixture) == [FileURI.fileURL(projectURL), FileURI.fileURL(readmeURL)])
+    }
+
+    @Test("grouped list refreshes expanded subfolder on .reloadChildren without losing group rows")
+    func groupedListRefreshesExpandedSubfolderOnReloadChildren() async throws {
+        let base = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let subURL = try makeFolder("sub", in: base)
+        try write("before.txt", in: subURL)
+        try write("top.txt", in: base)
+        let beforeURI = FileURI.fileURL(subURL.appendingPathComponent("before.txt"))
+        let afterURI = FileURI.fileURL(subURL.appendingPathComponent("after.txt"))
+        let topURI = FileURI.fileURL(base.appendingPathComponent("top.txt"))
+
+        let router = VFSRouter(registerDefaults: true)
+        let root = FileURI.fileURL(base)
+        let options = BrowserDisplayOptions(groupByKind: true)
+        let items = try await router.listAllItems(at: root, options: options.listOptions)
+
+        let fixture = makeOutlineFixture(router: router)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: nil,
+            router: router,
+            delegate: nil
+        )
+
+        let folderGroup = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: nil)
+        let subNode = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: folderGroup)
+        fixture.outlineView.expandItem(subNode)
+
+        let initialSubLoaded = await waitUntil {
+            self.childURIs(of: subNode, in: fixture) == [beforeURI]
+                && fixture.outlineView.numberOfRows == 5
+        }
+        #expect(initialSubLoaded, "expanding subfolder should load its initial child")
+
+        // Add a second file inside the expanded folder and send `.reloadChildren` with unchanged root items.
+        try write("after.txt", in: subURL)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: BrowserViewCommand(.reloadChildren),
+            router: router,
+            delegate: nil
+        )
+
+        let refreshedSubLoaded = await waitUntil {
+            Set(self.childURIs(of: subNode, in: fixture)) == Set([beforeURI, afterURI])
+                && fixture.outlineView.numberOfRows == 6
+        }
+        #expect(refreshedSubLoaded, ".reloadChildren in grouped mode must keep group rows and re-fetch expanded subfolder")
+        #expect(childURIs(of: folderGroup, in: fixture) == [FileURI.fileURL(subURL)])
+        #expect(visibleRowURIs(in: fixture).contains(topURI))
+    }
+
+    @Test("grouped list invalidates collapsed subfolder cache on .reloadChildren without wiping top-level rows")
+    func groupedListInvalidatesCollapsedSubfolderOnReloadChildren() async throws {
+        let base = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let subURL = try makeFolder("sub", in: base)
+        try write("initial.txt", in: subURL)
+        let initialURI = FileURI.fileURL(subURL.appendingPathComponent("initial.txt"))
+        let addedURI = FileURI.fileURL(subURL.appendingPathComponent("added-while-collapsed.txt"))
+
+        let router = VFSRouter(registerDefaults: true)
+        let root = FileURI.fileURL(base)
+        let options = BrowserDisplayOptions(groupByKind: true)
+        let items = try await router.listAllItems(at: root, options: options.listOptions)
+
+        let fixture = makeOutlineFixture(router: router)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: nil,
+            router: router,
+            delegate: nil
+        )
+
+        let folderGroup = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: nil)
+        let subNode = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: folderGroup)
+        fixture.outlineView.expandItem(subNode)
+        let firstLoad = await waitUntil {
+            self.childURIs(of: subNode, in: fixture) == [initialURI]
+                && fixture.outlineView.numberOfRows == 3
+        }
+        #expect(firstLoad)
+
+        // Collapse subfolder, add a file on disk, and trigger `.reloadChildren`.
+        fixture.outlineView.collapseItem(subNode)
+        #expect(fixture.outlineView.numberOfRows == 2)
+        try write("added-while-collapsed.txt", in: subURL)
+
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: BrowserViewCommand(.reloadChildren),
+            router: router,
+            delegate: nil
+        )
+
+        // Top-level group header + subfolder row must still be visible (2 rows).
+        #expect(fixture.outlineView.numberOfRows == 2)
+        #expect(childURIs(of: folderGroup, in: fixture) == [FileURI.fileURL(subURL)])
+
+        // Re-expanding the subfolder must fetch the newly added file instead of showing stale cache.
+        fixture.outlineView.expandItem(subNode)
+        let reExpanded = await waitUntil {
+            Set(self.childURIs(of: subNode, in: fixture)) == Set([initialURI, addedURI])
+                && fixture.outlineView.numberOfRows == 4
+        }
+        #expect(reExpanded, "re-expanding a collapsed subfolder after .reloadChildren must fetch fresh children")
+    }
+
+    @Test("flat list refreshes expanded subfolder on .reloadChildren")
+    func flatListRefreshesExpandedSubfolderOnReloadChildren() async throws {
+        let base = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let subURL = try makeFolder("sub", in: base)
+        try write("one.txt", in: subURL)
+        let oneURI = FileURI.fileURL(subURL.appendingPathComponent("one.txt"))
+        let twoURI = FileURI.fileURL(subURL.appendingPathComponent("two.txt"))
+
+        let router = VFSRouter(registerDefaults: true)
+        let root = FileURI.fileURL(base)
+        let options = BrowserDisplayOptions(groupByKind: false)
+        let items = try await router.listAllItems(at: root, options: options.listOptions)
+
+        let fixture = makeOutlineFixture(router: router)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: nil,
+            router: router,
+            delegate: nil
+        )
+
+        let subNode = fixture.coordinator.outlineView(fixture.outlineView, child: 0, ofItem: nil)
+        fixture.outlineView.expandItem(subNode)
+        let loaded = await waitUntil {
+            self.childURIs(of: subNode, in: fixture) == [oneURI]
+                && fixture.outlineView.numberOfRows == 2
+        }
+        #expect(loaded)
+
+        try write("two.txt", in: subURL)
+        fixture.coordinator.update(
+            directoryURI: root,
+            items: items,
+            selectedURIs: fixture.getSelection(),
+            selectedURIsBinding: fixture.binding,
+            cutURIs: [],
+            isPaneActive: true,
+            isDualPane: false,
+            options: options,
+            command: BrowserViewCommand(.reloadChildren),
+            router: router,
+            delegate: nil
+        )
+
+        let reloaded = await waitUntil {
+            Set(self.childURIs(of: subNode, in: fixture)) == Set([oneURI, twoURI])
+                && fixture.outlineView.numberOfRows == 3
+        }
+        #expect(reloaded, "flat mode .reloadChildren must re-fetch expanded subfolders")
     }
 }
 

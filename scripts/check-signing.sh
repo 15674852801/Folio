@@ -189,7 +189,7 @@ fi
 echo "------------------------------------------------------------"
 if [[ "$READY" -eq 1 && "$NOTARY_AUTH_OK" -eq 1 ]]; then
   echo "✅ 环境全部就绪！可以直接执行正式签名公证打包："
-  echo "   ./scripts/package-release.sh --notarize 1.4.1 9"
+  echo "   ./scripts/package-release.sh --notarize 1.4.2 10"
   echo "   （如需 Intel + Apple Silicon 通用包，追加 --universal）"
   exit 0
 else

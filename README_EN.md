@@ -9,7 +9,7 @@
 *Pure Swift 6 · SwiftUI + AppKit Hybrid · Zero Third-Party Dependencies · Dual-Pane · Tree Guides · True `⌘X` Cut · Unified VFS · Synced PTY Terminal*
 
 <p>
-  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.1-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.1" /></a>
+  <a href="https://github.com/15674852801/Folio/releases/latest"><img src="https://img.shields.io/badge/Release-v1.4.2-0A84FF?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.2" /></a>
   <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-15.0%2B-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS 15+" /></a>
   <a href="https://www.swift.org/"><img src="https://img.shields.io/badge/Swift-6.0-F05138?style=for-the-badge&logo=swift&logoColor=white" alt="Swift 6.0" /></a>
   <img src="https://img.shields.io/badge/Dependencies-Zero-6366F1?style=for-the-badge" alt="Zero Dependencies" />
@@ -40,7 +40,7 @@
 <br />
 
 > [!TIP]
-> **🎉 Folio `v1.4.1` is out!** Ships a brand-new **zero-dependency native ZIP reader & filename decoder (`ZIPArchiveReader` + `ArchiveFilenameDecoder`)** that eliminates octal/hex-escaped and Windows GBK/CJK garbled ZIP filenames, adds **auto-detection + per-archive toolbar encoding override**, safe duplicate & case-folding disambiguation, and pausable/cancellable extraction, alongside a **full-codebase reliability & data-safety overhaul** across local/remote transfers, atomic undo/redo, SFTP/WebDAV/S3/SMB providers, update relaunch gating, and transactional release packaging (1,061 automated tests passing). Grab `Folio-v1.4.1-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
+> **🎉 Folio `v1.4.2` is out!** This urgent hotfix resolves a `v1.4.1` regression where the default grouped List View (`groupByKind = true`) cleared top-level items beneath group headers when `.reloadChildren` fired, adds real `NSOutlineView` grouped-mode regression tests, and includes all `v1.4.1` native ZIP encoding and codebase safety upgrades. Grab `Folio-v1.4.2-macos-arm64.dmg` from [GitHub Releases](https://github.com/15674852801/Folio/releases/latest) (or update in-app via the built-in GitHub auto-updater) and read the full [Changelog](CHANGELOG.md).
 
 ---
 
@@ -171,7 +171,7 @@ flowchart TB
 ## 📥 Download & Install
 
 ### 1. Download Official Release (Recommended)
-1. Grab `Folio-v1.4.1-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
+1. Grab `Folio-v1.4.2-macos-arm64.dmg` (or the `.zip` archive & `SHA256SUMS.txt`) from [**GitHub Releases (Latest)**](https://github.com/15674852801/Folio/releases/latest).
 2. Open the DMG and drag `Folio.app` into **`/Applications`**.
 3. **First-launch note (non-notarized open-source build)**: Because this release is ad-hoc signed rather than notarized with a paid Apple Developer ID, macOS Gatekeeper may warn on first launch. Clear the quarantine attribute once and open Folio normally:
    ```bash
@@ -217,10 +217,10 @@ Folio includes Hardened Runtime entitlements ([`scripts/Folio.entitlements`](scr
 ./scripts/check-signing.sh
 
 # 2. Build, Developer ID sign, notarize, staple, and Gatekeeper-verify release artifacts
-./scripts/package-release.sh --notarize 1.4.1 9
+./scripts/package-release.sh --notarize 1.4.2 10
 
 # Optional: build a Universal Binary (arm64 + x86_64) notarized release
-./scripts/package-release.sh --notarize --universal 1.4.1 9
+./scripts/package-release.sh --notarize --universal 1.4.2 10
 ```
 
 > [!NOTE]

@@ -756,6 +756,9 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         // Re-expand previously expanded folder URIs in top-down order
         func expandIfNeeded(_ nodes: [TreeNode]) {
             for node in nodes {
+                if let gk = node.groupKind, collapsedGroups.contains(gk) {
+                    continue
+                }
                 if let item = node.fileItem, expandedURIs.contains(item.uri) {
                     outlineView.expandItem(node)
                 }
@@ -1292,10 +1295,14 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         let savedOrigin = currentScrollOrigin()
         // Controlled invalidation: drop every cached subtree (including collapsed ones that may
         // have gone stale) and re-fetch the expanded chain, preserving expansion state.
+        let hadInFlightLoads = !childLoadTasks.isEmpty
         let expandedToReload = subtreeCache.invalidateForRefresh(expandedURIs: expandedURIs)
         cancelAllChildLoads()
         treeGeneration += 1
-        clearAllCachedSubtrees()
+        let clearedAnySubtree = clearAllCachedSubtrees()
+        guard clearedAnySubtree || !expandedToReload.isEmpty || hadInFlightLoads else {
+            return
+        }
         recomputeGuideGeometry()
 
         isSyncingSelection = true
@@ -1310,25 +1317,40 @@ final class HierarchicalListCoordinator: NSObject, NSOutlineViewDataSource, NSOu
         reloadExpandedSubtrees(from: expandedToReload)
     }
 
-    /// Drops all cached child nodes below the root rows and rebuilds `nodeByURI` from the rows
-    /// that remain reachable. Used by `.reloadChildren` so stale subtrees cannot linger in the
-    /// tree while their directories are being re-fetched.
-    private func clearAllCachedSubtrees() {
-        func clear(_ nodes: [TreeNode]) {
-            for node in nodes {
-                if let children = node.children {
-                    clear(children)
+    /// Drops all cached child nodes below the top-level item rows and rebuilds `nodeByURI` from the
+    /// rows that remain reachable. Group headers (`.group`) hold the top-level items in
+    /// `groupByKind` mode, so their `.children` are preserved and only each item node's lazy
+    /// subtree is cleared. Returns `true` if any item node had cached children, an active load, or
+    /// a load error.
+    @discardableResult
+    private func clearAllCachedSubtrees() -> Bool {
+        var clearedAny = false
+        func clearItemSubtree(_ node: TreeNode) {
+            if node.isGroup {
+                if let groupItems = node.children {
+                    for itemNode in groupItems {
+                        clearItemSubtree(itemNode)
+                    }
                 }
-                node.children = nil
-                node.isLoadingChildren = false
-                node.childLoadError = nil
+                return
+            }
+            if node.children != nil || node.isLoadingChildren || node.childLoadError != nil {
+                clearedAny = true
+            }
+            node.children = nil
+            node.isLoadingChildren = false
+            node.childLoadError = nil
+        }
+        for node in rootNodes {
+            clearItemSubtree(node)
+        }
+        if clearedAny {
+            nodeByURI.removeAll()
+            for node in rootNodes {
+                registerSubtreeIndex(node)
             }
         }
-        clear(rootNodes)
-        nodeByURI.removeAll()
-        for node in rootNodes {
-            registerSubtreeIndex(node)
-        }
+        return clearedAny
     }
 
     func beginInlineRename(for uri: FileURI) {
